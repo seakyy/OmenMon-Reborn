@@ -126,3 +126,62 @@ impl AppConfig {
         None
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_default_config_values() {
+        let cfg = AppConfig::default();
+        assert!(cfg.auto_startup);
+        assert!(cfg.ac_flicker_guard);
+        assert_eq!(cfg.ac_flicker_hold_ms, 10000);
+        assert!(cfg.battery_glitch_guard);
+        assert_eq!(cfg.battery_glitch_drop_percent, 30);
+        assert_eq!(cfg.battery_glitch_window_ms, 5000);
+        assert!(cfg.fan_data_pipe_server);
+        assert!(cfg.models.len() >= 60);
+    }
+
+    #[test]
+    fn test_toml_roundtrip() {
+        let mut cfg = AppConfig::default();
+        cfg.battery_glitch_drop_percent = 25;
+        cfg.ac_flicker_hold_ms = 8000;
+
+        let toml_str = toml::to_string_pretty(&cfg).expect("Serialize to TOML");
+        assert!(toml_str.contains("battery_glitch_drop_percent = 25"));
+        assert!(toml_str.contains("ac_flicker_hold_ms = 8000"));
+
+        let restored: AppConfig = toml::from_str(&toml_str).expect("Deserialize from TOML");
+        assert_eq!(restored.battery_glitch_drop_percent, 25);
+        assert_eq!(restored.ac_flicker_hold_ms, 8000);
+        assert_eq!(restored.models.len(), cfg.models.len());
+    }
+
+    #[test]
+    fn test_preset_lookup() {
+        let cfg = AppConfig::default();
+
+        // Confirmed model 8600
+        let preset_8600 = cfg.get_preset_for_product("8600");
+        assert_eq!(preset_8600.product_id, "8600");
+
+        // Confirmed model 8A14
+        let preset_8a14 = cfg.get_preset_for_product("8A14");
+        assert_eq!(preset_8a14.product_id, "8A14");
+
+        // Unknown fallback
+        let fallback = cfg.get_preset_for_product("UNKNOWN_MOTHERBOARD");
+        assert_eq!(fallback.fan_level_reg0, 0x34);
+    }
+
+    #[test]
+    fn test_color_presets_loaded() {
+        let cfg = AppConfig::default();
+        assert!(cfg.color_presets.contains_key("All Amber"));
+        assert!(cfg.color_presets.contains_key("All White"));
+        assert_eq!(cfg.color_presets.get("All Amber"), Some(&"FF8800:FF8800:FF8800:FF8800".to_string()));
+    }
+}

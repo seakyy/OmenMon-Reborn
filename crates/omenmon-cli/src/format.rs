@@ -46,3 +46,43 @@ pub fn format_ec_grid(ec: &[u8; 256], diff: Option<&[u8; 256]>) -> String {
 
     table.to_string()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_create_styled_table() {
+        let table = create_styled_table(&["Property", "Value", "Unit"]);
+        let s = table.to_string();
+        assert!(s.contains("Property"));
+        assert!(s.contains("Value"));
+        assert!(s.contains("Unit"));
+    }
+
+    #[test]
+    fn test_format_ec_grid_dimensions() {
+        let dump = [0x55u8; 256];
+        let grid_str = format_ec_grid(&dump, None);
+
+        // Should contain all column headers
+        assert!(grid_str.contains("Offset"));
+        assert!(grid_str.contains("00"));
+        assert!(grid_str.contains("0F"));
+
+        // Should contain row offsets
+        assert!(grid_str.contains("00"));
+        assert!(grid_str.contains("F0"));
+        assert!(grid_str.contains("55"));
+    }
+
+    #[test]
+    fn test_format_ec_grid_with_diff() {
+        let d1 = [0x00u8; 256];
+        let mut d2 = [0x00u8; 256];
+        d2[0x57] = 0x34; // register 0x57 changed
+
+        let grid_str = format_ec_grid(&d2, Some(&d1));
+        assert!(grid_str.contains("34"));
+    }
+}

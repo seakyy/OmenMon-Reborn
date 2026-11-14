@@ -11,7 +11,7 @@ use windows::Win32::System::Pipes::{
 #[allow(dead_code)]
 pub const IPC_PIPE_NAME: &str = r"\\.\pipe\OmenMon_GUI_IPC";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IpcCommand {
     Show,
     Hide,
@@ -134,5 +134,45 @@ impl IpcServer {
     #[allow(dead_code)]
     pub fn stop(&self) {
         self.running.store(false, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ipc_command_parsing() {
+        assert_eq!(IpcCommand::parse("show"), IpcCommand::Show);
+        assert_eq!(IpcCommand::parse("SHOW"), IpcCommand::Show);
+        assert_eq!(IpcCommand::parse("  show  \n"), IpcCommand::Show);
+
+        assert_eq!(IpcCommand::parse("hide"), IpcCommand::Hide);
+        assert_eq!(IpcCommand::parse("toggle"), IpcCommand::Toggle);
+        assert_eq!(IpcCommand::parse("minimize"), IpcCommand::Minimize);
+        assert_eq!(IpcCommand::parse("quit"), IpcCommand::Quit);
+        assert_eq!(IpcCommand::parse("exit"), IpcCommand::Quit);
+
+        assert_eq!(
+            IpcCommand::parse("fanmode=performance"),
+            IpcCommand::SetFanMode("performance".to_string())
+        );
+        assert_eq!(
+            IpcCommand::parse("fanmode quiet"),
+            IpcCommand::SetFanMode("quiet".to_string())
+        );
+
+        assert_eq!(IpcCommand::parse("fanmax=on"), IpcCommand::SetFanMax(true));
+        assert_eq!(IpcCommand::parse("fanmax=1"), IpcCommand::SetFanMax(true));
+        assert_eq!(IpcCommand::parse("fanmax=true"), IpcCommand::SetFanMax(true));
+
+        assert_eq!(IpcCommand::parse("fanmax=off"), IpcCommand::SetFanMax(false));
+        assert_eq!(IpcCommand::parse("fanmax=0"), IpcCommand::SetFanMax(false));
+        assert_eq!(IpcCommand::parse("fanmax=false"), IpcCommand::SetFanMax(false));
+
+        assert_eq!(
+            IpcCommand::parse("custom_unsupported"),
+            IpcCommand::Unknown("custom_unsupported".to_string())
+        );
     }
 }

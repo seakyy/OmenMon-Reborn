@@ -85,3 +85,28 @@ impl PlatformPreset {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_default_2022_preset() {
+        let preset = PlatformPreset::default_2022();
+        assert_eq!(preset.fan_level_reg0, 0x34);
+        assert_eq!(preset.fan_level_reg1, 0x35);
+        assert_eq!(preset.fan_speed_reg0, 0xB0);
+        assert_eq!(preset.fan_speed_reg1, 0xB2);
+        assert_eq!(preset.manual_reg, 0x62);
+        assert_eq!(preset.manual_value_on, 0x06);
+    }
+
+    #[test]
+    fn test_default_2023_preset() {
+        let preset = PlatformPreset::default_2023();
+        assert_eq!(preset.fan_level_reg0, 17);
+        assert_eq!(preset.fan_level_reg1, 18);
+        assert_eq!(preset.fan_rate_write_reg0, 58);
+        assert_eq!(preset.fan_rate_write_reg1, 59);
+    }
+}

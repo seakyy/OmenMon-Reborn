@@ -202,3 +202,73 @@ pub struct HardwareStats {
     pub is_fan_max: bool,
     pub power_source: String,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_hardware_manager_initialization() {
+        let mgr = HardwareManager::new();
+        assert_eq!(mgr.product_name, "HP Omen / Victus");
+        assert_eq!(*mgr.current_mode.lock().unwrap(), "Auto");
+        assert!(!*mgr.fan_max_active.lock().unwrap());
+    }
+
+    #[test]
+    fn test_hardware_manager_poll_safe_fallback() {
+        let mgr = HardwareManager::new();
+        let stats = mgr.poll_hardware();
+        assert_eq!(stats.fan_mode, "Auto");
+        assert!(!stats.is_fan_max);
+        assert_eq!(stats.power_source, "AC Adapter (Connected)");
+    }
+
+    #[test]
+    fn test_set_fan_mode() {
+        let mgr = HardwareManager::new();
+        assert!(mgr.set_fan_mode("Performance").is_ok());
+        assert_eq!(*mgr.current_mode.lock().unwrap(), "Performance");
+
+        assert!(mgr.set_fan_mode("Quiet").is_ok());
+        assert_eq!(*mgr.current_mode.lock().unwrap(), "Quiet");
+    }
+
+    #[test]
+    fn test_toggle_fan_max() {
+        let mgr = HardwareManager::new();
+        assert!(!*mgr.fan_max_active.lock().unwrap());
+
+        let state1 = mgr.toggle_fan_max().expect("Toggle max");
+        assert!(state1);
+        assert!(*mgr.fan_max_active.lock().unwrap());
+
+        let state2 = mgr.toggle_fan_max().expect("Toggle max again");
+        assert!(!state2);
+        assert!(!*mgr.fan_max_active.lock().unwrap());
+    }
+
+    #[test]
+    fn test_hardware_stats_progress_scaling() {
+        let stats = HardwareStats {
+            board_id: "8A4C".into(),
+            is_admin: true,
+            cpu_temp: 50,
+            gpu_temp: 45,
+            cpu_rpm: 3000,
+            gpu_rpm: 3200,
+            fan_mode: "Performance".into(),
+            is_fan_max: false,
+            power_source: "AC".into(),
+        };
+
+        // Progress calculations matching main.rs
+        let cpu_progress = (stats.cpu_temp as f32) / 100.0;
+        let gpu_progress = (stats.gpu_temp as f32) / 100.0;
+        let rpm_progress = (stats.cpu_rpm as f32) / 6000.0;
+
+        assert_eq!(cpu_progress, 0.50);
+        assert_eq!(gpu_progress, 0.45);
+        assert_eq!(rpm_progress, 0.50);
+    }
+}

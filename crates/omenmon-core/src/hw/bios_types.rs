@@ -415,3 +415,167 @@ impl SystemData {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_fan_mode_parsing() {
+        assert_eq!(FanMode::parse_str("default"), Some(FanMode::Default));
+        assert_eq!(FanMode::parse_str("l2"), Some(FanMode::Default));
+        assert_eq!(FanMode::parse_str("performance"), Some(FanMode::Performance));
+        assert_eq!(FanMode::parse_str("perf"), Some(FanMode::Performance));
+        assert_eq!(FanMode::parse_str("l7"), Some(FanMode::Performance));
+        assert_eq!(FanMode::parse_str("cool"), Some(FanMode::Cool));
+        assert_eq!(FanMode::parse_str("l4"), Some(FanMode::Cool));
+        assert_eq!(FanMode::parse_str("quiet"), Some(FanMode::Quiet));
+        assert_eq!(FanMode::parse_str("eco"), Some(FanMode::Quiet));
+        assert_eq!(FanMode::parse_str("legacydefault"), Some(FanMode::LegacyDefault));
+        assert_eq!(FanMode::parse_str("invalid_mode"), None);
+
+        // Constant aliases
+        assert_eq!(FanMode::Boot, FanMode::LegacyPerformance);
+        assert_eq!(FanMode::Eco, FanMode::Quiet);
+        assert_eq!(FanMode::L2, FanMode::Default);
+        assert_eq!(FanMode::L7, FanMode::Performance);
+        assert_eq!(FanMode::L4, FanMode::Cool);
+    }
+
+    #[test]
+    fn test_gpu_mode_parsing() {
+        assert_eq!(GpuMode::parse_str("hybrid"), Some(GpuMode::Hybrid));
+        assert_eq!(GpuMode::parse_str("discrete"), Some(GpuMode::Discrete));
+        assert_eq!(GpuMode::parse_str("optimus"), Some(GpuMode::Optimus));
+        assert_eq!(GpuMode::parse_str("other"), None);
+    }
+
+    #[test]
+    fn test_backlight() {
+        assert!(Backlight::On.is_on());
+        assert!(!Backlight::Off.is_on());
+        assert_eq!(Backlight::On as u8, 0xE4);
+        assert_eq!(Backlight::Off as u8, 0x64);
+    }
+
+    #[test]
+    fn test_rgb_color() {
+        let col = RgbColor::new(255, 42, 95);
+        assert_eq!(col.red, 255);
+        assert_eq!(col.green, 42);
+        assert_eq!(col.blue, 95);
+
+        let def = RgbColor::default();
+        assert_eq!(def.red, 0);
+        assert_eq!(def.green, 0);
+        assert_eq!(def.blue, 0);
+    }
+
+    #[test]
+    fn test_color_table_serialization() {
+        let mut table = ColorTable::default();
+        table.zone_count = 3;
+        table.zones[0] = RgbColor::new(255, 0, 0);
+        table.zones[1] = RgbColor::new(0, 255, 0);
+        table.zones[2] = RgbColor::new(0, 0, 255);
+        table.zones[3] = RgbColor::new(255, 255, 255);
+
+        let bytes = table.to_bytes();
+        assert_eq!(bytes[0], 3);
+
+        let restored = ColorTable::from_bytes(&bytes);
+        assert_eq!(restored.zone_count, 3);
+        assert_eq!(restored.zones[0], RgbColor::new(255, 0, 0));
+        assert_eq!(restored.zones[1], RgbColor::new(0, 255, 0));
+        assert_eq!(restored.zones[2], RgbColor::new(0, 0, 255));
+        assert_eq!(restored.zones[3], RgbColor::new(255, 255, 255));
+    }
+
+    #[test]
+    fn test_cpu_power_data_serialization() {
+        let power = CpuPowerData {
+            limit1: 65,
+            limit2: 85,
+            limit4: 115,
+            limit_with_gpu: 45,
+        };
+        let bytes = power.to_bytes();
+        assert_eq!(bytes, [65, 85, 115, 45]);
+
+        let restored = CpuPowerData::from_bytes(&bytes);
+        assert_eq!(restored, power);
+
+        // Test empty/short slice fallback to default
+        let default_power = CpuPowerData::from_bytes(&[1, 2]);
+        assert_eq!(default_power, CpuPowerData::default());
+    }
+
+    #[test]
+    fn test_gpu_power_data_serialization() {
+        let power = GpuPowerData {
+            custom_tgp: 140,
+            ppab: 25,
+            d_state: 2,
+            peak_temperature: 87,
+        };
+        let bytes = power.to_bytes();
+        assert_eq!(bytes, [140, 25, 2, 87]);
+
+        let restored = GpuPowerData::from_bytes(&bytes);
+        assert_eq!(restored, power);
+
+        let default_gpu = GpuPowerData::from_bytes(&[]);
+        assert_eq!(default_gpu, GpuPowerData::default());
+    }
+
+    #[test]
+    fn test_system_data_parsing() {
+        let data = [
+            0x34, 0x12, // status_flags = 0x1234
+            0x05,       // unknown2
+            0x01,       // thermal_policy
+            0x03,       // support_flags
+            0x73,       // limit4 = 115W
+            0x01,       // bios_oc
+            0x02,       // gpu_mode_switch
+            0x2D,       // limit_with_gpu = 45W
+        ];
+        let sys = SystemData::from_bytes(&data);
+        assert_eq!(sys.status_flags, 0x1234);
+        assert_eq!(sys.unknown2, 5);
+        assert_eq!(sys.thermal_policy, 1);
+        assert_eq!(sys.support_flags, 3);
+        assert_eq!(sys.default_cpu_power_limit4, 115);
+        assert_eq!(sys.bios_oc, 1);
+        assert_eq!(sys.gpu_mode_switch, 2);
+        assert_eq!(sys.default_cpu_power_limit_with_gpu, 45);
+
+        // Fallback on truncated buffer
+        let def = SystemData::from_bytes(&[0x12, 0x34]);
+        assert_eq!(def, SystemData::default());
+    }
+
+    #[test]
+    fn test_fan_table_parsing() {
+        let data = [
+            2, // fan_count = 2
+            3, // level_count = 3
+            // Level 0: fan1=20, fan2=20, temp=40
+            20, 20, 40,
+            // Level 1: fan1=50, fan2=50, temp=65
+            50, 50, 65,
+            // Level 2: fan1=100, fan2=100, temp=85
+            100, 100, 85,
+        ];
+        let table = FanTable::from_bytes(&data);
+        assert_eq!(table.fan_count, 2);
+        assert_eq!(table.level_count, 3);
+        assert_eq!(table.levels.len(), 3);
+        assert_eq!(table.levels[0].temperature, 40);
+        assert_eq!(table.levels[0].fan1_level, 20);
+        assert_eq!(table.levels[1].temperature, 65);
+        assert_eq!(table.levels[1].fan1_level, 50);
+        assert_eq!(table.levels[2].temperature, 85);
+        assert_eq!(table.levels[2].fan1_level, 100);
+    }
+}

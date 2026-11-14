@@ -56,3 +56,86 @@ impl AutoDetector {
         t
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_detect_2022_layout() {
+        let mut dump = [0u8; 256];
+        dump[0x57] = 52; // CPUT = 52°C
+        dump[0x34] = 20; // FanLevel at 0x34 <= 55
+        dump[0xB0] = 0x58; // 2400 RPM (0x0958)
+        dump[0xB1] = 0x09;
+
+        let detected = AutoDetector::detect_heuristic(&dump, "8A4C");
+        assert!(detected.is_some());
+        let preset = detected.unwrap();
+        assert_eq!(preset.product_id, "8A4C");
+        assert_eq!(preset.fan_level_reg0, 0x34);
+        assert_eq!(preset.fan_speed_reg0, 0xB0);
+    }
+
+    #[test]
+    fn test_detect_2023_layout() {
+        let mut dump = [0u8; 256];
+        dump[0x57] = 0xFF; // CPUT overlapping firmware string
+        dump[0x11] = 18;   // FanLevel at 0x11 <= 55
+
+        let detected = AutoDetector::detect_heuristic(&dump, "8B00");
+        assert!(detected.is_some());
+        let preset = detected.unwrap();
+        assert_eq!(preset.product_id, "8B00");
+        assert_eq!(preset.fan_level_reg0, 0x11);
+        assert_eq!(preset.fan_speed_reg0, 0xB0);
+    }
+
+    #[test]
+    fn test_detect_ambiguous_cput_fallback() {
+        let mut dump = [0u8; 256];
+        dump[0x57] = 110;  // Implausible CPUT > 95°C
+        dump[0x34] = 25;   // 2022 level plausible
+        dump[0x11] = 90;   // 2023 level implausible (>55)
+
+        let detected = AutoDetector::detect_heuristic(&dump, "8999");
+        assert!(detected.is_some());
+        let preset = detected.unwrap();
+        assert_eq!(preset.fan_level_reg0, 0x34);
+    }
+
+    #[test]
+    fn test_reject_garbage_dump() {
+        let mut dump = [0u8; 256];
+        dump[0x57] = 0;   // Inactive sensor
+        dump[0x34] = 100; // Implausible level
+        dump[0x11] = 100; // Implausible level
+
+        let detected = AutoDetector::detect_heuristic(&dump, "8999");
+        assert!(detected.is_none(), "Garbage EC dump should not produce a match");
+    }
+
+    #[test]
+    fn test_temperature_boundary_conditions() {
+        let mut dump = [0u8; 256];
+        dump[0x34] = 20;
+
+        // Exactly 20 °C (min valid)
+        dump[0x57] = 20;
+        assert!(AutoDetector::detect_heuristic(&dump, "TEST").is_some());
+
+        // Exactly 95 °C (max valid)
+        dump[0x57] = 95;
+        assert!(AutoDetector::detect_heuristic(&dump, "TEST").is_some());
+
+        // 19 °C (below minimum)
+        dump[0x57] = 19;
+        dump[0x11] = 100; // make 2023 implausible
+        assert!(AutoDetector::detect_heuristic(&dump, "TEST").is_some()); // disambiguated on level_2022
+
+        // When both levels implausible and CPUT out of range -> None
+        dump[0x34] = 100;
+        dump[0x11] = 100;
+        assert!(AutoDetector::detect_heuristic(&dump, "TEST").is_none());
+    }
+}

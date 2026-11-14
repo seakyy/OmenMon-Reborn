@@ -132,3 +132,124 @@ pub struct GuiArgs {
     #[arg(long)]
     pub minimize: bool,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_default_no_args() {
+        let cli = Cli::try_parse_from(&["omenmon"]).expect("Parse no args");
+        assert!(cli.command.is_none());
+        assert!(!cli.json);
+        assert!(!cli.verbose);
+    }
+
+    #[test]
+    fn test_parse_global_flags() {
+        let cli = Cli::try_parse_from(&["omenmon", "-j", "-v", "probe"]).expect("Parse globals");
+        assert!(cli.json);
+        assert!(cli.verbose);
+        assert!(matches!(cli.command, Some(Commands::Probe)));
+    }
+
+    #[test]
+    fn test_parse_bios_args() {
+        let cli = Cli::try_parse_from(&[
+            "omenmon", "bios",
+            "--fanmode", "performance",
+            "--fanmax", "true",
+            "--pl1", "65",
+            "--pl4", "115",
+            "--gpumode", "discrete",
+        ]).expect("Parse bios args");
+
+        match cli.command {
+            Some(Commands::Bios(args)) => {
+                assert_eq!(args.fanmode, Some("performance".to_string()));
+                assert_eq!(args.fanmax, Some(true));
+                assert_eq!(args.pl1, Some(65));
+                assert_eq!(args.pl4, Some(115));
+                assert_eq!(args.gpumode, Some("discrete".to_string()));
+            }
+            _ => panic!("Expected Bios command"),
+        }
+    }
+
+    #[test]
+    fn test_parse_bios_legacy_op() {
+        let cli = Cli::try_parse_from(&["omenmon", "bios", "fanmode=performance"]).expect("Parse bios op");
+        match cli.command {
+            Some(Commands::Bios(args)) => {
+                assert_eq!(args.op, Some("fanmode=performance".to_string()));
+            }
+            _ => panic!("Expected Bios command"),
+        }
+    }
+
+    #[test]
+    fn test_parse_ec_args() {
+        let cli = Cli::try_parse_from(&["omenmon", "ec", "0x57", "--word"]).expect("Parse ec");
+        match cli.command {
+            Some(Commands::Ec(args)) => {
+                assert_eq!(args.register, Some("0x57".to_string()));
+                assert!(args.word);
+            }
+            _ => panic!("Expected Ec command"),
+        }
+    }
+
+    #[test]
+    fn test_parse_ecmon_args() {
+        let cli = Cli::try_parse_from(&["omenmon", "ecmon", "-i", "500"]).expect("Parse ecmon");
+        match cli.command {
+            Some(Commands::Ecmon(args)) => {
+                assert_eq!(args.interval, 500);
+            }
+            _ => panic!("Expected Ecmon command"),
+        }
+    }
+
+    #[test]
+    fn test_parse_fan_args() {
+        let cli = Cli::try_parse_from(&["omenmon", "fan", "-m", "cool", "--max", "true", "-l", "35,40"]).expect("Parse fan");
+        match cli.command {
+            Some(Commands::Fan(args)) => {
+                assert_eq!(args.mode, Some("cool".to_string()));
+                assert_eq!(args.max, Some(true));
+                assert_eq!(args.level, Some("35,40".to_string()));
+            }
+            _ => panic!("Expected Fan command"),
+        }
+    }
+
+    #[test]
+    fn test_parse_probe_and_diag() {
+        let probe_cli = Cli::try_parse_from(&["omenmon", "probe"]).expect("Parse probe");
+        assert!(matches!(probe_cli.command, Some(Commands::Probe)));
+
+        let diag_cli = Cli::try_parse_from(&["omenmon", "diag"]).expect("Parse diag");
+        assert!(matches!(diag_cli.command, Some(Commands::Diag)));
+    }
+
+    #[test]
+    fn test_parse_gui_args() {
+        let gui_toggle = Cli::try_parse_from(&["omenmon", "gui", "--toggle"]).expect("Parse gui toggle");
+        match gui_toggle.command {
+            Some(Commands::Gui(args)) => {
+                assert!(args.toggle);
+                assert!(!args.minimize);
+            }
+            _ => panic!("Expected Gui command"),
+        }
+
+        let gui_min = Cli::try_parse_from(&["omenmon", "gui", "--minimize"]).expect("Parse gui minimize");
+        match gui_min.command {
+            Some(Commands::Gui(args)) => {
+                assert!(!args.toggle);
+                assert!(args.minimize);
+            }
+            _ => panic!("Expected Gui command"),
+        }
+    }
+}
