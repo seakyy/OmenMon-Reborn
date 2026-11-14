@@ -1,0 +1,7 @@
+[package]
+name = "omenmon"
+version = "2.0.0"
+description = "OmenMon Reborn — HP Omen hardware monitoring & control, rewritten in Rust"
+edition = "2024"
+
+[dependencies]
