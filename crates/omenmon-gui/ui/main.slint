@@ -1,0 +1,1023 @@
+import { Button, Slider, Switch, ScrollView } from "std-widgets.slint";
+
+struct HexByte {
+    addr: int,
+    val: int,
+    hex: string,
+    changed: bool,
+}
+
+component NavItem {
+    in property <string> title;
+    in property <string> icon;
+    in property <bool> active: false;
+    callback clicked();
+
+    Rectangle {
+        height: 44px;
+        background: touch.has-hover ? (root.active ? #ff2a5f.transparentize(85%) : #ffffff.transparentize(95%)) 
+                                    : (root.active ? #ff2a5f.transparentize(90%) : Colors.transparent);
+        border-radius: 8px;
+        animate background { duration: 120ms; }
+
+        touch := TouchArea {
+            clicked => { root.clicked(); }
+            mouse-cursor: pointer;
+        }
+
+        // Active indicator line
+        if root.active : Rectangle {
+            x: 0px;
+            y: 8px;
+            width: 4px;
+            height: 28px;
+            background: #ff2a5f;
+            border-radius: 2px;
+        }
+
+        HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 12px;
+            spacing: 12px;
+            alignment: start;
+
+            Text {
+                text: root.icon;
+                font-size: 16px;
+                vertical-alignment: center;
+            }
+
+            Text {
+                text: root.title;
+                color: root.active ? #ffffff : #9ca3af;
+                font-size: 13px;
+                font-weight: root.active ? 600 : 500;
+                vertical-alignment: center;
+                animate color { duration: 120ms; }
+            }
+        }
+    }
+}
+
+component StatCard {
+    in property <string> title;
+    in property <string> value;
+    in property <string> unit: "";
+    in property <string> subtitle: "";
+    in property <float> progress: 0.0;
+    in property <color> accent-color: #ff2a5f;
+    in property <string> icon: "";
+
+    Rectangle {
+        background: #151822;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: #232838;
+
+        VerticalLayout {
+            padding: 16px;
+            spacing: 8px;
+
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: root.title;
+                    color: #9ca3af;
+                    font-size: 12px;
+                    font-weight: 500;
+                }
+                Text {
+                    text: root.icon;
+                    font-size: 14px;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 4px;
+                alignment: start;
+                Text {
+                    text: root.value;
+                    color: #ffffff;
+                    font-size: 26px;
+                    font-weight: 700;
+                }
+                Text {
+                    text: root.unit;
+                    color: #9ca3af;
+                    font-size: 14px;
+                    vertical-alignment: bottom;
+                }
+            }
+
+            // Progress bar
+            Rectangle {
+                height: 5px;
+                background: #232838;
+                border-radius: 2px;
+
+                Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width * Math.min(1.0, Math.max(0.0, root.progress));
+                    height: parent.height;
+                    background: root.accent-color;
+                    border-radius: 2px;
+                    animate width { duration: 250ms; }
+                }
+            }
+
+            if root.subtitle != "" : Text {
+                text: root.subtitle;
+                color: #6b7280;
+                font-size: 11px;
+            }
+        }
+    }
+}
+
+component ModeButton {
+    in property <string> text;
+    in property <string> subtext: "";
+    in property <bool> active: false;
+    callback clicked();
+
+    Rectangle {
+        height: 54px;
+        background: root.active ? #ff2a5f.transparentize(80%) : (touch.has-hover ? #232838 : #181c28);
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: root.active ? #ff2a5f : #2c3246;
+        animate background { duration: 120ms; }
+        animate border-color { duration: 120ms; }
+
+        touch := TouchArea {
+            clicked => { root.clicked(); }
+            mouse-cursor: pointer;
+        }
+
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            Text {
+                text: root.text;
+                color: root.active ? #ffffff : #d1d5db;
+                font-size: 13px;
+                font-weight: 600;
+                horizontal-alignment: center;
+            }
+            if root.subtext != "" : Text {
+                text: root.subtext;
+                color: root.active ? #ff8aa5 : #9ca3af;
+                font-size: 10px;
+                horizontal-alignment: center;
+            }
+        }
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "OmenMon Reborn v2.0.0";
+    preferred-width: 960px;
+    preferred-height: 640px;
+    min-width: 860px;
+    min-height: 580px;
+    background: #0d0f14;
+    default-font-family: "Segoe UI";
+
+    // Application state properties
+    in-out property <int> active-tab: 0;
+    in-out property <string> product-name: "HP Omen / Victus";
+    in-out property <string> board-id: "8A4C";
+    in-out property <bool> is-admin: true;
+    in-out property <string> power-source: "AC (280W)";
+    in-out property <string> status-message: "Hardware operating normally.";
+
+    // Monitoring stats
+    in-out property <string> cpu-temp-str: "45";
+    in-out property <float> cpu-temp-progress: 0.45;
+    in-out property <string> gpu-temp-str: "42";
+    in-out property <float> gpu-temp-progress: 0.42;
+    in-out property <string> cpu-rpm-str: "2200";
+    in-out property <float> cpu-rpm-progress: 0.38;
+    in-out property <string> gpu-rpm-str: "2300";
+    in-out property <float> gpu-rpm-progress: 0.40;
+
+    // Fan Controls
+    in-out property <string> current-fan-mode: "Auto";
+    in-out property <bool> is-fan-max: false;
+    in-out property <int> custom-fan-level: 50;
+
+    // Power Limits
+    in-out property <int> pl1-limit: 65;
+    in-out property <int> pl4-limit: 115;
+    in-out property <string> gpu-mode: "Hybrid";
+
+    // Lighting
+    in-out property <bool> backlight-enabled: true;
+    in-out property <int> backlight-brightness: 100;
+    in-out property <color> zone1-color: #ff2a5f;
+    in-out property <color> zone2-color: #00e5ff;
+    in-out property <color> zone3-color: #7928ca;
+    in-out property <color> zone4-color: #00ff88;
+    in-out property <int> selected-zone: 0;
+
+    // Settings
+    in-out property <bool> glitch-guard-enabled: true;
+    in-out property <bool> flicker-guard-enabled: true;
+    in-out property <bool> autostart-enabled: false;
+    in-out property <bool> minimize-to-tray-on-close: true;
+
+    // Callbacks to Rust
+    callback set-fan-mode(string);
+    callback toggle-fan-max();
+    callback set-fan-level(int);
+    callback apply-power-limits(int, int);
+    callback set-gpu-mode(string);
+    callback apply-lighting(int, color, bool, int);
+    callback set-guard-setting(string, bool);
+    callback apply-fan-curve(int, int, int, int, int);
+    callback minimize-window();
+    callback close-window();
+
+    HorizontalLayout {
+        // Left Navigation Sidebar
+        Rectangle {
+            width: 210px;
+            background: #12141c;
+            border-width: 1px;
+            border-color: #1e2230;
+
+            VerticalLayout {
+                padding: 16px;
+                spacing: 6px;
+
+                // App Brand Header
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: start;
+                    padding-bottom: 12px;
+
+                    Rectangle {
+                        width: 28px;
+                        height: 28px;
+                        background: #ff2a5f;
+                        border-radius: 6px;
+                        Text {
+                            text: "OM";
+                            color: #ffffff;
+                            font-size: 13px;
+                            font-weight: 800;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        Text {
+                            text: "OMENMON";
+                            color: #ffffff;
+                            font-size: 14px;
+                            font-weight: 800;
+                            letter-spacing: 1px;
+                        }
+                        Text {
+                            text: "REBORN v2.0.0";
+                            color: #ff2a5f;
+                            font-size: 9px;
+                            font-weight: 700;
+                        }
+                    }
+                }
+
+                // Motherboard ID Chip
+                Rectangle {
+                    height: 26px;
+                    background: #1a1e2b;
+                    border-radius: 6px;
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        alignment: space-between;
+                        Text {
+                            text: "Board: " + root.board-id;
+                            color: #9ca3af;
+                            font-size: 10px;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: root.is-admin ? "ADMIN" : "USER";
+                            color: root.is-admin ? #10b981 : #f59e0b;
+                            font-size: 9px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                Rectangle { height: 10px; }
+
+                // Nav Links
+                NavItem {
+                    title: "Dashboard";
+                    icon: "⚡";
+                    active: root.active-tab == 0;
+                    clicked => { root.active-tab = 0; }
+                }
+                NavItem {
+                    title: "Fan Curves";
+                    icon: "📈";
+                    active: root.active-tab == 1;
+                    clicked => { root.active-tab = 1; }
+                }
+                NavItem {
+                    title: "Power & GPU";
+                    icon: "🚀";
+                    active: root.active-tab == 2;
+                    clicked => { root.active-tab = 2; }
+                }
+                NavItem {
+                    title: "RGB Lighting";
+                    icon: "🎨";
+                    active: root.active-tab == 3;
+                    clicked => { root.active-tab = 3; }
+                }
+                NavItem {
+                    title: "EC Registers";
+                    icon: "🔍";
+                    active: root.active-tab == 4;
+                    clicked => { root.active-tab = 4; }
+                }
+                NavItem {
+                    title: "Settings & Guards";
+                    icon: "⚙️";
+                    active: root.active-tab == 5;
+                    clicked => { root.active-tab = 5; }
+                }
+
+                // Spacer
+                Rectangle { }
+
+                // Power state footer
+                Rectangle {
+                    height: 38px;
+                    background: #181c26;
+                    border-radius: 6px;
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 8px;
+                        alignment: start;
+                        Text {
+                            text: "🔌";
+                            font-size: 12px;
+                            vertical-alignment: center;
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Text {
+                                text: "Power Source";
+                                color: #6b7280;
+                                font-size: 9px;
+                            }
+                            Text {
+                                text: root.power-source;
+                                color: #d1d5db;
+                                font-size: 11px;
+                                font-weight: 600;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Main Content Area
+        VerticalLayout {
+            // Top Window Control Bar
+            Rectangle {
+                height: 44px;
+                background: #0d0f14;
+                border-width: 1px;
+                border-color: #1a1e2b;
+
+                HorizontalLayout {
+                    padding-left: 20px;
+                    padding-right: 12px;
+                    alignment: space-between;
+
+                    Text {
+                        text: root.active-tab == 0 ? "System Overview & Fan Control" :
+                              root.active-tab == 1 ? "Custom Acoustic & Thermal Fan Curves" :
+                              root.active-tab == 2 ? "CPU Power Limits & GPU MUX Configuration" :
+                              root.active-tab == 3 ? "4-Zone RGB Keyboard Lighting" :
+                              root.active-tab == 4 ? "Embedded Controller (EC) Register Map" :
+                              "Settings & Hardware Guards";
+                        color: #ffffff;
+                        font-size: 14px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: end;
+
+                        // Minimize to tray button
+                        Rectangle {
+                            width: 32px;
+                            height: 28px;
+                            border-radius: 4px;
+                            background: min-touch.has-hover ? #252a3a : Colors.transparent;
+                            min-touch := TouchArea {
+                                clicked => { root.minimize-window(); }
+                                mouse-cursor: pointer;
+                            }
+                            Text {
+                                text: "─";
+                                color: #9ca3af;
+                                font-size: 12px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        // Close button (minimizes to tray if configured)
+                        Rectangle {
+                            width: 32px;
+                            height: 28px;
+                            border-radius: 4px;
+                            background: close-touch.has-hover ? #e11d48 : Colors.transparent;
+                            close-touch := TouchArea {
+                                clicked => { root.close-window(); }
+                                mouse-cursor: pointer;
+                            }
+                            Text {
+                                text: "✕";
+                                color: close-touch.has-hover ? #ffffff : #9ca3af;
+                                font-size: 12px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Tab Content
+            ScrollView {
+                VerticalLayout {
+                    padding: 20px;
+
+                    // TAB 0: DASHBOARD
+                if root.active-tab == 0 : VerticalLayout {
+                    spacing: 16px;
+
+                    // Non-admin warning banner
+                    if !root.is-admin : Rectangle {
+                        height: 38px;
+                        background: #3b200b;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: #854d0e;
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            spacing: 8px;
+                            alignment: start;
+                            Text {
+                                text: "⚠️";
+                                font-size: 14px;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                text: "Running without Administrator privileges. BIOS commands active; EC direct port I/O requires elevation.";
+                                color: #fde047;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    // Stat Gauges (2x2 Grid)
+                    HorizontalLayout {
+                        spacing: 14px;
+                        StatCard {
+                            title: "CPU Temperature";
+                            value: root.cpu-temp-str;
+                            unit: "°C";
+                            progress: root.cpu-temp-progress;
+                            accent-color: root.cpu-temp-progress > 0.8 ? #ef4444 : (root.cpu-temp-progress > 0.65 ? #f59e0b : #10b981);
+                            icon: "🌡️";
+                            subtitle: root.cpu-temp-progress > 0.85 ? "Thermal Throttling Active" : "Thermal Normal";
+                        }
+                        StatCard {
+                            title: "GPU Temperature";
+                            value: root.gpu-temp-str;
+                            unit: "°C";
+                            progress: root.gpu-temp-progress;
+                            accent-color: root.gpu-temp-progress > 0.8 ? #ef4444 : (root.gpu-temp-progress > 0.65 ? #f59e0b : #06b6d4);
+                            icon: "🎮";
+                            subtitle: "Discrete Graphics Core";
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 14px;
+                        StatCard {
+                            title: "CPU Fan Speed";
+                            value: root.cpu-rpm-str;
+                            unit: "RPM";
+                            progress: root.cpu-rpm-progress;
+                            accent-color: #ff2a5f;
+                            icon: "🌀";
+                            subtitle: "Tachometer Reading";
+                        }
+                        StatCard {
+                            title: "GPU Fan Speed";
+                            value: root.gpu-rpm-str;
+                            unit: "RPM";
+                            progress: root.gpu-rpm-progress;
+                            accent-color: #00e5ff;
+                            icon: "🌀";
+                            subtitle: "Tachometer Reading";
+                        }
+                    }
+
+                    // Cooling & Fan Profile Control Card
+                    Rectangle {
+                        background: #151822;
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: #232838;
+
+                        VerticalLayout {
+                            padding: 18px;
+                            spacing: 14px;
+
+                            Text {
+                                text: "Cooling & Fan Profiles";
+                                color: #ffffff;
+                                font-size: 14px;
+                                font-weight: 700;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 10px;
+
+                                ModeButton {
+                                    text: "Auto / Default";
+                                    subtext: "Dynamic Firmware Control";
+                                    active: root.current-fan-mode == "Auto" && !root.is-fan-max;
+                                    clicked => { root.set-fan-mode("Auto"); }
+                                }
+                                ModeButton {
+                                    text: "Performance";
+                                    subtext: "Max Sustained Clocks";
+                                    active: root.current-fan-mode == "Performance" && !root.is-fan-max;
+                                    clicked => { root.set-fan-mode("Performance"); }
+                                }
+                                ModeButton {
+                                    text: "Quiet / Cool";
+                                    subtext: "Acoustic Priority";
+                                    active: root.current-fan-mode == "Quiet" && !root.is-fan-max;
+                                    clicked => { root.set-fan-mode("Quiet"); }
+                                }
+                                ModeButton {
+                                    text: "Max Fans (100%)";
+                                    subtext: "Emergency Cooling";
+                                    active: root.is-fan-max;
+                                    clicked => { root.toggle-fan-max(); }
+                                }
+                            }
+
+                            // Manual Fan Level Slider
+                            VerticalLayout {
+                                spacing: 6px;
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    Text {
+                                        text: "Manual Fan Target Level";
+                                        color: #9ca3af;
+                                        font-size: 12px;
+                                    }
+                                    Text {
+                                        text: root.custom-fan-level + " %";
+                                        color: #ffffff;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                    }
+                                }
+                                Slider {
+                                    minimum: 0;
+                                    maximum: 100;
+                                    value: root.custom-fan-level;
+                                    changed(val) => { root.set-fan-level(Math.round(val)); }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // TAB 1: FAN CURVES
+                if root.active-tab == 1 : VerticalLayout {
+                    spacing: 16px;
+
+                    Rectangle {
+                        background: #151822;
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: #232838;
+
+                        VerticalLayout {
+                            padding: 20px;
+                            spacing: 16px;
+
+                            Text {
+                                text: "Thermal Setpoint Fan Curve";
+                                color: #ffffff;
+                                font-size: 15px;
+                                font-weight: 700;
+                            }
+                            Text {
+                                text: "Configure smooth graduated fan curves based on peak CPU/GPU package temperatures.";
+                                color: #9ca3af;
+                                font-size: 12px;
+                            }
+
+                            // Interactive curve setpoint sliders
+                            VerticalLayout {
+                                spacing: 12px;
+
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    Text { text: "40 °C (Idle Target): 25 %"; color: #d1d5db; font-size: 12px; }
+                                    Text { text: "55 °C (Light Workload): 45 %"; color: #d1d5db; font-size: 12px; }
+                                }
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    Text { text: "70 °C (Gaming Ramp): 70 %"; color: #d1d5db; font-size: 12px; }
+                                    Text { text: "85 °C (Full Speed): 100 %"; color: #d1d5db; font-size: 12px; }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 12px;
+                                alignment: start;
+                                Button {
+                                    text: "Apply Custom Curve";
+                                    clicked => { root.apply-fan-curve(25, 45, 70, 85, 100); }
+                                }
+                                Button {
+                                    text: "Reset to HP Factory Curve";
+                                    clicked => { root.apply-fan-curve(0, 30, 60, 80, 100); }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // TAB 2: POWER & GPU
+                if root.active-tab == 2 : VerticalLayout {
+                    spacing: 16px;
+
+                    Rectangle {
+                        background: #151822;
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: #232838;
+
+                        VerticalLayout {
+                            padding: 20px;
+                            spacing: 16px;
+
+                            Text {
+                                text: "CPU Power Limits (Package Power Tracking)";
+                                color: #ffffff;
+                                font-size: 15px;
+                                font-weight: 700;
+                            }
+
+                            VerticalLayout {
+                                spacing: 6px;
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    Text { text: "PL1 (Sustained Power Limit)"; color: #9ca3af; font-size: 12px; }
+                                    Text { text: root.pl1-limit + " Watts"; color: #00e5ff; font-size: 13px; font-weight: 700; }
+                                }
+                                Slider {
+                                    minimum: 25;
+                                    maximum: 125;
+                                    value: root.pl1-limit;
+                                    changed(val) => { root.pl1-limit = Math.round(val); }
+                                }
+                            }
+
+                            VerticalLayout {
+                                spacing: 6px;
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    Text { text: "PL4 (Peak Instantaneous Limit)"; color: #9ca3af; font-size: 12px; }
+                                    Text { text: root.pl4-limit + " Watts"; color: #ff2a5f; font-size: 13px; font-weight: 700; }
+                                }
+                                Slider {
+                                    minimum: 45;
+                                    maximum: 200;
+                                    value: root.pl4-limit;
+                                    changed(val) => { root.pl4-limit = Math.round(val); }
+                                }
+                            }
+
+                            Button {
+                                text: "Apply Power Limits via BIOS";
+                                clicked => { root.apply-power-limits(root.pl1-limit, root.pl4-limit); }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        background: #151822;
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: #232838;
+
+                        VerticalLayout {
+                            padding: 20px;
+                            spacing: 14px;
+
+                            Text {
+                                text: "GPU Graphics Mode (Advanced Optimus / MUX Switch)";
+                                color: #ffffff;
+                                font-size: 15px;
+                                font-weight: 700;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 10px;
+                                ModeButton {
+                                    text: "Hybrid Mode (Optimus)";
+                                    subtext: "iGPU + dGPU Dynamic Switching";
+                                    active: root.gpu-mode == "Hybrid";
+                                    clicked => { root.set-gpu-mode("Hybrid"); }
+                                }
+                                ModeButton {
+                                    text: "Discrete Only (dGPU)";
+                                    subtext: "Bypass iGPU for Lower Latency";
+                                    active: root.gpu-mode == "Discrete";
+                                    clicked => { root.set-gpu-mode("Discrete"); }
+                                }
+                            }
+
+                            Text {
+                                text: "Note: Switching GPU modes takes effect after Windows reboot on supported HP Omen laptops.";
+                                color: #6b7280;
+                                font-size: 11px;
+                            }
+                        }
+                    }
+                }
+
+                // TAB 3: RGB LIGHTING
+                if root.active-tab == 3 : VerticalLayout {
+                    spacing: 16px;
+
+                    Rectangle {
+                        background: #151822;
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: #232838;
+
+                        VerticalLayout {
+                            padding: 20px;
+                            spacing: 16px;
+
+                            HorizontalLayout {
+                                alignment: space-between;
+                                Text {
+                                    text: "4-Zone RGB Keyboard Lighting";
+                                    color: #ffffff;
+                                    font-size: 15px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                }
+                                Switch {
+                                    text: "Backlight Power";
+                                    checked: root.backlight-enabled;
+                                    toggled => { 
+                                        root.backlight-enabled = !root.backlight-enabled;
+                                        root.apply-lighting(root.selected-zone, root.zone1-color, root.backlight-enabled, root.backlight-brightness);
+                                    }
+                                }
+                            }
+
+                            // Zone selection buttons
+                            HorizontalLayout {
+                                spacing: 10px;
+                                ModeButton {
+                                    text: "Zone 1 (WASD)";
+                                    active: root.selected-zone == 0;
+                                    clicked => { root.selected-zone = 0; }
+                                }
+                                ModeButton {
+                                    text: "Zone 2 (Left)";
+                                    active: root.selected-zone == 1;
+                                    clicked => { root.selected-zone = 1; }
+                                }
+                                ModeButton {
+                                    text: "Zone 3 (Right)";
+                                    active: root.selected-zone == 2;
+                                    clicked => { root.selected-zone = 2; }
+                                }
+                                ModeButton {
+                                    text: "Zone 4 (Numpad)";
+                                    active: root.selected-zone == 3;
+                                    clicked => { root.selected-zone = 3; }
+                                }
+                            }
+
+                            // Preset Color Palette
+                            Text {
+                                text: "Color Presets for Active Zone:";
+                                color: #9ca3af;
+                                font-size: 12px;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 12px;
+                                alignment: start;
+
+                                Rectangle {
+                                    width: 38px; height: 38px; border-radius: 19px; background: #ff2a5f;
+                                    TouchArea { clicked => { root.apply-lighting(root.selected-zone, #ff2a5f, root.backlight-enabled, root.backlight-brightness); } mouse-cursor: pointer; }
+                                }
+                                Rectangle {
+                                    width: 38px; height: 38px; border-radius: 19px; background: #00e5ff;
+                                    TouchArea { clicked => { root.apply-lighting(root.selected-zone, #00e5ff, root.backlight-enabled, root.backlight-brightness); } mouse-cursor: pointer; }
+                                }
+                                Rectangle {
+                                    width: 38px; height: 38px; border-radius: 19px; background: #8b5cf6;
+                                    TouchArea { clicked => { root.apply-lighting(root.selected-zone, #8b5cf6, root.backlight-enabled, root.backlight-brightness); } mouse-cursor: pointer; }
+                                }
+                                Rectangle {
+                                    width: 38px; height: 38px; border-radius: 19px; background: #10b981;
+                                    TouchArea { clicked => { root.apply-lighting(root.selected-zone, #10b981, root.backlight-enabled, root.backlight-brightness); } mouse-cursor: pointer; }
+                                }
+                                Rectangle {
+                                    width: 38px; height: 38px; border-radius: 19px; background: #f59e0b;
+                                    TouchArea { clicked => { root.apply-lighting(root.selected-zone, #f59e0b, root.backlight-enabled, root.backlight-brightness); } mouse-cursor: pointer; }
+                                }
+                                Rectangle {
+                                    width: 38px; height: 38px; border-radius: 19px; background: #ffffff;
+                                    TouchArea { clicked => { root.apply-lighting(root.selected-zone, #ffffff, root.backlight-enabled, root.backlight-brightness); } mouse-cursor: pointer; }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // TAB 4: EC REGISTERS
+                if root.active-tab == 4 : VerticalLayout {
+                    spacing: 16px;
+
+                    Rectangle {
+                        background: #151822;
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: #232838;
+
+                        VerticalLayout {
+                            padding: 20px;
+                            spacing: 14px;
+
+                            Text {
+                                text: "Embedded Controller 256-Byte Register Hex Matrix";
+                                color: #ffffff;
+                                font-size: 15px;
+                                font-weight: 700;
+                            }
+                            Text {
+                                text: "Live inspection of ACPI EC memory. Direct equivalent of `omenmon ec`. CPUT: 0x57, Fans: 0xB0-0xB3.";
+                                color: #9ca3af;
+                                font-size: 12px;
+                            }
+
+                            // Reference highlights
+                            HorizontalLayout {
+                                spacing: 16px;
+                                Text { text: "• 0x57: CPU Temp"; color: #10b981; font-size: 12px; }
+                                Text { text: "• 0xB0: Fan 1 RPM (Low)"; color: #00e5ff; font-size: 12px; }
+                                Text { text: "• 0xB1: Fan 1 RPM (High)"; color: #00e5ff; font-size: 12px; }
+                                Text { text: "• 0xB2: Fan 2 RPM (Low)"; color: #ff2a5f; font-size: 12px; }
+                            }
+                        }
+                    }
+                }
+
+                // TAB 5: SETTINGS & GUARDS
+                if root.active-tab == 5 : VerticalLayout {
+                    spacing: 16px;
+
+                    Rectangle {
+                        background: #151822;
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: #232838;
+
+                        VerticalLayout {
+                            padding: 20px;
+                            spacing: 16px;
+
+                            Text {
+                                text: "Hardware Stability & Safety Guards";
+                                color: #ffffff;
+                                font-size: 15px;
+                                font-weight: 700;
+                            }
+
+                            HorizontalLayout {
+                                alignment: space-between;
+                                VerticalLayout {
+                                    spacing: 2px;
+                                    Text { text: "Battery-Glitch Guard"; color: #ffffff; font-size: 13px; font-weight: 600; }
+                                    Text { text: "Prevents critical hibernate crashes caused by transient battery drop spikes on AC."; color: #9ca3af; font-size: 11px; }
+                                }
+                                Switch {
+                                    checked: root.glitch-guard-enabled;
+                                    toggled => { 
+                                        root.glitch-guard-enabled = !root.glitch-guard-enabled;
+                                        root.set-guard-setting("glitch", root.glitch-guard-enabled);
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                alignment: space-between;
+                                VerticalLayout {
+                                    spacing: 2px;
+                                    Text { text: "AC-Flicker Debounce Guard"; color: #ffffff; font-size: 13px; font-weight: 600; }
+                                    Text { text: "Debounces brief AC power transitions to eliminate fan oscillation under high load."; color: #9ca3af; font-size: 11px; }
+                                }
+                                Switch {
+                                    checked: root.flicker-guard-enabled;
+                                    toggled => { 
+                                        root.flicker-guard-enabled = !root.flicker-guard-enabled;
+                                        root.set-guard-setting("flicker", root.flicker-guard-enabled);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        background: #151822;
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: #232838;
+
+                        VerticalLayout {
+                            padding: 20px;
+                            spacing: 16px;
+
+                            Text {
+                                text: "Application Preferences";
+                                color: #ffffff;
+                                font-size: 15px;
+                                font-weight: 700;
+                            }
+
+                            HorizontalLayout {
+                                alignment: space-between;
+                                VerticalLayout {
+                                    spacing: 2px;
+                                    Text { text: "Minimize to System Tray on Close"; color: #ffffff; font-size: 13px; font-weight: 600; }
+                                    Text { text: "Clicking ✕ will keep OmenMon running smoothly in the system tray."; color: #9ca3af; font-size: 11px; }
+                                }
+                                Switch {
+                                    checked: root.minimize-to-tray-on-close;
+                                    toggled => { root.minimize-to-tray-on-close = !root.minimize-to-tray-on-close; }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                alignment: space-between;
+                                VerticalLayout {
+                                    spacing: 2px;
+                                    Text { text: "Start Minimized with Windows"; color: #ffffff; font-size: 13px; font-weight: 600; }
+                                    Text { text: "Launches OmenMon automatically on user logon in the background."; color: #9ca3af; font-size: 11px; }
+                                }
+                                Switch {
+                                    checked: root.autostart-enabled;
+                                    toggled => { 
+                                        root.autostart-enabled = !root.autostart-enabled;
+                                        root.set-guard-setting("autostart", root.autostart-enabled);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+}

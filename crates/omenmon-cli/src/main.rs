@@ -9,6 +9,7 @@ use crate::commands::diag::execute_diag_command;
 use crate::commands::ec::execute_ec_command;
 use crate::commands::ecmon::execute_ecmon_command;
 use crate::commands::fan::execute_fan_command;
+use crate::commands::gui::execute_gui_command;
 use crate::commands::probe::execute_probe_command;
 
 fn main() -> anyhow::Result<()> {
@@ -86,11 +87,7 @@ fn main() -> anyhow::Result<()> {
             execute_diag_command()?;
         }
         Some(Commands::Gui(args)) => {
-            println!("OmenMon GUI launcher:");
-            println!("  Minimize to tray: {}", args.minimize);
-            println!("  Toggle window: {}", args.toggle);
-            println!("Launching OmenMon GUI...");
-            // GUI launcher will connect to omenmon-gui binary in Phase 5
+            execute_gui_command(args.minimize, args.toggle)?;
         }
         None => {
             // Default when run with no arguments: show current cooling & hardware status

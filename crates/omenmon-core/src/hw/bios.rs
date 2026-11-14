@@ -22,6 +22,9 @@ pub struct BiosSession {
     instance_path: BSTR,
 }
 
+unsafe impl Send for BiosSession {}
+unsafe impl Sync for BiosSession {}
+
 // Global synchronization lock across threads to prevent ACPI/SMI mailbox collision
 static BIOS_LOCK: Mutex<()> = Mutex::new(());
 
