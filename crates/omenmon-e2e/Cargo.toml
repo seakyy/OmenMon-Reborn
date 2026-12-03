@@ -1,0 +1,13 @@
+[package]
+name = "omenmon-e2e"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+omenmon-core = { path = "../omenmon-core" }
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true

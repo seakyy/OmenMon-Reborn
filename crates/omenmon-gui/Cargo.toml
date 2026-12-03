@@ -1,0 +1,34 @@
+[package]
+name = "omenmon-gui"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "omenmon-gui"
+path = "src/main.rs"
+
+[dependencies]
+omenmon-core = { path = "../omenmon-core" }
+slint = { workspace = true }
+tray-icon = { workspace = true }
+muda = { workspace = true }
+serde = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+image = { version = "0.25", default-features = false, features = ["png", "ico"] }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Threading",
+    "Win32_System_Pipes",
+    "Win32_System_Com",
+    "Win32_Storage_FileSystem",
+    "Win32_Security",
+] }
+
+[build-dependencies]
+slint-build = { workspace = true }
+winresource = "0.1"
