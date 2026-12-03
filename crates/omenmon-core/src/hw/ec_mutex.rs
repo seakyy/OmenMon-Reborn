@@ -1,8 +1,13 @@
 use crate::error::{EcError, EcResult};
 use std::cell::Cell;
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT};
-use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+use windows::core::w;
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows::Win32::Storage::FileSystem::SYNCHRONIZE;
+use windows::Win32::System::Threading::{
+    CreateMutexW, OpenMutexW, ReleaseMutex, WaitForSingleObject, SYNCHRONIZATION_ACCESS_RIGHTS,
+};
 
 thread_local! {
     static EC_LOCK_QUIET: Cell<bool> = const { Cell::new(false) };
@@ -43,14 +48,22 @@ unsafe impl Sync for EcMutex {}
 
 impl EcMutex {
     pub fn open() -> EcResult<Self> {
-        let name_global: Vec<u16> = "Global\\Access_EC\0".encode_utf16().collect();
+        let global_name = w!("Global\\Access_EC");
         unsafe {
             // Try Global\Access_EC first (cross-session mutex across elevated processes)
-            let mut handle = CreateMutexW(None, false, PCWSTR(name_global.as_ptr()));
+            let mut handle = CreateMutexW(None, false, global_name);
+            if let Err(ref err) = handle {
+                if err.code() == ERROR_ACCESS_DENIED.to_hresult() {
+                    handle = OpenMutexW(
+                        SYNCHRONIZATION_ACCESS_RIGHTS(SYNCHRONIZE.0),
+                        false,
+                        global_name,
+                    );
+                }
+            }
             if handle.is_err() || handle.as_ref().map(|h| h.is_invalid()).unwrap_or(true) {
                 // Fallback to local Access_EC if Global namespace is restricted
-                let name_local: Vec<u16> = "Access_EC\0".encode_utf16().collect();
-                handle = CreateMutexW(None, false, PCWSTR(name_local.as_ptr()));
+                handle = CreateMutexW(None, false, w!("Access_EC"));
             }
 
             let handle = handle.map_err(|e| EcError::MutexOpenFailed(e.to_string()))?;

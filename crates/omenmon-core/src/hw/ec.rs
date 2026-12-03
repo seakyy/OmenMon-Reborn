@@ -165,14 +165,29 @@ impl EmbeddedController {
 
         let mut previous: u16 = 0;
         let mut have_previous = false;
+        let mut seen_ok = false;
+        let mut last_err: Option<EcError> = None;
 
         for _ in 0..self.retry_limit {
-            if let Ok(value) = self.read_word_internal(register) {
-                if have_previous && value == previous {
-                    return Ok(value);
+            match self.read_word_internal(register) {
+                Ok(value) => {
+                    seen_ok = true;
+                    if have_previous && value == previous {
+                        return Ok(value);
+                    }
+                    previous = value;
+                    have_previous = true;
                 }
-                previous = value;
-                have_previous = true;
+                Err(e) => {
+                    have_previous = false;
+                    last_err = Some(e);
+                }
+            }
+        }
+
+        if !seen_ok {
+            if let Some(err) = last_err {
+                return Err(err);
             }
         }
 
@@ -184,25 +199,39 @@ impl EmbeddedController {
         let _local_guard = EC_LOCAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _mutex_guard = self.acquire_lock(200)?;
 
+        self.write_byte_with_retry(register, value)?;
+        self.trace.record_write(register, value);
+        Ok(())
+    }
+
+    /// Write a 16-bit word to two consecutive registers (little-endian) under a single lock acquisition
+    pub fn write_word(&self, register: u8, value: u16) -> EcResult<()> {
+        let _local_guard = EC_LOCAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _mutex_guard = self.acquire_lock(200)?;
+
+        let low = (value & 0xFF) as u8;
+        let high = ((value >> 8) & 0xFF) as u8;
+        let reg_high = register.wrapping_add(1);
+
+        self.write_byte_with_retry(register, low)?;
+        self.write_byte_with_retry(reg_high, high)?;
+        self.trace.record_write(register, low);
+        self.trace.record_write(reg_high, high);
+        Ok(())
+    }
+
+    fn write_byte_with_retry(&self, register: u8, value: u8) -> EcResult<()> {
         for _ in 0..self.retry_limit {
-            if self.write_byte_internal(register, value).is_ok() {
-                self.trace.record_write(register, value);
-                return Ok(());
+            match self.write_byte_internal(register, value) {
+                Ok(()) => return Ok(()),
+                Err(EcError::WaitTimeout(_)) => {}
+                Err(e) => return Err(e),
             }
         }
         Err(EcError::WriteFailed(
             register,
             format!("0x{:02X} after {} retries", value, self.retry_limit),
         ))
-    }
-
-    /// Write a 16-bit word to two consecutive registers (little-endian)
-    pub fn write_word(&self, register: u8, value: u16) -> EcResult<()> {
-        let low = (value & 0xFF) as u8;
-        let high = ((value >> 8) & 0xFF) as u8;
-
-        self.write_byte(register, low)?;
-        self.write_byte(register.wrapping_add(1), high)
     }
 
     /// Atomic 256-byte EC dump under a single mutex lock (bypasses trace ring buffer to avoid flooding)
@@ -219,13 +248,13 @@ impl EmbeddedController {
 
     // ---------------- Low-Level Port Waiting & I/O ----------------
 
-    fn wait_for_status(&self, status: EcStatus, is_set: bool) -> bool {
+    fn wait_for_status(&self, status: EcStatus, is_set: bool) -> EcResult<bool> {
         for i in 0..self.wait_limit {
-            let val = self.driver.read_io_port(EcPort::Command as u32).unwrap_or(0);
+            let val = self.driver.read_io_port(EcPort::Command as u32)?;
             let check_val = if is_set { !val } else { val };
 
             if ((status as u8) & check_val) == 0 {
-                return true;
+                return Ok(true);
             }
 
             // Graduated backoff to relieve ACPI busy-loop shutdowns (Issue #88):
@@ -242,35 +271,32 @@ impl EmbeddedController {
                 std::hint::spin_loop();
             }
         }
-        false
+        Ok(false)
     }
 
-    fn wait_write(&self) -> bool {
+    fn wait_write(&self) -> EcResult<bool> {
         self.wait_for_status(EcStatus::InFull, false)
     }
 
-    fn wait_read(&self) -> bool {
-        let ok = self.wait_for_status(EcStatus::OutFull, true);
+    fn wait_read(&self) -> EcResult<bool> {
+        let ok = self.wait_for_status(EcStatus::OutFull, true)?;
         if ok {
             self.wait_read_fail_count.store(0, Ordering::Relaxed);
         } else {
             self.wait_read_fail_count.fetch_add(1, Ordering::Relaxed);
         }
-        ok
+        Ok(ok)
     }
 
     fn read_byte_internal(&self, register: u8) -> EcResult<u8> {
         for _ in 0..self.retry_limit {
-            if self.wait_write() {
-                let _ = self
-                    .driver
-                    .write_io_port(EcPort::Command as u32, EcCommand::Read as u8);
-                if self.wait_write() {
-                    let _ = self.driver.write_io_port(EcPort::Data as u32, register);
-                    if self.wait_write() && self.wait_read() {
-                        if let Ok(val) = self.driver.read_io_port(EcPort::Data as u32) {
-                            return Ok(val);
-                        }
+            if self.wait_write()? {
+                self.driver
+                    .write_io_port(EcPort::Command as u32, EcCommand::Read as u8)?;
+                if self.wait_write()? {
+                    self.driver.write_io_port(EcPort::Data as u32, register)?;
+                    if self.wait_write()? && self.wait_read()? {
+                        return self.driver.read_io_port(EcPort::Data as u32);
                     }
                 }
             }
@@ -288,14 +314,13 @@ impl EmbeddedController {
     }
 
     fn write_byte_internal(&self, register: u8, value: u8) -> EcResult<()> {
-        if self.wait_write() {
-            let _ = self
-                .driver
-                .write_io_port(EcPort::Command as u32, EcCommand::Write as u8);
-            if self.wait_write() {
-                let _ = self.driver.write_io_port(EcPort::Data as u32, register);
-                if self.wait_write() {
-                    let _ = self.driver.write_io_port(EcPort::Data as u32, value);
+        if self.wait_write()? {
+            self.driver
+                .write_io_port(EcPort::Command as u32, EcCommand::Write as u8)?;
+            if self.wait_write()? {
+                self.driver.write_io_port(EcPort::Data as u32, register)?;
+                if self.wait_write()? {
+                    self.driver.write_io_port(EcPort::Data as u32, value)?;
                     return Ok(());
                 }
             }
@@ -554,5 +579,217 @@ mod tests {
         assert_eq!(ec_dyn.read_byte(0x10).unwrap(), 0x42);
         ec_dyn.notify_resume(10);
         assert!(ec_dyn.is_in_resume_grace());
+    }
+
+    struct FailingPortIo {
+        fail_reads: bool,
+        fail_writes: bool,
+    }
+
+    impl EcPortIo for FailingPortIo {
+        fn read_io_port(&self, port: u32) -> EcResult<u8> {
+            if self.fail_reads {
+                return Err(EcError::ExecuteFailed(format!("read_io_port(0x{:X}) failed", port)));
+            }
+            if port == EcPort::Command as u32 {
+                return Ok(EcStatus::OutFull as u8);
+            }
+            Ok(0)
+        }
+
+        fn write_io_port(&self, port: u32, _value: u8) -> EcResult<()> {
+            if self.fail_writes {
+                return Err(EcError::ExecuteFailed(format!(
+                    "write_io_port(0x{:X}) failed",
+                    port
+                )));
+            }
+            Ok(())
+        }
+    }
+
+    struct CountingLock {
+        locks: std::sync::Arc<AtomicU64>,
+    }
+
+    impl EcLockBackend for CountingLock {
+        fn lock(&self, _timeout_ms: u32) -> EcResult<Box<dyn EcLockGuard>> {
+            self.locks.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(DummyGuard))
+        }
+    }
+
+    struct FailAfterWritesPortIo {
+        writes_before_fail: usize,
+        write_count: std::sync::atomic::AtomicUsize,
+    }
+
+    impl EcPortIo for FailAfterWritesPortIo {
+        fn read_io_port(&self, port: u32) -> EcResult<u8> {
+            if port == EcPort::Command as u32 {
+                return Ok(EcStatus::OutFull as u8);
+            }
+            Ok(0)
+        }
+
+        fn write_io_port(&self, port: u32, _value: u8) -> EcResult<()> {
+            let idx = self.write_count.fetch_add(1, Ordering::SeqCst);
+            if idx >= self.writes_before_fail {
+                return Err(EcError::ExecuteFailed(format!(
+                    "write_io_port(0x{:X}) injected failure at write #{}",
+                    port, idx
+                )));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_driver_io_failures_return_err_and_record_no_trace() {
+        // 1. Failing reads (wait_for_status fails immediately instead of .unwrap_or(0))
+        let ec_read_fail = EmbeddedController::with_backends(
+            Box::new(FailingPortIo {
+                fail_reads: true,
+                fail_writes: true,
+            }),
+            Box::new(MockLock { fail_timeout: false }),
+        );
+        assert!(matches!(
+            ec_read_fail.write_byte(0x2E, 0x55),
+            Err(EcError::ExecuteFailed(_))
+        ));
+        assert!(matches!(
+            ec_read_fail.write_word(0x2E, 0x1234),
+            Err(EcError::ExecuteFailed(_))
+        ));
+        assert!(matches!(
+            ec_read_fail.read_byte(0x2E),
+            Err(EcError::ExecuteFailed(_))
+        ));
+        assert!(matches!(
+            ec_read_fail.read_word(0x2E),
+            Err(EcError::ExecuteFailed(_))
+        ));
+        assert!(ec_read_fail.trace_snapshot().is_empty());
+
+        // 2. Command status reads succeed, write_io_port fails
+        let ec_write_fail = EmbeddedController::with_backends(
+            Box::new(FailingPortIo {
+                fail_reads: false,
+                fail_writes: true,
+            }),
+            Box::new(MockLock { fail_timeout: false }),
+        );
+        assert!(matches!(
+            ec_write_fail.write_byte(0x2E, 0x55),
+            Err(EcError::ExecuteFailed(_))
+        ));
+        assert!(matches!(
+            ec_write_fail.write_word(0x2E, 0x1234),
+            Err(EcError::ExecuteFailed(_))
+        ));
+        assert!(matches!(
+            ec_write_fail.read_byte(0x2E),
+            Err(EcError::ExecuteFailed(_))
+        ));
+        assert!(ec_write_fail.trace_snapshot().is_empty());
+
+        // 3. write_word succeeds on low byte (3 port writes) then fails on high byte -> 0 trace entries
+        let locks = std::sync::Arc::new(AtomicU64::new(0));
+        let ec_partial_word_fail = EmbeddedController::with_backends(
+            Box::new(FailAfterWritesPortIo {
+                writes_before_fail: 3,
+                write_count: std::sync::atomic::AtomicUsize::new(0),
+            }),
+            Box::new(CountingLock {
+                locks: locks.clone(),
+            }),
+        );
+        assert!(matches!(
+            ec_partial_word_fail.write_word(0x2E, 0x1234),
+            Err(EcError::ExecuteFailed(_))
+        ));
+        assert_eq!(locks.load(Ordering::SeqCst), 1);
+        assert!(ec_partial_word_fail.trace_snapshot().is_empty());
+    }
+
+    #[test]
+    fn test_write_word_uses_single_lock_and_records_both_bytes_on_success() {
+        let locks = std::sync::Arc::new(AtomicU64::new(0));
+        let ec = EmbeddedController::with_backends(
+            Box::new(MockEcPortIo::new([0u8; 256])),
+            Box::new(CountingLock {
+                locks: locks.clone(),
+            }),
+        );
+        ec.write_word(0x30, 0xABCD).unwrap();
+        assert_eq!(locks.load(Ordering::SeqCst), 1);
+        assert_eq!(ec.read_byte(0x30).unwrap(), 0xCD);
+        assert_eq!(ec.read_byte(0x31).unwrap(), 0xAB);
+
+        let snap = ec.trace_snapshot();
+        assert_eq!(snap[0].op, EcTraceOp::Write);
+        assert_eq!(snap[0].register, 0x30);
+        assert_eq!(snap[0].value, 0xCD);
+        assert_eq!(snap[1].op, EcTraceOp::Write);
+        assert_eq!(snap[1].register, 0x31);
+        assert_eq!(snap[1].value, 0xAB);
+    }
+
+    #[test]
+    fn test_read_word_consecutive_and_wait_timeout_vs_torn_read() {
+        // All attempts time out -> WaitTimeout (NOT TornRead)
+        let ec_timeout = EmbeddedController::with_backends(
+            Box::new(ObNeverReadyPort),
+            Box::new(MockLock { fail_timeout: false }),
+        );
+        assert!(matches!(
+            ec_timeout.read_word(0xB0),
+            Err(EcError::WaitTimeout(_))
+        ));
+
+        // Attempt 1 = Ok(0x1234), Attempt 2 = Err(WaitTimeout), Attempt 3 = Ok(0x1234)
+        // Non-consecutive matching reads must NOT pass -> Err(EcError::TornRead(0xB0))
+        struct WordAttemptTimeoutPort {
+            reads_seen: std::sync::atomic::AtomicUsize,
+            cmd_writes: std::sync::atomic::AtomicUsize,
+        }
+        impl EcPortIo for WordAttemptTimeoutPort {
+            fn read_io_port(&self, port: u32) -> EcResult<u8> {
+                if port == EcPort::Command as u32 {
+                    // Attempt 1 does 2 cmd_writes (0, 1). Attempt 2's first byte retries 3 times (cmd_writes 2, 3, 4 -> w in 3..=5).
+                    let w = self.cmd_writes.load(Ordering::SeqCst);
+                    if (3..=5).contains(&w) {
+                        // IBF=0, OBF=0 -> WaitRead fails!
+                        return Ok(0);
+                    }
+                    return Ok(EcStatus::OutFull as u8);
+                }
+                if port == EcPort::Data as u32 {
+                    let idx = self.reads_seen.fetch_add(1, Ordering::SeqCst);
+                    return Ok(if idx % 2 == 0 { 0x34 } else { 0x12 });
+                }
+                Ok(0)
+            }
+            fn write_io_port(&self, port: u32, _value: u8) -> EcResult<()> {
+                if port == EcPort::Command as u32 {
+                    self.cmd_writes.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(())
+            }
+        }
+
+        let mut ec_gap = EmbeddedController::with_backends(
+            Box::new(WordAttemptTimeoutPort {
+                reads_seen: std::sync::atomic::AtomicUsize::new(0),
+                cmd_writes: std::sync::atomic::AtomicUsize::new(0),
+            }),
+            Box::new(MockLock { fail_timeout: false }),
+        );
+        ec_gap.wait_limit = 2;
+        ec_gap.wait_spin_count = 1;
+        ec_gap.wait_yield_count = 1;
+        let res = ec_gap.read_word(0xB0);
+        assert!(matches!(res, Err(EcError::TornRead(0xB0))));
     }
 }

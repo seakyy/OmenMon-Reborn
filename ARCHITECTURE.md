@@ -1,6 +1,16 @@
 # OmenMon-Reborn: Architecture Notes
 
-This document explains the design decisions behind the changes introduced in **OmenMon-Reborn**. It is aimed at contributors and anyone reviewing the code.
+This document explains the design decisions behind **OmenMon-Reborn**. It is aimed at contributors and anyone reviewing the code.
+
+---
+
+## v2.0.0 Rust Rewrite — Workspace & HAL Trait Boundaries
+
+On branch `v2.0.0`, OmenMon-Reborn is structured as a 4-member synchronous Rust workspace (`crates/omenmon-core`, `crates/omenmon-cli`, `crates/omenmon-gui`, `crates/omenmon-e2e`):
+
+- **Testable Hardware Abstraction Layer (`omenmon-core::hw::traits`)**: All hardware and OS interfaces (`EcIo`, `BiosClient`, `WmiSysInfo`, `PowerStatusSource`, `Clock`, `TaskSchedulerBackend`) sit behind object-safe traits, with lower-level `EcPortIo`, `EcLockBackend`, and `BiosTransport` injection points for deterministic mock testing without live EC writes or elevated privileges.
+- **Safety & Error Semantics**: EC driver I/O errors propagate cleanly without phantom trace writes; `read_word` enforces consecutive identical reads (`EcError::TornRead` vs `WaitTimeout`); `write_word` holds `EC_LOCAL_LOCK` + `Global\Access_EC` atomically; `8E41` (Transcend 14) firmware-freeze skips, readback warnings, `TNT2–5` exclusion, and zero outbound network telemetry are preserved.
+- **Status & Roadmap**: See [`docs/V2_STATUS.md`](docs/V2_STATUS.md) for the complete M1 implementation record, improvements over C# v1.x, and the M2–M6 / E2E roadmap.
 
 ---
 

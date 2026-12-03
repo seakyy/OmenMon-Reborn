@@ -288,7 +288,10 @@ impl Default for ColorTable {
 impl ColorTable {
     pub fn from_bytes(data: &[u8]) -> Self {
         if data.is_empty() {
-            return Self::default();
+            return Self {
+                zone_count: 0,
+                ..Default::default()
+            };
         }
         let zone_count = data[0].min(3);
         let mut zones = [RgbColor::default(); 4];
@@ -687,6 +690,9 @@ mod tests {
         assert_eq!(restored.zones[1], RgbColor::new(0, 255, 0));
         assert_eq!(restored.zones[2], RgbColor::new(0, 0, 255));
         assert_eq!(restored.zones[3], RgbColor::new(255, 255, 255));
+
+        let empty = ColorTable::from_bytes(&[]);
+        assert_eq!(empty.zone_count, 0);
     }
 
     #[test]

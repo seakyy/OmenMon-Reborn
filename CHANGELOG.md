@@ -5,6 +5,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [2.0.0-dev (M1)] - 2026-12-03
+
+> **Rust v2.0.0 Workspace Migration & Hardened Hardware Abstraction Layer (Milestone M1).**
+> See `docs/V2_STATUS.md` for full status, architectural improvements over v1.x, and the M2–M6 roadmap.
+
+### Added
+
+- **Rust Workspace (`v2.0.0` branch):**
+  - Migrated to a 4-crate Cargo workspace (`omenmon-core`, `omenmon-cli`, `omenmon-gui`, `omenmon-e2e`) while preserving `OmenMon.xml`, `OmenMon.manifest`, `Resources/` (`LpcACPIEC.bin`, `IoMon.ttf`, icons/images), and documentation.
+- **Testable Hardware Abstraction Layer (`omenmon-core::hw::traits`):**
+  - Added object-safe traits `EcIo`, `BiosClient`, `WmiSysInfo`, `PowerStatusSource`, `Clock`, and `TaskSchedulerBackend` enabling mock-driven unit and integration testing without live EC writes or elevated privileges.
+- **PawnIO, EC, WMI BIOS & System Info Hardening:**
+  - `PawnIoDriver`: Added `pawnio_version()`, `FreeLibrary` cleanup on all error/drop paths, `LpcACPIEC.bin` sidecar/embedded resolution, and NUL-safe UTF-16 registry `InstallDir` decoding.
+  - `EmbeddedController`: Added `EcPortIo`/`EcLockBackend` injection, 1024-entry `EcTrace` ring buffer, 15 s resume grace period (`notify_resume`/`is_in_resume_grace`), `EcQuietGuard`, `lock_timeout_count`, single-lock atomic `write_word`, and consecutive torn-read `EcError::TornRead` vs `WaitTimeout` handling.
+  - `EcMutex`: Added `OpenMutexW(SYNCHRONIZATION)` fallback on `Global\Access_EC` `ERROR_ACCESS_DENIED` before local `Access_EC` fallback.
+  - `BiosSession` & `bios_types`: Dynamic `hpqBIntM` `InstanceName` query with WMI-escaped fallback, all 12 `8E41` Transcend 14 firmware-freeze skips, `tracing::warn!` on empty/failed `Win32_BaseBoard` `board_id`, `0x57` (87 °C) `peak_temperature` default + 200 ms double-write in `set_gpu_power`, readback verification warnings in `set_max_fan`/`set_fan_table`, 42-level `FanTable`, `RgbColor::to_u32_rgb()`, `AnimTable`, `GpuPowerLevel`, `SysGpuModeSwitch`, `FanMode::parse_str` (`boot`, `l0`–`l8`), and `WmiSysInfo` (`Win32_BIOS`, `Win32_OperatingSystem`, `Win32_ComputerSystem`).
+  - Added mock-based HAL unit tests across `omenmon-core`, `omenmon-cli`, `omenmon-gui`, and `omenmon-e2e` (73 passed, 0 failed, 3 live-hardware `#[ignore]`d).
+
+### Fixed
+
+- **Silent EC Driver I/O Failure (`hw/ec.rs`):** Propagated `EcPortIo::read_io_port` and `write_io_port` errors in `wait_for_status`, `read_byte_internal`, and `write_byte_internal` instead of `.unwrap_or(0)` / `let _ = ...`, eliminating false `Ok(())` returns and phantom `EcTraceOp::Write` records on driver failures.
+- **False-Positive Keyboard RGB Support (`hw/bios_types.rs`, `hw/bios.rs`):** `ColorTable::from_bytes(&[])` and `BiosSession::get_color_table()` on soft-failed/empty responses now return `zone_count: 0` instead of `3`, preventing `has_kbd_color_support()` from returning `true` when `GetColorTable` soft-fails.
+- **Empty/Null `SAFEARRAY` Guard (`hw/bios.rs`):** Guarded `get_bytes_from_variant` against `count == 0 || p_data.is_null()` prior to `std::slice::from_raw_parts`.
+
 ## [1.6.2-reborn] - 2026-11-14
 
 > **Embedded Controller Lock Resiliency, Transcend 14 Hardening & Silent BIOS Fan Write Detection.**

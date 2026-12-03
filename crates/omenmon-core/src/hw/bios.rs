@@ -22,7 +22,7 @@ use windows::Win32::System::Wmi::{
     WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_GENERIC_FLAG_TYPE, WBEM_INFINITE,
 };
 
-const FALLBACK_HPQBINTM_PATH: &str = r#"hpqBIntM.InstanceName="ACPI\PNP0C14\0_0""#;
+const FALLBACK_HPQBINTM_PATH: &str = r#"hpqBIntM.InstanceName="ACPI\\PNP0C14\\0_0""#;
 
 pub trait BiosTransport: Send + Sync {
     fn send_raw(
@@ -289,11 +289,23 @@ pub struct BiosSession {
 
 impl BiosSession {
     pub fn connect() -> BiosResult<Self> {
-        let board_id = WmiInfo::connect()
-            .ok()
-            .and_then(|w| w.get_baseboard().ok())
-            .map(|b| b.product)
-            .unwrap_or_default();
+        let board_id = match WmiInfo::connect().and_then(|w| w.get_baseboard()) {
+            Ok(bb) => {
+                if bb.product.trim().is_empty() {
+                    tracing::warn!(
+                        "WMI Win32_BaseBoard returned empty board_id; Transcend 14 (8E41) firmware-freeze skips cannot be auto-detected"
+                    );
+                }
+                bb.product
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "Failed to query Win32_BaseBoard for board_id ({}); Transcend 14 (8E41) firmware-freeze skips cannot be auto-detected",
+                    err
+                );
+                String::new()
+            }
+        };
         Self::connect_with_board_id(board_id)
     }
 
@@ -428,6 +440,12 @@ impl BiosSession {
         }
         let (rc, data) = self.send(BiosCmd::Keyboard, 0x02, Some(&[0, 0, 0, 0]), 128)?;
         self.check(rc, false)?;
+        if rc != 0 || data.is_empty() {
+            return Ok(ColorTable {
+                zone_count: 0,
+                ..Default::default()
+            });
+        }
         Ok(ColorTable::from_bytes(&data))
     }
 
@@ -962,6 +980,10 @@ unsafe fn get_bytes_from_variant(var: &VARIANT) -> Vec<u8> {
                 if SafeArrayAccessData(psa, &mut p_data).is_ok() {
                     let bound = (*psa).rgsabound[0];
                     let count = bound.cElements as usize;
+                    if count == 0 || p_data.is_null() {
+                        let _ = SafeArrayUnaccessData(psa);
+                        return Vec::new();
+                    }
                     let slice = std::slice::from_raw_parts(p_data as *const u8, count);
                     let result = slice.to_vec();
                     let _ = SafeArrayUnaccessData(psa);
@@ -1234,5 +1256,26 @@ mod tests {
         let recorded = calls.lock().unwrap();
         assert!(recorded.iter().any(|c| c.cmd_type == 0x07 && c.out_size == 0));
         assert!(recorded.iter().any(|c| c.cmd_type == 0x06 && c.out_size == 128));
+    }
+
+    #[test]
+    fn test_has_kbd_color_support_false_on_soft_failed_empty_color_table() {
+        let (transport, _) = MockTransport::new(|call| match (call.cmd, call.cmd_type) {
+            (0x20009, 0x01) => Ok((0, vec![1, 0, 0, 0])), // has_backlight() == true
+            (0x20009, 0x02) => Ok((4, vec![])),           // soft-fail rc=4 with empty data
+            _ => Ok((0, vec![])),
+        });
+        let session = BiosSession::with_transport(Box::new(transport), "8BA2", MockClock::new());
+        assert!(session.has_backlight().unwrap());
+        assert_eq!(session.get_color_table().unwrap().zone_count, 0);
+        assert!(!session.has_kbd_color_support().unwrap());
+    }
+
+    #[test]
+    fn test_fallback_hpqbintm_path_is_wmi_escaped() {
+        assert_eq!(
+            FALLBACK_HPQBINTM_PATH,
+            r#"hpqBIntM.InstanceName="ACPI\\PNP0C14\\0_0""#
+        );
     }
 }

@@ -268,13 +268,26 @@ fn read_registry_install_dir() -> Option<String> {
 
             let _ = RegCloseKey(hkey);
 
-            if query_res.is_ok() && buf_size > 2 {
-                let len = (buf_size as usize / 2).saturating_sub(1);
-                return Some(String::from_utf16_lossy(&buf[..len]));
+            if query_res.is_ok() && buf_size >= 2 {
+                return decode_reg_sz_utf16(&buf, buf_size);
             }
         }
     }
     None
+}
+
+fn decode_reg_sz_utf16(buf: &[u16], buf_size: u32) -> Option<String> {
+    let u16_len = (buf_size as usize / 2).min(buf.len());
+    if u16_len == 0 {
+        return None;
+    }
+    let decoded = String::from_utf16_lossy(&buf[..u16_len]);
+    let trimmed = decoded.trim_end_matches('\0');
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 fn load_module_blob() -> (Vec<u8>, &'static str) {
@@ -300,5 +313,25 @@ mod tests {
     fn test_embedded_lpc_blob_is_non_empty() {
         assert!(!EMBEDDED_LPC_BLOB.is_empty());
         assert!(EMBEDDED_LPC_BLOB.len() >= 1024);
+    }
+
+    #[test]
+    fn test_decode_reg_sz_utf16_handles_nul_and_non_nul_termination() {
+        let nul_terminated: Vec<u16> = "C:\\Program Files\\PawnIO\0"
+            .encode_utf16()
+            .collect();
+        assert_eq!(
+            decode_reg_sz_utf16(&nul_terminated, (nul_terminated.len() * 2) as u32),
+            Some("C:\\Program Files\\PawnIO".to_string())
+        );
+
+        let no_nul: Vec<u16> = "C:\\PawnIO".encode_utf16().collect();
+        assert_eq!(
+            decode_reg_sz_utf16(&no_nul, (no_nul.len() * 2) as u32),
+            Some("C:\\PawnIO".to_string())
+        );
+
+        let only_nuls = [0u16, 0u16];
+        assert_eq!(decode_reg_sz_utf16(&only_nuls, 4), None);
     }
 }
