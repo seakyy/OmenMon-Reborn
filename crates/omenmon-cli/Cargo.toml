@@ -1,0 +1,25 @@
+[package]
+name = "omenmon-cli"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "omenmon"
+path = "src/main.rs"
+
+[dependencies]
+omenmon-core = { path = "../omenmon-core" }
+anyhow.workspace = true
+clap.workspace = true
+comfy-table.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+] }
+
+[build-dependencies]
+winresource = "0.1"

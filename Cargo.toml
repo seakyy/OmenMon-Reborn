@@ -1,0 +1,34 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/omenmon-core",
+    "crates/omenmon-cli",
+    "crates/omenmon-gui",
+    "crates/omenmon-e2e",
+]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2024"
+authors = ["OmenMon Contributors"]
+license = "GPL-3.0-or-later"
+repository = "https://github.com/seakyy/OmenMon-Reborn"
+
+[workspace.dependencies]
+thiserror = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+quick-xml = "0.37"
+ab_glyph = "0.2.32"
+tempfile = "3.27"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4.5", features = ["derive", "cargo"] }
+comfy-table = "8.0"
+anyhow = "1.0"
+windows = "0.62.2"
+slint = "1.18"
+slint-build = "1.18"
+tray-icon = "0.26"
+muda = "0.21"
