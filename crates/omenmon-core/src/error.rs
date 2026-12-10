@@ -14,6 +14,15 @@ pub enum OmenError {
     #[error("Platform error: {0}")]
     Platform(String),
 
+    #[error("Calibration error: {0}")]
+    Calibration(String),
+
+    #[error("IPC error: {0}")]
+    Ipc(String),
+
+    #[error("System info / WMI error: {0}")]
+    Wmi(String),
+
     #[error("Task scheduler error: {0}")]
     Task(String),
 
@@ -55,6 +64,12 @@ pub enum BiosError {
 
     #[error("BIOS interface is not initialized")]
     NotInitialized,
+
+    #[error("BIOS feature '{0}' blocked on board '{1}' to prevent firmware freeze")]
+    FirmwareSafetySkip(&'static str, String),
+
+    #[error("BIOS readback mismatch: {0}")]
+    ReadbackMismatch(String),
 }
 
 #[derive(Error, Debug)]
@@ -71,6 +86,9 @@ pub enum EcError {
     #[error("PawnIO execution failed for function '{0}'")]
     ExecuteFailed(String),
 
+    #[error("Failed to open EC mutex: {0}")]
+    MutexOpenFailed(String),
+
     #[error("Timeout waiting to acquire Embedded Controller mutex ({0} ms)")]
     MutexTimeout(u32),
 
@@ -79,6 +97,9 @@ pub enum EcError {
 
     #[error("Torn read detected on register 0x{0:02X} after retry limit")]
     TornRead(u8),
+
+    #[error("EC write failed on register 0x{0:02X}: {1}")]
+    WriteFailed(u8, String),
 
     #[error("Embedded Controller is not initialized")]
     NotInitialized,

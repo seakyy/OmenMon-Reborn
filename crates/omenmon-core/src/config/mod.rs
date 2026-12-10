@@ -1,178 +1,803 @@
 pub mod models;
+pub mod xml_schema;
 
+use crate::config::models::find_model_case_insensitive;
 use crate::error::{ConfigError, Result};
+use crate::hw::bios_types::{FanMode, GpuPowerLevel};
 use crate::hw::preset::PlatformPreset;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+
+pub const TEMPERATURE_SENSOR_MAX: usize = 9;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SensorSource {
+    Ec,
+    Bios,
+}
+
+impl SensorSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ec => "EC",
+            Self::Bios => "BIOS",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TemperatureSensorConfig {
+    pub name: String,
+    pub source: SensorSource,
+    pub reg: u8,
+    pub use_flag: bool,
+}
+
+pub fn default_temperature_sensors() -> Vec<TemperatureSensorConfig> {
+    vec![
+        TemperatureSensorConfig {
+            name: "CPUT".into(),
+            source: SensorSource::Ec,
+            reg: 0x57,
+            use_flag: true,
+        },
+        TemperatureSensorConfig {
+            name: "GPTM".into(),
+            source: SensorSource::Ec,
+            reg: 0xB7,
+            use_flag: true,
+        },
+        TemperatureSensorConfig {
+            name: "BIOS".into(),
+            source: SensorSource::Bios,
+            reg: 0,
+            use_flag: false,
+        },
+        TemperatureSensorConfig {
+            name: "RTMP".into(),
+            source: SensorSource::Ec,
+            reg: 0x58,
+            use_flag: true,
+        },
+        TemperatureSensorConfig {
+            name: "TMP1".into(),
+            source: SensorSource::Ec,
+            reg: 0x59,
+            use_flag: true,
+        },
+        TemperatureSensorConfig {
+            name: "TNT2".into(),
+            source: SensorSource::Ec,
+            reg: 0x47,
+            use_flag: false,
+        },
+        TemperatureSensorConfig {
+            name: "TNT3".into(),
+            source: SensorSource::Ec,
+            reg: 0x48,
+            use_flag: false,
+        },
+        TemperatureSensorConfig {
+            name: "TNT4".into(),
+            source: SensorSource::Ec,
+            reg: 0x49,
+            use_flag: false,
+        },
+        TemperatureSensorConfig {
+            name: "TNT5".into(),
+            source: SensorSource::Ec,
+            reg: 0x4B,
+            use_flag: false,
+        },
+    ]
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FanProgramLevelConfig {
+    pub temperature: u8,
+    pub cpu_level: u8,
+    pub gpu_level: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FanProgramConfig {
+    pub name: String,
+    pub fan_mode: FanMode,
+    pub gpu_power: GpuPowerLevel,
+    pub levels: Vec<FanProgramLevelConfig>,
+}
+
+impl Default for FanProgramConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            fan_mode: FanMode::Default,
+            gpu_power: GpuPowerLevel::Minimum,
+            levels: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyCustomActionConfig {
+    pub enabled: bool,
+    pub exec_cmd: String,
+    pub exec_args: String,
+    pub minimized: bool,
+}
+
+impl Default for KeyCustomActionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            exec_cmd: String::new(),
+            exec_args: String::new(),
+            minimized: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomPresetConfig {
+    pub mode: FanMode,
+    pub gpu_power: GpuPowerLevel,
+    pub max_rpm: bool,
+    pub fan0_level: u8,
+    pub fan1_level: u8,
+}
+
+impl Default for CustomPresetConfig {
+    fn default() -> Self {
+        Self {
+            mode: FanMode::Default,
+            gpu_power: GpuPowerLevel::Medium,
+            max_rpm: false,
+            fan0_level: 0,
+            fan1_level: 0,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
-    #[serde(default = "default_false")]
     pub auto_config: bool,
-
-    #[serde(default = "default_true")]
     pub auto_startup: bool,
-
-    #[serde(default = "default_true")]
     pub bios_error_reporting: bool,
-
-    #[serde(default = "default_heartbeat")]
     pub bios_heartbeat_interval_ms: u32,
-
-    #[serde(default = "default_true")]
     pub bios_heartbeat_pause_on_battery: bool,
 
-    #[serde(default = "default_true")]
     pub ac_flicker_guard: bool,
-
-    #[serde(default = "default_10000")]
     pub ac_flicker_hold_ms: u32,
+    pub ac_flicker_confirm_samples: u16,
+    pub ac_flicker_confirm_interval_ms: u16,
+    pub ac_flicker_max_deferral_ms: u32,
+    pub ac_flicker_passive_poll: bool,
 
-    #[serde(default = "default_true")]
     pub battery_glitch_guard: bool,
-
-    #[serde(default = "default_30")]
     pub battery_glitch_drop_percent: u8,
-
-    #[serde(default = "default_5000")]
     pub battery_glitch_window_ms: u32,
-
-    #[serde(default = "default_30000")]
     pub battery_glitch_hold_ms: u32,
+    pub battery_glitch_guard_on_battery: bool,
+    pub battery_glitch_guard_disable_timeout: bool,
+    pub battery_glitch_guard_hold_always: bool,
 
-    #[serde(default = "default_true")]
+    pub display_off_keep_awake: bool,
     pub fan_data_pipe_server: bool,
+    pub temperature_use_fahrenheit: bool,
+    pub thermal_panic_enabled: bool,
+    pub thermal_panic_temperature: u8,
+    pub thermal_panic_hysteresis: u8,
 
-    #[serde(default)]
-    pub color_presets: HashMap<String, String>,
+    pub ec_fail_limit: u16,
+    pub ec_mon_interval: u16,
+    pub ec_mutex_timeout: u16,
+    pub ec_retry_limit: u16,
+    pub ec_wait_limit: u16,
+    pub ec_wait_spin_count: u16,
+    pub ec_wait_yield_count: u16,
 
-    #[serde(default)]
+    pub fan_countdown_extend_always: bool,
+    pub fan_countdown_extend_interval: u16,
+    pub fan_countdown_extend_threshold: u16,
+    pub fan_level_max: u16,
+    pub fan_level_min: u16,
+    pub fan_level_need_manual: bool,
+    pub fan_level_use_ec: bool,
+    pub fan_program_default: String,
+    pub fan_program_default_alt: String,
+    pub fan_program_mode_check_first: bool,
+    pub fan_program_shared_temperature: bool,
+    pub fan_program_suspend: bool,
+
+    pub gpu_power_default: String,
+    pub gpu_power_set_interval: u16,
+
+    pub gui_close_window_exit: bool,
+    pub gui_dpi_change_resize: bool,
+    pub gui_dynamic_icon: bool,
+    pub gui_dynamic_icon_has_background: bool,
+    pub gui_stay_on_top: bool,
+    pub gui_sys_info_font_size: u16,
+    pub gui_tip_duration: u16,
+
+    pub key_custom_action: KeyCustomActionConfig,
+    pub key_toggle_color_preset: bool,
+    pub key_toggle_color_preset_silent: bool,
+    pub key_toggle_fan_program: bool,
+    pub key_toggle_fan_program_cycle_all: bool,
+    pub key_toggle_fan_program_show_gui_first: bool,
+    pub key_toggle_fan_program_silent: bool,
+
+    pub preset_refresh_rate_high: u16,
+    pub preset_refresh_rate_low: u16,
+
+    pub update_icon_interval: u16,
+    pub update_monitor_interval: u16,
+    pub update_program_interval: u16,
+
+    pub color_presets: BTreeMap<String, String>,
+    pub fan_programs: BTreeMap<String, FanProgramConfig>,
+    pub temperature_sensors: Vec<TemperatureSensorConfig>,
     pub models: HashMap<String, PlatformPreset>,
+    pub custom_preset: CustomPresetConfig,
+    pub messages: BTreeMap<String, String>,
 }
-
-fn default_false() -> bool { false }
-fn default_true() -> bool { true }
-fn default_heartbeat() -> u32 { 30000 }
-fn default_10000() -> u32 { 10000 }
-fn default_5000() -> u32 { 5000 }
-fn default_30000() -> u32 { 30000 }
-fn default_30() -> u8 { 30 }
 
 impl Default for AppConfig {
     fn default() -> Self {
-        let mut color_presets = HashMap::new();
-        color_presets.insert("All Amber".into(), "FF8800:FF8800:FF8800:FF8800".into());
-        color_presets.insert("All White".into(), "FFFFFF:FFFFFF:FFFFFF:FFFFFF".into());
-        color_presets.insert("Cyan Magenta Yellow".into(), "FFFF00:FF0080:3AE5E7:FFFF00".into());
-        color_presets.insert("Red Green Blue".into(), "0000FF:00FF00:FF0000:FFFFFF".into());
+        Self::from_xml_str(models::EMBEDDED_XML).unwrap_or_else(|_| Self::code_defaults())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct LegacyTomlConfig {
+    auto_config: Option<bool>,
+    auto_startup: Option<bool>,
+    bios_error_reporting: Option<bool>,
+    bios_heartbeat_interval_ms: Option<u32>,
+    bios_heartbeat_pause_on_battery: Option<bool>,
+    ac_flicker_guard: Option<bool>,
+    ac_flicker_hold_ms: Option<u32>,
+    battery_glitch_guard: Option<bool>,
+    battery_glitch_drop_percent: Option<u8>,
+    battery_glitch_window_ms: Option<u32>,
+    battery_glitch_hold_ms: Option<u32>,
+    fan_data_pipe_server: Option<bool>,
+    color_presets: Option<HashMap<String, String>>,
+    models: Option<HashMap<String, PlatformPreset>>,
+}
+
+impl AppConfig {
+    pub fn code_defaults() -> Self {
+        let mut color_presets = BTreeMap::new();
+        color_presets.insert("DefaultApp".into(), "0080FF:00FF00:00FF00:FFFFFF".into());
+        color_presets.insert("DefaultOem".into(), "0F84FA:710FFA:F9350F:FAAC0F".into());
 
         Self {
             auto_config: false,
-            auto_startup: true,
+            auto_startup: false,
             bios_error_reporting: true,
             bios_heartbeat_interval_ms: 30000,
             bios_heartbeat_pause_on_battery: true,
+
             ac_flicker_guard: true,
             ac_flicker_hold_ms: 10000,
+            ac_flicker_confirm_samples: 3,
+            ac_flicker_confirm_interval_ms: 250,
+            ac_flicker_max_deferral_ms: 60000,
+            ac_flicker_passive_poll: true,
+
             battery_glitch_guard: true,
             battery_glitch_drop_percent: 30,
             battery_glitch_window_ms: 5000,
             battery_glitch_hold_ms: 30000,
+            battery_glitch_guard_on_battery: false,
+            battery_glitch_guard_disable_timeout: false,
+            battery_glitch_guard_hold_always: false,
+
+            display_off_keep_awake: true,
             fan_data_pipe_server: true,
+            temperature_use_fahrenheit: false,
+            thermal_panic_enabled: false,
+            thermal_panic_temperature: 90,
+            thermal_panic_hysteresis: 5,
+
+            ec_fail_limit: 15,
+            ec_mon_interval: 1000,
+            ec_mutex_timeout: 200,
+            ec_retry_limit: 3,
+            ec_wait_limit: 30,
+            ec_wait_spin_count: 5,
+            ec_wait_yield_count: 10,
+
+            fan_countdown_extend_always: false,
+            fan_countdown_extend_interval: 120,
+            fan_countdown_extend_threshold: 5,
+            fan_level_max: 55,
+            fan_level_min: 20,
+            fan_level_need_manual: false,
+            fan_level_use_ec: false,
+            fan_program_default: String::new(),
+            fan_program_default_alt: String::new(),
+            fan_program_mode_check_first: false,
+            fan_program_shared_temperature: false,
+            fan_program_suspend: true,
+
+            gpu_power_default: "Maximum".into(),
+            gpu_power_set_interval: 200,
+
+            gui_close_window_exit: false,
+            gui_dpi_change_resize: false,
+            gui_dynamic_icon: false,
+            gui_dynamic_icon_has_background: false,
+            gui_stay_on_top: false,
+            gui_sys_info_font_size: 0,
+            gui_tip_duration: 30000,
+
+            key_custom_action: KeyCustomActionConfig::default(),
+            key_toggle_color_preset: false,
+            key_toggle_color_preset_silent: false,
+            key_toggle_fan_program: false,
+            key_toggle_fan_program_cycle_all: true,
+            key_toggle_fan_program_show_gui_first: true,
+            key_toggle_fan_program_silent: false,
+
+            preset_refresh_rate_high: 165,
+            preset_refresh_rate_low: 60,
+
+            update_icon_interval: 3,
+            update_monitor_interval: 3,
+            update_program_interval: 15,
+
             color_presets,
+            fan_programs: BTreeMap::new(),
+            temperature_sensors: default_temperature_sensors(),
             models: models::load_builtin_models(),
+            custom_preset: CustomPresetConfig::default(),
+            messages: BTreeMap::new(),
         }
     }
-}
 
-impl AppConfig {
+    pub fn sanitize_bounds(&mut self) {
+        self.ac_flicker_hold_ms = self.ac_flicker_hold_ms.min(60_000);
+        self.ac_flicker_confirm_samples = self.ac_flicker_confirm_samples.clamp(1, 20);
+        self.ac_flicker_confirm_interval_ms = self.ac_flicker_confirm_interval_ms.clamp(10, 2000);
+        self.ac_flicker_max_deferral_ms = self.ac_flicker_max_deferral_ms.clamp(1, 60_000);
+
+        self.battery_glitch_drop_percent = self.battery_glitch_drop_percent.clamp(1, 100);
+        self.battery_glitch_window_ms = self.battery_glitch_window_ms.clamp(1, 60_000);
+        self.battery_glitch_hold_ms = self.battery_glitch_hold_ms.clamp(1, 60_000);
+
+        // Nonsensical thermal panic thresholds force disable
+        if self.thermal_panic_temperature < 1
+            || self.thermal_panic_hysteresis >= self.thermal_panic_temperature
+        {
+            self.thermal_panic_enabled = false;
+        }
+    }
+
     pub fn load_or_default() -> Self {
-        if let Some(path) = Self::get_config_path() {
-            if path.exists() {
-                if let Ok(content) = std::fs::read_to_string(&path) {
-                    if let Ok(cfg) = toml::from_str::<AppConfig>(&content) {
-                        return cfg;
+        Self::load_from_paths(
+            Self::default_xml_path().as_deref(),
+            Self::legacy_toml_path().as_deref(),
+        )
+    }
+
+    pub fn load_from_paths(xml_path: Option<&Path>, legacy_toml_path: Option<&Path>) -> Self {
+        if let Some(xp) = xml_path {
+            if xp.exists() {
+                match Self::load_from_path(xp) {
+                    Ok(cfg) => return cfg,
+                    Err(e) => {
+                        tracing::warn!(
+                            "Failed to parse side-by-side OmenMon.xml at {}: {}; falling back to embedded DB",
+                            xp.display(),
+                            e
+                        );
                     }
                 }
             }
         }
-        Self::default()
+
+        let mut cfg = Self::default();
+
+        // Optional legacy <exe_dir>/omenmon.toml migration when OmenMon.xml is absent on disk
+        let xml_absent = xml_path.map(|p| !p.exists()).unwrap_or(true);
+        if xml_absent {
+            if let Some(tp) = legacy_toml_path {
+                if tp.exists() {
+                    if let Ok(content) = std::fs::read_to_string(tp) {
+                        if let Err(e) = cfg.apply_legacy_toml_str(&content) {
+                            tracing::warn!(
+                                "Failed to migrate legacy omenmon.toml at {}: {}",
+                                tp.display(),
+                                e
+                            );
+                        } else {
+                            tracing::info!(
+                                "Migrated legacy settings from {} into OmenMon XML configuration",
+                                tp.display()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        cfg
+    }
+
+    pub fn apply_legacy_toml_str(&mut self, toml_str: &str) -> Result<()> {
+        let legacy: LegacyTomlConfig =
+            toml::from_str(toml_str).map_err(|e| ConfigError::Parse(e.to_string()))?;
+
+        if let Some(v) = legacy.auto_config {
+            self.auto_config = v;
+        }
+        if let Some(v) = legacy.auto_startup {
+            self.auto_startup = v;
+        }
+        if let Some(v) = legacy.bios_error_reporting {
+            self.bios_error_reporting = v;
+        }
+        if let Some(v) = legacy.bios_heartbeat_interval_ms {
+            self.bios_heartbeat_interval_ms = v;
+        }
+        if let Some(v) = legacy.bios_heartbeat_pause_on_battery {
+            self.bios_heartbeat_pause_on_battery = v;
+        }
+        if let Some(v) = legacy.ac_flicker_guard {
+            self.ac_flicker_guard = v;
+        }
+        if let Some(v) = legacy.ac_flicker_hold_ms {
+            self.ac_flicker_hold_ms = v;
+        }
+        if let Some(v) = legacy.battery_glitch_guard {
+            self.battery_glitch_guard = v;
+        }
+        if let Some(v) = legacy.battery_glitch_drop_percent {
+            self.battery_glitch_drop_percent = v;
+        }
+        if let Some(v) = legacy.battery_glitch_window_ms {
+            self.battery_glitch_window_ms = v;
+        }
+        if let Some(v) = legacy.battery_glitch_hold_ms {
+            self.battery_glitch_hold_ms = v;
+        }
+        if let Some(v) = legacy.fan_data_pipe_server {
+            self.fan_data_pipe_server = v;
+        }
+        if let Some(presets) = legacy.color_presets {
+            for (k, v) in presets {
+                self.color_presets.insert(k, v);
+            }
+        }
+        if let Some(models) = legacy.models {
+            for (_, m) in models {
+                self.upsert_model(m);
+            }
+        }
+        self.sanitize_bounds();
+        Ok(())
+    }
+
+    pub fn load_from_path(path: &Path) -> Result<Self> {
+        let xml = std::fs::read_to_string(path)?;
+        Self::from_xml_str(&xml)
+    }
+
+    pub fn save_to_path(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let xml = self.to_xml_string()?;
+        std::fs::write(path, xml)?;
+        Ok(())
     }
 
     pub fn save(&self) -> Result<()> {
-        if let Some(path) = Self::get_config_path() {
-            let toml_str = toml::to_string_pretty(self)
-                .map_err(|e| ConfigError::Parse(e.to_string()))?;
-            std::fs::write(&path, toml_str)?;
+        if let Some(path) = Self::default_xml_path() {
+            self.save_to_path(&path)?;
         }
         Ok(())
     }
 
+    pub fn from_xml_str(xml: &str) -> Result<Self> {
+        xml_schema::parse_omenmon_xml(xml)
+    }
+
+    pub fn to_xml_string(&self) -> Result<String> {
+        xml_schema::serialize_omenmon_xml(self)
+    }
+
+    pub fn export_fan_program(&self, name: &str, path: &Path) -> Result<()> {
+        let prog = self
+            .fan_programs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name.trim()))
+            .map(|(_, v)| v)
+            .ok_or_else(|| {
+                ConfigError::NotFound(format!("Fan program '{}' not found", name))
+            })?;
+        let xml = xml_schema::serialize_fan_profile_xml(prog)?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::write(path, xml)?;
+        Ok(())
+    }
+
+    pub fn import_fan_program(&mut self, path: &Path) -> Result<String> {
+        let xml = std::fs::read_to_string(path)?;
+        self.import_fan_program_from_str(&xml)
+    }
+
+    pub fn import_fan_program_from_str(&mut self, xml: &str) -> Result<String> {
+        let mut prog = xml_schema::parse_fan_profile_xml(xml)?;
+        let base_name = prog.name.trim().to_string();
+        let mut final_name = base_name.clone();
+        let mut suffix = 1usize;
+        while self
+            .fan_programs
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case(&final_name))
+        {
+            final_name = format!("{} ({})", base_name, suffix);
+            suffix += 1;
+        }
+        prog.name = final_name.clone();
+        self.fan_programs.insert(final_name.clone(), prog);
+        Ok(final_name)
+    }
+
+    pub fn find_model(&self, product: &str) -> Option<&PlatformPreset> {
+        find_model_case_insensitive(&self.models, product)
+    }
+
+    pub fn upsert_model(&mut self, preset: PlatformPreset) {
+        let existing_keys: Vec<String> = self
+            .models
+            .keys()
+            .filter(|k| k.trim().eq_ignore_ascii_case(preset.product_id.trim()))
+            .cloned()
+            .collect();
+        for key in existing_keys {
+            self.models.remove(&key);
+        }
+        self.models.insert(preset.product_id.clone(), preset);
+    }
+
     pub fn get_preset_for_product(&self, product: &str) -> PlatformPreset {
-        if let Some(preset) = self.models.get(product) {
+        if let Some(preset) = self.find_model(product) {
             preset.clone()
         } else {
             PlatformPreset::default_2022()
         }
     }
 
-    fn get_config_path() -> Option<PathBuf> {
-        if let Ok(exe_path) = std::env::current_exe() {
-            if let Some(parent) = exe_path.parent() {
-                return Some(parent.join("omenmon.toml"));
-            }
-        }
-        None
+    pub fn default_xml_path() -> Option<PathBuf> {
+        let exe_path = std::env::current_exe().ok()?;
+        let parent = exe_path.parent()?;
+        Some(parent.join("OmenMon.xml"))
+    }
+
+    pub fn legacy_toml_path() -> Option<PathBuf> {
+        let exe_path = std::env::current_exe().ok()?;
+        let parent = exe_path.parent()?;
+        Some(parent.join("omenmon.toml"))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hw::preset::{RpmEncoding, TempPolicy};
+    use tempfile::TempDir;
 
     #[test]
-    fn test_default_config_values() {
+    fn test_default_config_values_and_69_models() {
         let cfg = AppConfig::default();
         assert!(cfg.auto_startup);
         assert!(cfg.ac_flicker_guard);
         assert_eq!(cfg.ac_flicker_hold_ms, 10000);
+        assert_eq!(cfg.ac_flicker_confirm_samples, 3);
+        assert_eq!(cfg.ac_flicker_confirm_interval_ms, 250);
+        assert_eq!(cfg.ac_flicker_max_deferral_ms, 60000);
+        assert!(cfg.ac_flicker_passive_poll);
         assert!(cfg.battery_glitch_guard);
         assert_eq!(cfg.battery_glitch_drop_percent, 30);
         assert_eq!(cfg.battery_glitch_window_ms, 5000);
+        assert_eq!(cfg.battery_glitch_hold_ms, 30000);
+        assert!(cfg.display_off_keep_awake);
         assert!(cfg.fan_data_pipe_server);
-        assert!(cfg.models.len() >= 60);
+        assert!(!cfg.thermal_panic_enabled);
+        assert_eq!(cfg.thermal_panic_temperature, 90);
+        assert_eq!(cfg.thermal_panic_hysteresis, 5);
+        assert_eq!(cfg.fan_program_default, "Power");
+        assert_eq!(cfg.fan_program_default_alt, "Silent");
+        assert!(cfg.fan_programs.contains_key("Power"));
+        assert!(cfg.fan_programs.contains_key("Silent"));
+        assert_eq!(cfg.models.len(), 69);
     }
 
     #[test]
-    fn test_toml_roundtrip() {
+    fn test_temperature_sensors_tnt2_through_tnt5_default_false() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.temperature_sensors.len(), 9);
+        for name in ["CPUT", "GPTM", "BIOS", "RTMP", "TMP1"] {
+            let s = cfg
+                .temperature_sensors
+                .iter()
+                .find(|s| s.name == name)
+                .expect(name);
+            assert!(s.use_flag, "Sensor {} should be enabled in shipped XML", name);
+        }
+        for name in ["TNT2", "TNT3", "TNT4", "TNT5"] {
+            let s = cfg
+                .temperature_sensors
+                .iter()
+                .find(|s| s.name == name)
+                .expect(name);
+            assert!(!s.use_flag, "Sensor {} MUST default to Use=false", name);
+        }
+    }
+
+    #[test]
+    fn test_xml_roundtrip_and_side_by_side_override() {
+        let dir = TempDir::new().unwrap();
+        let xml_path = dir.path().join("OmenMon.xml");
+
         let mut cfg = AppConfig::default();
         cfg.battery_glitch_drop_percent = 25;
         cfg.ac_flicker_hold_ms = 8000;
+        cfg.thermal_panic_enabled = true;
+        cfg.thermal_panic_temperature = 92;
+        cfg.thermal_panic_hysteresis = 4;
 
-        let toml_str = toml::to_string_pretty(&cfg).expect("Serialize to TOML");
-        assert!(toml_str.contains("battery_glitch_drop_percent = 25"));
-        assert!(toml_str.contains("ac_flicker_hold_ms = 8000"));
+        let mut custom_model = PlatformPreset::default_2023();
+        custom_model.product_id = "99ZZ".into();
+        custom_model.display_name = "Test DeviceProfile".into();
+        custom_model.rpm_encoding = Some(RpmEncoding::DirectMultiplier8);
+        custom_model.max_fan_level_safe = Some(54);
+        custom_model.single_fan = Some(true);
+        custom_model.temp_policy = Some(TempPolicy::MaxOfCputAndWmi);
+        custom_model.capabilities = vec!["HasMaxFanFreeze".into(), "NoBacklight".into()];
+        cfg.upsert_model(custom_model);
 
-        let restored: AppConfig = toml::from_str(&toml_str).expect("Deserialize from TOML");
-        assert_eq!(restored.battery_glitch_drop_percent, 25);
-        assert_eq!(restored.ac_flicker_hold_ms, 8000);
-        assert_eq!(restored.models.len(), cfg.models.len());
+        cfg.save_to_path(&xml_path).unwrap();
+
+        let loaded = AppConfig::load_from_paths(Some(&xml_path), None);
+        assert_eq!(loaded.battery_glitch_drop_percent, 25);
+        assert_eq!(loaded.ac_flicker_hold_ms, 8000);
+        assert!(loaded.thermal_panic_enabled);
+        assert_eq!(loaded.models.len(), 70);
+
+        let m = loaded.find_model("99zz").expect("case-insensitive model");
+        assert_eq!(m.rpm_encoding, Some(RpmEncoding::DirectMultiplier8));
+        assert_eq!(m.max_fan_level_safe, Some(54));
+        assert_eq!(m.single_fan, Some(true));
+        assert_eq!(m.temp_policy, Some(TempPolicy::MaxOfCputAndWmi));
+        assert_eq!(m.capabilities, vec!["HasMaxFanFreeze", "NoBacklight"]);
     }
 
     #[test]
-    fn test_preset_lookup() {
+    fn test_xxe_doctype_rejected_in_config_and_fan_profile() {
+        let xxe = r#"<?xml version="1.0"?>
+<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>
+<OmenMon><Config></Config></OmenMon>"#;
+        let err = AppConfig::from_xml_str(xxe).unwrap_err();
+        assert!(matches!(err, crate::error::OmenError::Config(ConfigError::Parse(_))));
+
+        let xxe_profile = r#"<?xml version="1.0"?>
+<!DOCTYPE foo>
+<OmenMonFanProfile><Program Name="X"></Program></OmenMonFanProfile>"#;
+        let mut cfg = AppConfig::default();
+        let err2 = cfg.import_fan_program_from_str(xxe_profile).unwrap_err();
+        assert!(matches!(err2, crate::error::OmenError::Config(ConfigError::Parse(_))));
+    }
+
+    #[test]
+    fn test_manual_value_on_off_must_be_paired() {
+        let bad_xml = r#"<?xml version="1.0"?>
+<OmenMon><Config><Models>
+<Model ProductId="TEST1" DisplayName="Broken">
+  <FanLevelReg0>52</FanLevelReg0><FanLevelReg1>53</FanLevelReg1>
+  <FanRateReadReg0>46</FanRateReadReg0><FanRateReadReg1>47</FanRateReadReg1>
+  <FanRateWriteReg0>44</FanRateWriteReg0><FanRateWriteReg1>45</FanRateWriteReg1>
+  <FanSpeedReg0>176</FanSpeedReg0><FanSpeedReg1>178</FanSpeedReg1>
+  <CountdownReg>99</CountdownReg><ManualReg>98</ManualReg>
+  <ModeReg>149</ModeReg><SwitchReg>244</SwitchReg>
+  <ManualValueOn>6</ManualValueOn>
+</Model>
+</Models></Config></OmenMon>"#;
+        let err = AppConfig::from_xml_str(bad_xml).unwrap_err();
+        assert!(matches!(err, crate::error::OmenError::Config(ConfigError::Parse(_))));
+    }
+
+    #[test]
+    fn test_thermal_panic_nonsensical_disables() {
+        let xml = r#"<?xml version="1.0"?>
+<OmenMon><Config>
+  <ThermalPanicEnabled>true</ThermalPanicEnabled>
+  <ThermalPanicTemperature>50</ThermalPanicTemperature>
+  <ThermalPanicHysteresis>50</ThermalPanicHysteresis>
+</Config></OmenMon>"#;
+        let cfg = AppConfig::from_xml_str(xml).unwrap();
+        assert!(!cfg.thermal_panic_enabled);
+    }
+
+    #[test]
+    fn test_export_and_import_fan_program_deduplicates_name() {
+        let dir = TempDir::new().unwrap();
+        let profile_path = dir.path().join("Power.xml");
+
+        let mut cfg = AppConfig::default();
+        cfg.export_fan_program("Power", &profile_path).unwrap();
+        let imported_name = cfg.import_fan_program(&profile_path).unwrap();
+        assert_eq!(imported_name, "Power (1)");
+        assert!(cfg.fan_programs.contains_key("Power (1)"));
+
+        let imported_name_2 = cfg.import_fan_program(&profile_path).unwrap();
+        assert_eq!(imported_name_2, "Power (2)");
+    }
+
+    #[test]
+    fn test_legacy_toml_migration_when_xml_absent() {
+        let dir = TempDir::new().unwrap();
+        let xml_path = dir.path().join("OmenMon.xml"); // does not exist
+        let toml_path = dir.path().join("omenmon.toml");
+
+        std::fs::write(
+            &toml_path,
+            "ac_flicker_hold_ms = 4321\nbattery_glitch_drop_percent = 45\nfan_data_pipe_server = false\n",
+        )
+        .unwrap();
+
+        let cfg = AppConfig::load_from_paths(Some(&xml_path), Some(&toml_path));
+        assert_eq!(cfg.ac_flicker_hold_ms, 4321);
+        assert_eq!(cfg.battery_glitch_drop_percent, 45);
+        assert!(!cfg.fan_data_pipe_server);
+        assert_eq!(cfg.models.len(), 69);
+
+        // When OmenMon.xml IS present on disk, it takes precedence over omenmon.toml
+        let mut disk_xml_cfg = AppConfig::default();
+        disk_xml_cfg.ac_flicker_hold_ms = 7777;
+        disk_xml_cfg.save_to_path(&xml_path).unwrap();
+        let loaded_disk = AppConfig::load_from_paths(Some(&xml_path), Some(&toml_path));
+        assert_eq!(loaded_disk.ac_flicker_hold_ms, 7777);
+    }
+
+    #[test]
+    fn test_default_xml_path_uses_omenmon_xml_and_preserves_key_action_and_temp_regs() {
+        let p = AppConfig::default_xml_path().expect("exe dir");
+        assert_eq!(p.file_name().and_then(|s| s.to_str()), Some("OmenMon.xml"));
+
         let cfg = AppConfig::default();
+        assert!(!cfg.key_custom_action.enabled);
+        assert_eq!(cfg.key_custom_action.exec_cmd, "cmd.exe");
+        assert!(cfg.key_custom_action.exec_args.contains("SendMessage"));
+        assert!(cfg.key_custom_action.minimized);
 
-        // Confirmed model 8600
-        let preset_8600 = cfg.get_preset_for_product("8600");
-        assert_eq!(preset_8600.product_id, "8600");
+        let xml = cfg.to_xml_string().unwrap();
+        let rt = AppConfig::from_xml_str(&xml).unwrap();
+        assert_eq!(rt.find_model("8BA9").map(|m| m.temp_cpu_reg), Some(178));
+        assert_eq!(
+            rt.find_model("8BCA")
+                .map(|m| (m.temp_cpu_reg, m.temp_gpu_reg)),
+            Some((176, 178))
+        );
+    }
 
-        // Confirmed model 8A14
-        let preset_8a14 = cfg.get_preset_for_product("8A14");
-        assert_eq!(preset_8a14.product_id, "8A14");
-
-        // Unknown fallback
+    #[test]
+    fn test_preset_lookup_case_insensitive_and_default_fallback() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.get_preset_for_product("8600").product_id, "8600");
+        assert_eq!(cfg.get_preset_for_product("8a14").product_id, "8A14");
         let fallback = cfg.get_preset_for_product("UNKNOWN_MOTHERBOARD");
         assert_eq!(fallback.fan_level_reg0, 0x34);
     }
@@ -182,6 +807,100 @@ mod tests {
         let cfg = AppConfig::default();
         assert!(cfg.color_presets.contains_key("All Amber"));
         assert!(cfg.color_presets.contains_key("All White"));
-        assert_eq!(cfg.color_presets.get("All Amber"), Some(&"FF8800:FF8800:FF8800:FF8800".to_string()));
+        assert_eq!(
+            cfg.color_presets.get("All Amber"),
+            Some(&"FF8800:FF8800:FF8800:FF8800".to_string())
+        );
+    }
+
+    #[test]
+    fn test_truncated_and_empty_xml_rejected_and_side_by_side_falls_back() {
+        let truncated_omenmon = r#"<?xml version="1.0" encoding="utf-8"?>
+<OmenMon><Config><Models>
+<Model ProductId="ONLY1" DisplayName="Partial">
+  <FanLevelReg0>52</FanLevelReg0><FanLevelReg1>53</FanLevelReg1>
+  <FanRateReadReg0>46</FanRateReadReg0><FanRateReadReg1>47</FanRateReadReg1>
+  <FanRateWriteReg0>44</FanRateWriteReg0><FanRateWriteReg1>45</FanRateWriteReg1>
+  <FanSpeedReg0>176</FanSpeedReg0><FanSpeedReg1>178</FanSpeedReg1>
+  <CountdownReg>99</CountdownReg><ManualReg>98</ManualReg>
+  <ModeReg>149</ModeReg><SwitchReg>244</SwitchReg>
+</Model>"#;
+
+        // Empty / declaration-only / truncated XML must fail across all 3 config/profile parsers
+        assert!(xml_schema::parse_omenmon_xml("").is_err());
+        assert!(xml_schema::parse_omenmon_xml("<?xml version=\"1.0\"?>").is_err());
+        assert!(xml_schema::parse_omenmon_xml(truncated_omenmon).is_err());
+
+        assert!(xml_schema::parse_models_quick_xml("").is_err());
+        assert!(xml_schema::parse_models_quick_xml("<?xml version=\"1.0\"?>").is_err());
+        assert!(xml_schema::parse_models_quick_xml(truncated_omenmon).is_err());
+
+        let truncated_profile = r#"<?xml version="1.0"?>
+<OmenMonFanProfile>
+  <Program Name="Trunc">
+    <FanMode>Default</FanMode>
+    <Level Temperature="50"><Cpu>25</Cpu><Gpu>25</Gpu></Level>
+  </Program>"#;
+        assert!(xml_schema::parse_fan_profile_xml("").is_err());
+        assert!(xml_schema::parse_fan_profile_xml(truncated_profile).is_err());
+        assert!(xml_schema::parse_fan_profile_xml(
+            r#"<?xml version="1.0"?><OmenMonFanProfile><Program Name="Trunc"><Level Temperature="50"><Cpu>25</Cpu>"#
+        )
+        .is_err());
+
+        // Truncated side-by-side OmenMon.xml must trigger fallback to the embedded 69-model DB
+        let dir = TempDir::new().unwrap();
+        let xml_path = dir.path().join("OmenMon.xml");
+        std::fs::write(&xml_path, truncated_omenmon).unwrap();
+
+        let loaded = AppConfig::load_from_paths(Some(&xml_path), None);
+        assert_eq!(loaded.models.len(), 69);
+        assert!(loaded.find_model("8BCD").is_some());
+    }
+
+    #[test]
+    fn test_non_self_closing_sensor_tags_preserved() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<OmenMon>
+  <Config>
+    <Temperature>
+      <Sensor Name="CPUT" Source="EC" Use="true"></Sensor>
+      <Sensor Name="TNT2" Source="EC" Use="true"></Sensor>
+    </Temperature>
+  </Config>
+</OmenMon>"#;
+        let cfg = AppConfig::from_xml_str(xml).unwrap();
+        assert_eq!(cfg.temperature_sensors.len(), 2);
+        let cput = cfg
+            .temperature_sensors
+            .iter()
+            .find(|s| s.name == "CPUT")
+            .expect("CPUT must be preserved");
+        assert!(cput.use_flag);
+        let tnt2 = cfg
+            .temperature_sensors
+            .iter()
+            .find(|s| s.name == "TNT2")
+            .expect("Non-self-closing TNT2 must be preserved");
+        assert!(tnt2.use_flag);
+
+        // Unclosed <Sensor> must fail cleanly
+        let unclosed = r#"<?xml version="1.0"?><OmenMon><Config><Temperature><Sensor Name="TNT2" Source="EC" Use="true"></Temperature></Config></OmenMon>"#;
+        assert!(AppConfig::from_xml_str(unclosed).is_err());
+    }
+
+    #[test]
+    fn test_bios_heartbeat_interval_ms_migrated_and_roundtrips() {
+        let dir = TempDir::new().unwrap();
+        let xml_path = dir.path().join("OmenMon.xml");
+        let toml_path = dir.path().join("omenmon.toml");
+
+        std::fs::write(&toml_path, "bios_heartbeat_interval_ms = 12345\n").unwrap();
+        let migrated = AppConfig::load_from_paths(None, Some(&toml_path));
+        assert_eq!(migrated.bios_heartbeat_interval_ms, 12345);
+
+        migrated.save_to_path(&xml_path).unwrap();
+        let reloaded = AppConfig::load_from_path(&xml_path).unwrap();
+        assert_eq!(reloaded.bios_heartbeat_interval_ms, 12345);
     }
 }

@@ -4,13 +4,14 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 thiserror.workspace = true
 serde.workspace = true
 toml.workspace = true
+quick-xml.workspace = true
 tracing.workspace = true
-libloading.workspace = true
 
 [dependencies.windows]
 workspace = true
@@ -31,3 +32,6 @@ features = [
     "Win32_System_Power",
     "Win32_System_IO",
 ]
+
+[dev-dependencies]
+tempfile.workspace = true

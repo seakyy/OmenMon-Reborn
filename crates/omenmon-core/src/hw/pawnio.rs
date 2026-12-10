@@ -1,18 +1,16 @@
 use crate::error::{EcError, EcResult};
 use std::ffi::{c_char, c_void, CString};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use windows::core::{s, PCWSTR};
-use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
-unsafe extern "system" {
-    fn FreeLibrary(hLibModule: HMODULE) -> i32;
-}
-
-const EMBEDDED_LPC_BLOB: &[u8] = include_bytes!("../../../../resources/LpcACPIEC.bin");
+const EMBEDDED_LPC_BLOB: &[u8] =
+    include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../resources/LpcACPIEC.bin"));
 const FN_READ_IO_PORT: &str = "ioctl_pio_read";
 const FN_WRITE_IO_PORT: &str = "ioctl_pio_write";
 
+type PawnioVersionFn = unsafe extern "C" fn(*mut u32) -> i32;
 type PawnioOpenFn = unsafe extern "C" fn(*mut *mut c_void) -> i32;
 type PawnioLoadFn = unsafe extern "C" fn(*mut c_void, *const u8, usize) -> i32;
 type PawnioExecuteFn = unsafe extern "C" fn(
@@ -29,8 +27,11 @@ type PawnioCloseFn = unsafe extern "C" fn(*mut c_void) -> i32;
 pub struct PawnIoDriver {
     module: HMODULE,
     handle: *mut c_void,
+    version_fn: Option<PawnioVersionFn>,
     execute_fn: PawnioExecuteFn,
     close_fn: PawnioCloseFn,
+    dll_path: PathBuf,
+    blob_source: &'static str,
 }
 
 unsafe impl Send for PawnIoDriver {}
@@ -51,14 +52,23 @@ impl PawnIoDriver {
             let module = LoadLibraryW(PCWSTR(path_wide.as_ptr()))
                 .map_err(|e| EcError::DriverNotFound(format!("Failed to load {:?}: {}", dll_path, e)))?;
 
-            let open_addr = GetProcAddress(module, s!("pawnio_open"))
-                .ok_or_else(|| EcError::DriverNotFound("Symbol pawnio_open missing".into()))?;
-            let load_addr = GetProcAddress(module, s!("pawnio_load"))
-                .ok_or_else(|| EcError::DriverNotFound("Symbol pawnio_load missing".into()))?;
-            let execute_addr = GetProcAddress(module, s!("pawnio_execute"))
-                .ok_or_else(|| EcError::DriverNotFound("Symbol pawnio_execute missing".into()))?;
-            let close_addr = GetProcAddress(module, s!("pawnio_close"))
-                .ok_or_else(|| EcError::DriverNotFound("Symbol pawnio_close missing".into()))?;
+            let resolve_required = |name: windows::core::PCSTR, label: &str| -> EcResult<_> {
+                match GetProcAddress(module, name) {
+                    Some(addr) => Ok(addr),
+                    None => {
+                        let _ = FreeLibrary(module);
+                        Err(EcError::DriverNotFound(format!("Symbol {} missing", label)))
+                    }
+                }
+            };
+
+            let open_addr = resolve_required(s!("pawnio_open"), "pawnio_open")?;
+            let load_addr = resolve_required(s!("pawnio_load"), "pawnio_load")?;
+            let execute_addr = resolve_required(s!("pawnio_execute"), "pawnio_execute")?;
+            let close_addr = resolve_required(s!("pawnio_close"), "pawnio_close")?;
+
+            let version_fn: Option<PawnioVersionFn> =
+                GetProcAddress(module, s!("pawnio_version")).map(|addr| std::mem::transmute(addr));
 
             let open_fn: PawnioOpenFn = std::mem::transmute(open_addr);
             let load_fn: PawnioLoadFn = std::mem::transmute(load_addr);
@@ -73,7 +83,7 @@ impl PawnIoDriver {
             }
 
             // Load module blob: check side-by-side LpcACPIEC.bin first, fallback to embedded blob
-            let blob_data = load_module_blob();
+            let (blob_data, blob_source) = load_module_blob();
             let hr_load = load_fn(handle, blob_data.as_ptr(), blob_data.len());
             if hr_load != 0 {
                 let _ = close_fn(handle);
@@ -87,10 +97,39 @@ impl PawnIoDriver {
             Ok(Self {
                 module,
                 handle,
+                version_fn,
                 execute_fn,
                 close_fn,
+                dll_path,
+                blob_source,
             })
         }
+    }
+
+    pub fn pawnio_version(&self) -> EcResult<u32> {
+        let version_fn = self
+            .version_fn
+            .ok_or_else(|| EcError::ExecuteFailed("pawnio_version symbol unavailable".into()))?;
+        let mut version: u32 = 0;
+        unsafe {
+            let hr = version_fn(&mut version);
+            if hr == 0 {
+                Ok(version)
+            } else {
+                Err(EcError::ExecuteFailed(format!(
+                    "pawnio_version failed with 0x{:08X}",
+                    hr
+                )))
+            }
+        }
+    }
+
+    pub fn dll_path(&self) -> &Path {
+        &self.dll_path
+    }
+
+    pub fn blob_source(&self) -> &'static str {
+        self.blob_source
     }
 
     pub fn execute(&self, fn_name: &str, in_array: &[u64], out_array: &mut [u64]) -> EcResult<()> {
@@ -229,26 +268,70 @@ fn read_registry_install_dir() -> Option<String> {
 
             let _ = RegCloseKey(hkey);
 
-            if query_res.is_ok() && buf_size > 2 {
-                let len = (buf_size as usize / 2).saturating_sub(1);
-                return Some(String::from_utf16_lossy(&buf[..len]));
+            if query_res.is_ok() && buf_size >= 2 {
+                return decode_reg_sz_utf16(&buf, buf_size);
             }
         }
     }
     None
 }
 
-fn load_module_blob() -> Vec<u8> {
+fn decode_reg_sz_utf16(buf: &[u16], buf_size: u32) -> Option<String> {
+    let u16_len = (buf_size as usize / 2).min(buf.len());
+    if u16_len == 0 {
+        return None;
+    }
+    let decoded = String::from_utf16_lossy(&buf[..u16_len]);
+    let trimmed = decoded.trim_end_matches('\0');
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn load_module_blob() -> (Vec<u8>, &'static str) {
     // 1. Check side-by-side LpcACPIEC.bin
     if let Ok(exe_path) = std::env::current_exe() {
         if let Some(parent) = exe_path.parent() {
             let side_path = parent.join("LpcACPIEC.bin");
             if let Ok(data) = std::fs::read(&side_path) {
-                return data;
+                return (data, "sidecar");
             }
         }
     }
 
     // 2. Return embedded blob
-    EMBEDDED_LPC_BLOB.to_vec()
+    (EMBEDDED_LPC_BLOB.to_vec(), "embedded")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_embedded_lpc_blob_is_non_empty() {
+        assert!(!EMBEDDED_LPC_BLOB.is_empty());
+        assert!(EMBEDDED_LPC_BLOB.len() >= 1024);
+    }
+
+    #[test]
+    fn test_decode_reg_sz_utf16_handles_nul_and_non_nul_termination() {
+        let nul_terminated: Vec<u16> = "C:\\Program Files\\PawnIO\0"
+            .encode_utf16()
+            .collect();
+        assert_eq!(
+            decode_reg_sz_utf16(&nul_terminated, (nul_terminated.len() * 2) as u32),
+            Some("C:\\Program Files\\PawnIO".to_string())
+        );
+
+        let no_nul: Vec<u16> = "C:\\PawnIO".encode_utf16().collect();
+        assert_eq!(
+            decode_reg_sz_utf16(&no_nul, (no_nul.len() * 2) as u32),
+            Some("C:\\PawnIO".to_string())
+        );
+
+        let only_nuls = [0u16, 0u16];
+        assert_eq!(decode_reg_sz_utf16(&only_nuls, 4), None);
+    }
 }

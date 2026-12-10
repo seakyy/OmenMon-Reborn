@@ -1,4 +1,8 @@
+use crate::config::AppConfig;
+use crate::error::{OmenError, Result};
 use crate::hw::preset::PlatformPreset;
+use crate::hw::traits::EcIo;
+use std::path::Path;
 
 pub struct AutoDetector;
 
@@ -36,23 +40,65 @@ impl AutoDetector {
         // Layout C — CPUT ambiguous: disambiguate on which setpoint register is plausible
         if level_2022_plausible != level_2023_plausible {
             if level_2022_plausible {
-                return Some(Self::from_template(product_id, default_2022, "2022 layout (fan-level inferred)"));
+                return Some(Self::from_template(
+                    product_id,
+                    default_2022,
+                    "2022 layout (fan-level inferred)",
+                ));
             } else {
-                return Some(Self::from_template(product_id, default_2023, "2023+ layout (fan-level inferred)"));
+                return Some(Self::from_template(
+                    product_id,
+                    default_2023,
+                    "2023+ layout (fan-level inferred)",
+                ));
             }
         }
 
         // Both plausible and live tach present at 0xB0 -> lean 2022
         if level_2022_plausible && level_2023_plausible && rpm1_strong {
-            return Some(Self::from_template(product_id, default_2022, "2022 layout (tach inferred)"));
+            return Some(Self::from_template(
+                product_id,
+                default_2022,
+                "2022 layout (tach inferred)",
+            ));
         }
 
         None
     }
 
+    /// Performs a single read-only `ec.dump()` (zero EC/BIOS writes) and runs heuristic detection.
+    pub fn detect_from_ec(ec: &dyn EcIo, product_id: &str) -> Result<Option<PlatformPreset>> {
+        let dump = ec.dump()?;
+        Ok(Self::detect_heuristic(&dump, product_id))
+    }
+
+    /// Runs read-only `detect_from_ec`, rejects empty or `"?"` ProductIds, inserts the
+    /// detected preset into `config`, and persists to `save_path` (`OmenMon.xml`).
+    pub fn detect_and_persist(
+        ec: &dyn EcIo,
+        product_id: &str,
+        config: &mut AppConfig,
+        save_path: &Path,
+    ) -> Result<Option<PlatformPreset>> {
+        let pid = product_id.trim();
+        if pid.is_empty() || pid == "?" {
+            return Err(OmenError::Platform(
+                "Cannot persist auto-detected model for empty or '?' ProductId".into(),
+            ));
+        }
+
+        let Some(preset) = Self::detect_from_ec(ec, pid)? else {
+            return Ok(None);
+        };
+
+        config.upsert_model(preset.clone());
+        config.save_to_path(save_path)?;
+        Ok(Some(preset))
+    }
+
     fn from_template(product_id: &str, mut t: PlatformPreset, label: &str) -> PlatformPreset {
-        t.product_id = product_id.to_string();
-        t.display_name = format!("Auto-detected {} ({})", label, product_id);
+        t.product_id = product_id.trim().to_string();
+        t.display_name = format!("Auto-detected {} ({})", label, t.product_id);
         t
     }
 }
@@ -137,5 +183,84 @@ mod tests {
         dump[0x34] = 100;
         dump[0x11] = 100;
         assert!(AutoDetector::detect_heuristic(&dump, "TEST").is_none());
+    }
+
+    #[test]
+    fn test_detect_from_ec_is_strictly_read_only_and_persists_valid_product_id() {
+        use crate::error::EcResult;
+        use crate::hw::ec_trace::EcTraceEntry;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tempfile::TempDir;
+
+        struct MockReadOnlyEc {
+            dump_data: [u8; 256],
+            dumps: AtomicUsize,
+            writes: AtomicUsize,
+        }
+
+        impl EcIo for MockReadOnlyEc {
+            fn read_byte(&self, reg: u8) -> EcResult<u8> {
+                Ok(self.dump_data[reg as usize])
+            }
+            fn read_word(&self, reg: u8) -> EcResult<u16> {
+                let lo = self.dump_data[reg as usize] as u16;
+                let hi = self.dump_data[reg.wrapping_add(1) as usize] as u16;
+                Ok(lo | (hi << 8))
+            }
+            fn write_byte(&self, _reg: u8, _val: u8) -> EcResult<()> {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                panic!("AutoDetector MUST NOT write EC bytes");
+            }
+            fn write_word(&self, _reg: u8, _val: u16) -> EcResult<()> {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                panic!("AutoDetector MUST NOT write EC words");
+            }
+            fn dump(&self) -> EcResult<[u8; 256]> {
+                self.dumps.fetch_add(1, Ordering::SeqCst);
+                Ok(self.dump_data)
+            }
+            fn trace_snapshot(&self) -> Vec<EcTraceEntry> {
+                Vec::new()
+            }
+            fn is_in_resume_grace(&self) -> bool {
+                false
+            }
+            fn notify_resume(&self, _secs: u64) {}
+            fn lock_timeout_count(&self) -> u64 {
+                0
+            }
+        }
+
+        let mut dump = [0u8; 256];
+        dump[0x57] = 0xFF;
+        dump[0x11] = 22;
+        let ec = MockReadOnlyEc {
+            dump_data: dump,
+            dumps: AtomicUsize::new(0),
+            writes: AtomicUsize::new(0),
+        };
+
+        let dir = TempDir::new().unwrap();
+        let save_path = dir.path().join("OmenMon.xml");
+        let mut cfg = AppConfig::default();
+
+        // Rejects "?" and empty ProductId without writing or saving
+        assert!(AutoDetector::detect_and_persist(&ec, "?", &mut cfg, &save_path).is_err());
+        assert!(AutoDetector::detect_and_persist(&ec, "", &mut cfg, &save_path).is_err());
+        assert!(!save_path.exists());
+        assert_eq!(ec.dumps.load(Ordering::SeqCst), 0);
+
+        // Valid ProductId runs exactly 1 dump, 0 writes, and saves into XML
+        let detected = AutoDetector::detect_and_persist(&ec, "9A01", &mut cfg, &save_path)
+            .unwrap()
+            .expect("should detect 2023+ layout");
+        assert_eq!(detected.fan_level_reg0, 0x11);
+        assert_eq!(ec.dumps.load(Ordering::SeqCst), 1);
+        assert_eq!(ec.writes.load(Ordering::SeqCst), 0);
+        assert!(save_path.exists());
+
+        let reloaded = AppConfig::load_from_path(&save_path).unwrap();
+        let model = reloaded.find_model("9a01").expect("saved model must reload");
+        assert_eq!(model.fan_level_reg0, 0x11);
     }
 }
