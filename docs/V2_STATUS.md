@@ -125,3 +125,16 @@ Defined object-safe trait boundaries for 100% deterministic mock testing without
   - Background `HardwareActor`, `MonitorSnapshot`, `WM_POWERBROADCAST`, instant tray wakeup, dynamic `IoMon.ttf` tray icon, full tray menu, `OmenMon_GUI_IPC`, Slint Main Window, Fan Curve Editor, AutoCal Wizard, EC Inspector, Settings/Guards, Unknown-Model prompt, Diag/About.
 - **Milestone M6 — Final Release Gate**:
   - 100% E2E Tiers 1–4 pass, Tier 5 adversarial hardening, `cargo build --release` & `cargo test`, and independent parity & hardware-safety checklist sign-off.
+
+---
+
+## 5. Current Checkpoint & Resume Notes (`v2.0.0` in `OmenMon-Reborn-Rust`)
+
+- **Committed Baseline**: `38cf65a` (`feat(m1,m2): sync hardened HAL, XML/AutoCal engine, and E2E harness`) on branch `v2.0.0`.
+- **Unit Test Status**: `cargo test --offline -p omenmon-core -p omenmon-cli -p omenmon-gui` passes (**103 passed, 0 failed, 3 ignored**).
+- **E2E Harness (`crates/omenmon-e2e`)**: Tiers 1–4 are in place (181 tests total; 5 expected pre-M3/M4 failures remain: `t4_009` `BIOS_LOCK` in `BiosSession::send_raw`, plus M4 CLI parity gaps `t1_058`, `t1_060`, `t2_051`, `t2_056`).
+- **Next Steps to Resume**:
+  1. **M3 (`omenmon-core`)**: Move `BIOS_LOCK` into `BiosSession::send_raw` (fixing `t4_009`); implement `hw/{fan_curve,fan_program,ec_diff}.rs`, `guards/policy.rs`, `ipc/fan_data.rs`, and `sys/{task_scheduler,wmi_event}.rs`.
+  2. **M4 (`omenmon-cli`)**: Implement chainable single-dash verbs (`-Bios`, `-Ec`, `-EcMon`, `-Prog`, `-Task`, `-Run`, `-Probe`, `-Diag`, `-Cal`, `-Gui`), `--json`, default serial redaction (`--with-serial`), EC address bounds (`> 0xFF` / `0xFF --word`), and exact exit codes (`0/1/2/3/4`).
+  3. **M5 (`omenmon-gui`)**: Implement `HardwareActor`, `WM_POWERBROADCAST` listener, `ab_glyph` + `IoMon.ttf` dynamic tray icon, full tray menu, hardened `OmenMon_GUI_IPC`, and full Slint UI panels.
+  4. **M6**: Add Tier 5 adversarial E2E tests and run the release gate (`cargo build --offline --release --workspace` + full `cargo test --offline --workspace`).
