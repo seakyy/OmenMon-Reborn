@@ -70,6 +70,15 @@ pub fn execute_task_command(ctx: &mut CliContext, args: &TaskArgs) -> CliResult<
         }
     }
 
+    if !updates.is_empty() && !queries.is_empty() {
+        let updated = apply_task_updates_rows(ctx, &updates)?;
+        let queried = query_specific_tasks_rows(ctx, &queries)?;
+        return Ok(json!({
+            "updated": updated,
+            "tasks": queried,
+        }));
+    }
+
     if !updates.is_empty() {
         return apply_task_updates(ctx, &updates);
     }
@@ -82,6 +91,11 @@ fn list_tasks(ctx: &mut CliContext) -> CliResult<Value> {
 }
 
 fn query_specific_tasks(ctx: &mut CliContext, kinds: &[TaskKind]) -> CliResult<Value> {
+    let rows = query_specific_tasks_rows(ctx, kinds)?;
+    Ok(json!({ "tasks": rows }))
+}
+
+fn query_specific_tasks_rows(ctx: &mut CliContext, kinds: &[TaskKind]) -> CliResult<Vec<Value>> {
     let backend = ctx.tasks()?;
     let mut table = create_styled_table(&["Task", "Scheduled Name", "Exists", "Enabled"]);
     let mut rows = Vec::with_capacity(kinds.len());
@@ -108,10 +122,18 @@ fn query_specific_tasks(ctx: &mut CliContext, kinds: &[TaskKind]) -> CliResult<V
         writeln!(ctx.out, "{}", table)?;
     }
 
-    Ok(json!({ "tasks": rows }))
+    Ok(rows)
 }
 
 fn apply_task_updates(ctx: &mut CliContext, updates: &[(TaskKind, bool)]) -> CliResult<Value> {
+    let results = apply_task_updates_rows(ctx, updates)?;
+    Ok(json!({ "updated": results }))
+}
+
+fn apply_task_updates_rows(
+    ctx: &mut CliContext,
+    updates: &[(TaskKind, bool)],
+) -> CliResult<Vec<Value>> {
     let backend = ctx.tasks()?;
     let mut results = Vec::with_capacity(updates.len());
 
@@ -134,7 +156,7 @@ fn apply_task_updates(ctx: &mut CliContext, updates: &[(TaskKind, bool)]) -> Cli
         }));
     }
 
-    Ok(json!({ "updated": results }))
+    Ok(results)
 }
 
 #[cfg(test)]
@@ -195,5 +217,41 @@ mod tests {
         assert_eq!(arr[0]["enabled"], true);
         assert_eq!(arr[1]["kind"], "Key");
         assert_eq!(arr[1]["enabled"], false);
+    }
+
+    #[test]
+    fn test_task_mixed_updates_and_queries_applies_and_outputs_both() {
+        let backend = MockTaskBackend::new();
+        let out = SharedBuffer::new();
+        let mut ctx = CliContext::mock(
+            backend.clone(),
+            Box::new(out.clone()),
+            Box::new(SharedBuffer::new()),
+        );
+
+        let val = execute_task_command(
+            &mut ctx,
+            &TaskArgs {
+                ops: vec!["Gui=true".into(), "Key".into(), "Gui".into()],
+            },
+        )
+        .unwrap();
+
+        let text = out.as_string();
+        assert!(text.contains("registered/enabled"), "text={}", text);
+        assert!(text.contains("OmenMon Scheduled Tasks"), "text={}", text);
+        assert!(text.contains("Key"), "text={}", text);
+
+        let updated = val["updated"].as_array().unwrap();
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0]["kind"], "Gui");
+        assert_eq!(updated[0]["enabled"], true);
+
+        let queried = val["tasks"].as_array().unwrap();
+        assert_eq!(queried.len(), 2);
+        assert_eq!(queried[0]["kind"], "Key");
+        assert_eq!(queried[0]["enabled"], false);
+        assert_eq!(queried[1]["kind"], "Gui");
+        assert_eq!(queried[1]["enabled"], true);
     }
 }

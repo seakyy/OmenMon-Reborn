@@ -3,14 +3,18 @@ use crate::commands::bios::parse_color_table;
 use crate::commands::gui::{self, IpcSendStatus};
 use crate::commands::{prog, CliContext};
 use crate::error::{CliError, CliResult};
-use omenmon_core::config::AppConfig;
+use omenmon_core::config::{AppConfig, KeyCustomActionConfig};
 use omenmon_core::hw::bios_types::ColorTable;
+use omenmon_core::hw::traits::Clock;
 use omenmon_core::os::display::{reload_color_settings, DisplayController, Win32DisplayController};
 use omenmon_core::os::single_instance::{RebootOnceLock, LOCK_NAME_MUX};
 use omenmon_core::os::wmi_event::{read_nv_mux_state, NvMuxState};
 use serde_json::{json, Value};
+use std::ffi::OsString;
 use std::io::Write;
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,17 +25,49 @@ use windows::Win32::System::Services::{
     StartServiceW, SC_MANAGER_CONNECT, SERVICE_CONTROL_STOP, SERVICE_QUERY_STATUS, SERVICE_START,
     SERVICE_STATUS, SERVICE_STOP, SERVICE_STOPPED,
 };
+use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_USER};
 
 /// Win32 Explorer graceful shell restart message matching C# `Os.WM_SHELL_RESTART`.
 const WM_SHELL_RESTART: u32 = WM_USER + 0x01B4;
+const EXPLORER_CLOSE_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+const EXPLORER_RELAUNCH_SETTLE: Duration = Duration::from_millis(300);
+
+/// Resolves `<WindowsDir>\explorer.exe` via Win32 `GetWindowsDirectoryW` (never trusting
+/// mutable environment variables or `PATH`).
+pub fn resolve_windows_explorer_path() -> CliResult<PathBuf> {
+    let mut buf = vec![0u16; 260];
+    let len = unsafe { GetWindowsDirectoryW(Some(&mut buf)) } as usize;
+    if len == 0 {
+        return Err(CliError::Task("GetWindowsDirectoryW failed".into()));
+    }
+    if len >= buf.len() {
+        buf.resize(len + 1, 0);
+        let len2 = unsafe { GetWindowsDirectoryW(Some(&mut buf)) } as usize;
+        if len2 == 0 || len2 >= buf.len() {
+            return Err(CliError::Task(
+                "GetWindowsDirectoryW failed after buffer resize".into(),
+            ));
+        }
+        let dir = OsString::from_wide(&buf[..len2]);
+        return Ok(PathBuf::from(dir).join("explorer.exe"));
+    }
+    let dir = OsString::from_wide(&buf[..len]);
+    Ok(PathBuf::from(dir).join("explorer.exe"))
+}
 
 /// Mockable OS operations for `-Run Mux` (NVIDIA Advanced Optimus fix).
 pub trait MuxOps: Send + Sync {
     fn read_mux_state(&self) -> Option<NvMuxState>;
     fn check_and_mark_once(&self) -> CliResult<bool>;
     fn reload_color_settings(&self) -> CliResult<()>;
-    fn restart_shell(&self) -> CliResult<()>;
+    fn close_shell(&self) -> CliResult<()>;
+    fn launch_shell(&self) -> CliResult<()>;
+    fn restart_shell(&self, clock: &dyn Clock) -> CliResult<()> {
+        self.close_shell()?;
+        clock.sleep(EXPLORER_RELAUNCH_SETTLE);
+        self.launch_shell()
+    }
     fn restart_nv_display_service(&self) -> CliResult<()>;
     fn apply_refresh_rate(&self, cfg: &AppConfig, state: NvMuxState) -> Option<u32>;
 }
@@ -53,16 +89,51 @@ impl MuxOps for Win32MuxOps {
         Ok(())
     }
 
-    fn restart_shell(&self) -> CliResult<()> {
+    fn close_shell(&self) -> CliResult<()> {
         unsafe {
-            let hwnd = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null())
+            let old_hwnd = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null())
                 .map_err(|e| CliError::Task(format!("Shell_TrayWnd lookup failed: {}", e)))?;
-            if hwnd.is_invalid() || hwnd.0.is_null() {
+            if old_hwnd.is_invalid() || old_hwnd.0.is_null() {
                 return Err(CliError::Task("Shell_TrayWnd handle not found".into()));
             }
-            PostMessageW(Some(hwnd), WM_SHELL_RESTART, WPARAM(0), LPARAM(0))
-                .map_err(|e| CliError::Task(format!("PostMessageW(WM_SHELL_RESTART) failed: {}", e)))?;
+            PostMessageW(Some(old_hwnd), WM_SHELL_RESTART, WPARAM(0), LPARAM(0)).map_err(|e| {
+                CliError::Task(format!("PostMessageW(WM_SHELL_RESTART) failed: {}", e))
+            })?;
+
+            // Wait briefly until the old taskbar window exits so relaunch doesn't race it.
+            let deadline = Instant::now() + EXPLORER_CLOSE_WAIT_TIMEOUT;
+            while Instant::now() < deadline {
+                match FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
+                    Ok(cur) if !cur.is_invalid() && cur == old_hwnd => {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    _ => break,
+                }
+            }
         }
+        Ok(())
+    }
+
+    fn launch_shell(&self) -> CliResult<()> {
+        // Only spawn Explorer if Windows did not already auto-restart a fresh Shell_TrayWnd.
+        let already_running = unsafe {
+            matches!(
+                FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()),
+                Ok(h) if !h.is_invalid() && !h.0.is_null()
+            )
+        };
+        if already_running {
+            return Ok(());
+        }
+
+        let explorer = resolve_windows_explorer_path()?;
+        Command::new(&explorer).spawn().map_err(|e| {
+            CliError::Task(format!(
+                "Failed to relaunch Explorer at {}: {}",
+                explorer.display(),
+                e
+            ))
+        })?;
         Ok(())
     }
 
@@ -280,17 +351,15 @@ fn run_omen_key_action(ctx: &mut CliContext) -> CliResult<Value> {
     }
 
     // Priority 3: Custom executable action from OmenMon.xml
-    if ctx.config.key_custom_action.enabled
-        && !ctx.config.key_custom_action.exec_cmd.trim().is_empty()
+    if let Some((cmd_str, parsed_args, minimized)) =
+        prepare_custom_key_action(&ctx.config.key_custom_action)
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let cmd_str = ctx.config.key_custom_action.exec_cmd.trim().to_string();
-        let args_str = ctx.config.key_custom_action.exec_args.trim().to_string();
         let mut proc = Command::new(&cmd_str);
-        if !args_str.is_empty() {
-            proc.args(args_str.split_whitespace());
+        if !parsed_args.is_empty() {
+            proc.args(&parsed_args);
         }
-        if ctx.config.key_custom_action.minimized {
+        if minimized {
             proc.creation_flags(CREATE_NO_WINDOW);
         }
         proc.spawn().map_err(|e| {
@@ -306,6 +375,7 @@ fn run_omen_key_action(ctx: &mut CliContext) -> CliResult<Value> {
             "task": "Key",
             "action": "custom",
             "command": cmd_str,
+            "args": parsed_args,
         }));
     }
 
@@ -317,6 +387,22 @@ fn run_omen_key_action(ctx: &mut CliContext) -> CliResult<Value> {
             ..Default::default()
         },
     )
+}
+
+/// Parses `KeyCustomAction` using Windows `CommandLineToArgvW` quoting rules
+/// (`omenmon_core::split_windows_args`) so quoted arguments in `OmenMon.xml` remain intact.
+pub(crate) fn prepare_custom_key_action(
+    cfg: &KeyCustomActionConfig,
+) -> Option<(String, Vec<String>, bool)> {
+    if !cfg.enabled {
+        return None;
+    }
+    let cmd = cfg.exec_cmd.trim();
+    if cmd.is_empty() {
+        return None;
+    }
+    let parsed_args = omenmon_core::split_windows_args(cfg.exec_args.trim());
+    Some((cmd.to_string(), parsed_args, cfg.minimized))
 }
 
 fn run_mux_refresh_action(ctx: &mut CliContext) -> CliResult<Value> {
@@ -339,7 +425,7 @@ fn run_mux_refresh_action(ctx: &mut CliContext) -> CliResult<Value> {
         first_run_this_boot = ops.check_and_mark_once()?;
         if first_run_this_boot {
             color_reloaded = ops.reload_color_settings().is_ok();
-            shell_restarted = ops.restart_shell().is_ok();
+            shell_restarted = ops.restart_shell(ctx.clock.as_ref()).is_ok();
             nv_service_restarted = ops.restart_nv_display_service().is_ok();
         }
     }
@@ -410,7 +496,9 @@ mod tests {
         state: Option<NvMuxState>,
         lock_dir: PathBuf,
         color_calls: AtomicUsize,
-        shell_calls: AtomicUsize,
+        close_shell_calls: AtomicUsize,
+        launch_shell_calls: AtomicUsize,
+        shell_events: Mutex<Vec<&'static str>>,
         service_calls: AtomicUsize,
     }
 
@@ -426,8 +514,14 @@ mod tests {
             self.color_calls.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
-        fn restart_shell(&self) -> CliResult<()> {
-            self.shell_calls.fetch_add(1, Ordering::SeqCst);
+        fn close_shell(&self) -> CliResult<()> {
+            self.close_shell_calls.fetch_add(1, Ordering::SeqCst);
+            self.shell_events.lock().unwrap().push("close");
+            Ok(())
+        }
+        fn launch_shell(&self) -> CliResult<()> {
+            self.launch_shell_calls.fetch_add(1, Ordering::SeqCst);
+            self.shell_events.lock().unwrap().push("launch");
             Ok(())
         }
         fn restart_nv_display_service(&self) -> CliResult<()> {
@@ -636,7 +730,9 @@ mod tests {
             state: Some(NvMuxState::Discrete),
             lock_dir: dir.path().to_path_buf(),
             color_calls: AtomicUsize::new(0),
-            shell_calls: AtomicUsize::new(0),
+            close_shell_calls: AtomicUsize::new(0),
+            launch_shell_calls: AtomicUsize::new(0),
+            shell_events: Mutex::new(Vec::new()),
             service_calls: AtomicUsize::new(0),
         });
 
@@ -646,16 +742,19 @@ mod tests {
             Box::new(SharedBuffer::new()),
         )
         .with_mux_ops(ops.clone())
+        .with_clock(InstantClock::new())
         .with_json(true);
 
-        // First run in Discrete executes color reload + shell restart + NVDisplay restart
+        // First run in Discrete executes color reload + Explorer close & relaunch + NVDisplay restart
         let first = execute_run_command(&mut ctx, &RunArgs { task: "Mux".into(), args: Vec::new() }).unwrap();
         assert_eq!(first["first_run_this_boot"], true);
         assert_eq!(first["color_reloaded"], true);
         assert_eq!(first["shell_restarted"], true);
         assert_eq!(first["nv_service_restarted"], true);
         assert_eq!(ops.color_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(ops.shell_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ops.close_shell_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ops.launch_shell_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*ops.shell_events.lock().unwrap(), vec!["close", "launch"]);
         assert_eq!(ops.service_calls.load(Ordering::SeqCst), 1);
 
         // Second run in the same boot skips the once-per-boot fix
@@ -663,7 +762,48 @@ mod tests {
         assert_eq!(second["first_run_this_boot"], false);
         assert_eq!(second["color_reloaded"], false);
         assert_eq!(ops.color_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(ops.shell_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ops.close_shell_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ops.launch_shell_calls.load(Ordering::SeqCst), 1);
         assert_eq!(ops.service_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_resolve_windows_explorer_path_uses_get_windows_directory() {
+        let explorer = resolve_windows_explorer_path().unwrap();
+        assert!(explorer.is_absolute(), "path={:?}", explorer);
+        assert_eq!(
+            explorer.file_name().and_then(|n| n.to_str()).map(|s| s.to_ascii_lowercase()),
+            Some("explorer.exe".to_string())
+        );
+    }
+
+    #[test]
+    fn test_run_key_custom_action_preserves_quoted_windows_args() {
+        let mut custom = AppConfig::default().key_custom_action;
+        custom.enabled = true;
+        let (cmd, args, minimized) = prepare_custom_key_action(&custom).expect("enabled action");
+        assert_eq!(cmd, "cmd.exe");
+        assert!(minimized);
+        // Empty title `""` in `/c start /min "" powershell ...` must become an empty string arg,
+        // NOT literal `\"\"`, and the escaped DllImport quote must be preserved!
+        assert_eq!(args[0], "/c");
+        assert_eq!(args[1], "start");
+        assert_eq!(args[2], "/min");
+        assert_eq!(args[3], "");
+        assert_eq!(args[4], "powershell");
+
+        let quoted = KeyCustomActionConfig {
+            enabled: true,
+            exec_cmd: r"C:\Program Files\My App\tool.exe".into(),
+            exec_args: r#"--config "C:\Program Files\OmenMon\my profile.xml" --flag"#.into(),
+            minimized: false,
+        };
+        let (q_cmd, q_args, q_min) = prepare_custom_key_action(&quoted).unwrap();
+        assert_eq!(q_cmd, r"C:\Program Files\My App\tool.exe");
+        assert_eq!(
+            q_args,
+            vec!["--config", r"C:\Program Files\OmenMon\my profile.xml", "--flag"]
+        );
+        assert!(!q_min);
     }
 }

@@ -4,6 +4,7 @@ use crate::commands::CliContext;
 use crate::error::{CliError, CliResult};
 use crate::format::create_styled_table;
 use comfy_table::Cell;
+use omenmon_core::diag::REDACTED_SERIAL;
 use omenmon_core::hw::bios_types::*;
 use omenmon_core::hw::fan_curve::{resolve_writable_ceiling, LEVEL_MAX_DEFAULT};
 use omenmon_core::hw::preset::PlatformPreset;
@@ -31,6 +32,7 @@ pub struct BiosParams {
     pub plgpu: Option<u8>,
     pub xmp: Option<bool>,
     pub idle: Option<bool>,
+    pub with_serial: bool,
     pub queries: Vec<String>,
 }
 
@@ -59,6 +61,7 @@ impl BiosParams {
             plgpu: args.plgpu,
             xmp: args.xmp,
             idle: args.idle,
+            with_serial: args.with_serial,
             queries: Vec::new(),
         };
 
@@ -214,28 +217,54 @@ pub fn execute_bios_command(ctx: &mut CliContext, args: &BiosArgs) -> CliResult<
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| bios.board_id().to_string());
     let preset = resolve_preset_for_board(ctx, &board_id);
+    let configured_max = ctx.config.fan_level_max.min(LEVEL_MAX_DEFAULT as u16) as u8;
+    let ceiling = resolve_writable_ceiling(&preset, configured_max);
 
     // Enforce board-aware writable fan ceiling before issuing any hardware writes
-    if let Some((f1, f2)) = parsed_fan_level {
-        let configured_max = ctx.config.fan_level_max.min(LEVEL_MAX_DEFAULT as u16) as u8;
-        let ceiling = resolve_writable_ceiling(&preset, configured_max);
-        if f1 > ceiling || f2 > ceiling {
+    if let Some((f1, f2)) = parsed_fan_level
+        && (f1 > ceiling || f2 > ceiling)
+    {
+        return Err(CliError::Usage(format!(
+            "Fan level ({}, {}) out of bounds: valid range for board '{}' is 0..={} (0.0..={:.1} krpm)",
+            f1,
+            f2,
+            board_id,
+            ceiling,
+            f64::from(ceiling) / 10.0
+        )));
+    }
+
+    // Enforce board-aware writable ceiling (0..=55, or 0..=54 on freeze boards) on every --fantable row
+    if let Some(ref table) = parsed_fan_table {
+        if table.levels.is_empty() {
+            return Err(CliError::Usage(
+                "Fan table must contain at least one level entry".into(),
+            ));
+        }
+        if table.levels.len() > 42 {
             return Err(CliError::Usage(format!(
-                "Fan level ({}, {}) out of bounds: valid range for board '{}' is 0..={} (0.0..={:.1} krpm)",
-                f1,
-                f2,
-                board_id,
-                ceiling,
-                f64::from(ceiling) / 10.0
+                "Fan table has {} entries (max 42)",
+                table.levels.len()
             )));
+        }
+        for (idx, entry) in table.levels.iter().enumerate() {
+            if entry.fan1_level > ceiling || entry.fan2_level > ceiling {
+                return Err(CliError::Usage(format!(
+                    "Fan table entry #{} level ({}, {}) out of bounds: valid range for board '{}' is 0..={} (0.0..={:.1} krpm)",
+                    idx + 1,
+                    entry.fan1_level,
+                    entry.fan2_level,
+                    board_id,
+                    ceiling,
+                    f64::from(ceiling) / 10.0
+                )));
+            }
         }
     }
 
     // Enforce/warn HasMaxFanFreeze safety guard on affected boards when enabling Max Fan
     let mut freeze_warning: Option<String> = None;
     if params.fan_max == Some(true) && preset.has_max_fan_freeze() {
-        let configured_max = ctx.config.fan_level_max.min(LEVEL_MAX_DEFAULT as u16) as u8;
-        let ceiling = resolve_writable_ceiling(&preset, configured_max);
         let msg = format!(
             "Board '{}' is on the HasMaxFanFreeze list: enabling 100% max fan can lock the EC fan controller until reboot (safe manual ceiling is {}).",
             board_id, ceiling
@@ -388,7 +417,8 @@ pub fn execute_bios_command(ctx: &mut CliContext, args: &BiosArgs) -> CliResult<
     if !params.queries.is_empty() {
         let mut queried = Map::new();
         for q in &params.queries {
-            let (key, val, display) = query_single_field(bios.as_ref(), wmi.as_deref(), q)?;
+            let (key, val, display) =
+                query_single_field(bios.as_ref(), wmi.as_deref(), q, params.with_serial)?;
             queried.insert(key.to_string(), val);
             if !ctx.json {
                 writeln!(ctx.out, "{}: {}", key, display)?;
@@ -490,9 +520,9 @@ fn parse_anim_table(hex_str: &str) -> CliResult<AnimTable> {
         .strip_prefix("0x")
         .or_else(|| cleaned.strip_prefix("0X"))
         .unwrap_or(&cleaned);
-    if stripped.is_empty() || !stripped.len().is_multiple_of(2) {
+    if !stripped.is_ascii() || stripped.is_empty() || !stripped.len().is_multiple_of(2) {
         return Err(CliError::Usage(format!(
-            "Invalid anim hex payload '{}': expected even number of hex digits",
+            "Invalid anim hex payload '{}': expected even number of ASCII hex digits",
             hex_str
         )));
     }
@@ -583,9 +613,13 @@ fn parse_fan_table(raw: &str) -> CliResult<FanTable> {
         .strip_prefix("0x")
         .or_else(|| cleaned.strip_prefix("0X"))
         .unwrap_or(&cleaned);
-    if stripped.len() < 4 || !stripped.len().is_multiple_of(2) || stripped.len() > 256 {
+    if !stripped.is_ascii()
+        || stripped.len() < 4
+        || !stripped.len().is_multiple_of(2)
+        || stripped.len() > 256
+    {
         return Err(CliError::Usage(format!(
-            "Invalid fantable '{}'. Expected 'f1,f2,temp:...', 'fanCount:f1,f2,temp;...', or hex bytes",
+            "Invalid fantable '{}'. Expected 'f1,f2,temp:...', 'fanCount:f1,f2,temp;...', or ASCII hex bytes",
             raw
         )));
     }
@@ -658,6 +692,7 @@ fn query_single_field(
     bios: &dyn BiosClient,
     wmi: Option<&dyn WmiSysInfo>,
     field: &str,
+    with_serial: bool,
 ) -> CliResult<(&'static str, Value, String)> {
     match field.trim().to_ascii_lowercase().as_str() {
         "adapter" => {
@@ -685,9 +720,15 @@ fn query_single_field(
         }
         "board" | "baseboard" => {
             if let Some(w) = wmi
-                && let Ok(bb) = w.get_baseboard()
+                && let Ok(mut bb) = w.get_baseboard()
             {
-                let disp = format!("{} {} (ver {})", bb.manufacturer, bb.product, bb.version);
+                if !with_serial {
+                    bb.serial_number = REDACTED_SERIAL.to_string();
+                }
+                let disp = format!(
+                    "{} {} (ver {}, S/N {})",
+                    bb.manufacturer, bb.product, bb.version, bb.serial_number
+                );
                 return Ok(("baseboard", serde_json::to_value(bb)?, disp));
             }
             let id = bios.board_id().to_string();
@@ -1257,5 +1298,139 @@ mod tests {
         let mut ctx = CliContext::mock(MockTaskBackend::new(), Box::new(out), Box::new(err));
         let e = execute_bios_command(&mut ctx, &BiosArgs::default()).unwrap_err();
         assert_eq!(e.exit_code(), 1);
+    }
+
+    #[test]
+    fn test_bios_utf8_anim_and_fantable_never_panic() {
+        for bad in ["日本", "ééé", "🦀🦀", "0x日本", "日本語テスト"] {
+            let err_anim = parse_anim_table(bad).unwrap_err();
+            assert_eq!(err_anim.exit_code(), 2, "anim input: {}", bad);
+            let err_ft = parse_fan_table(bad).unwrap_err();
+            assert_eq!(err_ft.exit_code(), 2, "fantable input: {}", bad);
+        }
+    }
+
+    #[test]
+    fn test_bios_baseboard_redacts_serial_in_text_and_json_unless_with_serial() {
+        let bios = MockBios::new("8BCD");
+        let wmi = MockWmi::new("8BCD", "CND9876543");
+
+        // Default text mode redacts serial
+        let out_txt = SharedBuffer::new();
+        let mut ctx_txt = CliContext::mock(
+            MockTaskBackend::new(),
+            Box::new(out_txt.clone()),
+            Box::new(SharedBuffer::new()),
+        )
+        .with_bios(Some(bios.clone()))
+        .with_wmi(Some(wmi.clone()));
+
+        let val_default = execute_bios_command(
+            &mut ctx_txt,
+            &BiosArgs {
+                ops: vec!["baseboard".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rendered = out_txt.as_string();
+        assert!(rendered.contains(REDACTED_SERIAL), "stdout={}", rendered);
+        assert!(!rendered.contains("CND9876543"), "serial leaked in text: {}", rendered);
+        assert_eq!(val_default["baseboard"]["serial_number"], REDACTED_SERIAL);
+
+        // Explicit --with-serial reveals serial in both text and JSON
+        let out_with = SharedBuffer::new();
+        let mut ctx_with = CliContext::mock(
+            MockTaskBackend::new(),
+            Box::new(out_with.clone()),
+            Box::new(SharedBuffer::new()),
+        )
+        .with_bios(Some(bios))
+        .with_wmi(Some(wmi));
+
+        let val_with = execute_bios_command(
+            &mut ctx_with,
+            &BiosArgs {
+                with_serial: true,
+                ops: vec!["baseboard".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(out_with.as_string().contains("CND9876543"));
+        assert_eq!(val_with["baseboard"]["serial_number"], "CND9876543");
+    }
+
+    #[test]
+    fn test_bios_fantable_enforces_standard_55_and_freeze_54_ceilings() {
+        // Standard board (8BCD): 55 allowed, 56 rejected
+        let mut ctx_std = CliContext::mock(
+            MockTaskBackend::new(),
+            Box::new(SharedBuffer::new()),
+            Box::new(SharedBuffer::new()),
+        )
+        .with_bios(Some(MockBios::new("8BCD")))
+        .with_json(true);
+
+        execute_bios_command(
+            &mut ctx_std,
+            &BiosArgs {
+                fantable: Some("20,20,40:55,55,85".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let err_56 = execute_bios_command(
+            &mut ctx_std,
+            &BiosArgs {
+                fantable: Some("20,20,40:56,50,85".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_56.exit_code(), 2);
+        assert!(err_56.to_string().contains("0..=55"));
+
+        // Freeze board (8D3F): 54 allowed, 55 rejected (both triple and hex formats)
+        let mut ctx_freeze = CliContext::mock(
+            MockTaskBackend::new(),
+            Box::new(SharedBuffer::new()),
+            Box::new(SharedBuffer::new()),
+        )
+        .with_bios(Some(MockBios::new("8D3F")))
+        .with_json(true);
+
+        execute_bios_command(
+            &mut ctx_freeze,
+            &BiosArgs {
+                fantable: Some("20,20,40:54,54,85".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let err_55 = execute_bios_command(
+            &mut ctx_freeze,
+            &BiosArgs {
+                fantable: Some("20,20,40:55,50,85".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_55.exit_code(), 2);
+        assert!(err_55.to_string().contains("0..=54"));
+
+        // Raw hex fantable with fan1_level = 0x37 (55) also rejected on freeze board
+        let err_hex = execute_bios_command(
+            &mut ctx_freeze,
+            &BiosArgs {
+                fantable: Some("0201373255".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_hex.exit_code(), 2);
+        assert!(err_hex.to_string().contains("0..=54"));
     }
 }

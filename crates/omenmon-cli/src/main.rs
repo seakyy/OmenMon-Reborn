@@ -13,6 +13,7 @@ use crate::commands::ec::execute_ec_command;
 use crate::commands::ecmon::execute_ecmon_command;
 use crate::commands::fan::execute_fan_command;
 use crate::commands::gui::{execute_gui_command, try_launch_or_wake_gui};
+use crate::commands::man::execute_man_command;
 use crate::commands::probe::execute_probe_command;
 use crate::commands::prog::execute_prog_command;
 use crate::commands::run::execute_run_command;
@@ -36,6 +37,7 @@ fn execute_single(ctx: &mut CliContext, cmd: &Commands) -> CliResult<Value> {
         Commands::Cal(a) => execute_cal_command(ctx, a),
         Commands::Batcare(a) => execute_batcare_command(ctx, a),
         Commands::Gui(a) => execute_gui_command(ctx, a),
+        Commands::Man(a) => execute_man_command(ctx, a),
     }
 }
 
@@ -185,5 +187,96 @@ mod tests {
         let parsed: Value = serde_json::from_str(&out.as_string()).expect("valid JSON");
         assert!(parsed.is_object());
         assert_eq!(parsed["baseboard"]["serial_number"], "[REDACTED]");
+    }
+
+    #[test]
+    fn test_dispatch_man_json_and_ecmon_unbounded_ctrlc_valid_json() {
+        use omenmon_core::error::EcResult;
+        use omenmon_core::hw::ec_trace::EcTraceEntry;
+        use omenmon_core::hw::traits::EcIo;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        // 1. `omenmon man fan --json` works cleanly without any hardware
+        let out_man = SharedBuffer::new();
+        let mut ctx_man = CliContext::mock(
+            MockTaskBackend::new(),
+            Box::new(out_man.clone()),
+            Box::new(SharedBuffer::new()),
+        );
+        let inv_man = match parse_invocation(["omenmon", "man", "fan", "--json"]) {
+            ParseOutcome::Run(i) => i,
+            ParseOutcome::ClapExit(e) => panic!("{}", e),
+        };
+        dispatch_invocation(&mut ctx_man, &inv_man).unwrap();
+        let man_json: Value = serde_json::from_str(&out_man.as_string()).expect("valid man JSON");
+        assert_eq!(man_json["topic"], "fan");
+
+        // 2. Unbounded `omenmon ecmon --json` cancelled via Ctrl+C produces ONE valid JSON doc
+        struct CancelAfterTwoEc {
+            n: AtomicUsize,
+            cancel: Arc<AtomicBool>,
+        }
+        impl EcIo for CancelAfterTwoEc {
+            fn read_byte(&self, _reg: u8) -> EcResult<u8> {
+                Ok(0)
+            }
+            fn read_word(&self, _reg: u8) -> EcResult<u16> {
+                Ok(0)
+            }
+            fn write_byte(&self, _reg: u8, _val: u8) -> EcResult<()> {
+                Ok(())
+            }
+            fn write_word(&self, _reg: u8, _val: u16) -> EcResult<()> {
+                Ok(())
+            }
+            fn dump(&self) -> EcResult<[u8; 256]> {
+                let step = self.n.fetch_add(1, Ordering::SeqCst);
+                let mut regs = [0u8; 256];
+                regs[0x57] = 50 + step as u8;
+                if step + 1 >= 2 {
+                    self.cancel.store(true, Ordering::SeqCst);
+                }
+                Ok(regs)
+            }
+            fn trace_snapshot(&self) -> Vec<EcTraceEntry> {
+                Vec::new()
+            }
+            fn is_in_resume_grace(&self) -> bool {
+                false
+            }
+            fn notify_resume(&self, _secs: u64) {}
+            fn lock_timeout_count(&self) -> u64 {
+                0
+            }
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let ec = Arc::new(CancelAfterTwoEc {
+            n: AtomicUsize::new(0),
+            cancel: Arc::clone(&cancel),
+        });
+        let out_ecmon = SharedBuffer::new();
+        let mut ctx_ecmon = CliContext::mock(
+            MockTaskBackend::new(),
+            Box::new(out_ecmon.clone()),
+            Box::new(SharedBuffer::new()),
+        )
+        .with_ec(Some(ec))
+        .with_cancel_flag(cancel)
+        .with_clock(InstantClock::new());
+
+        let inv_ecmon = match parse_invocation(["omenmon", "ecmon", "--interval", "50", "--json"]) {
+            ParseOutcome::Run(i) => i,
+            ParseOutcome::ClapExit(e) => panic!("{}", e),
+        };
+        dispatch_invocation(&mut ctx_ecmon, &inv_ecmon).unwrap();
+
+        let raw = out_ecmon.as_string();
+        let parsed: Value = serde_json::from_str(&raw)
+            .unwrap_or_else(|e| panic!("ecmon --json emitted invalid JSON ({}):\n{}", e, raw));
+        assert_eq!(parsed["stop_reason"], "cancelled");
+        assert_eq!(parsed["iterations"], 2);
+        assert_eq!(parsed["samples"].as_array().unwrap().len(), 2);
     }
 }

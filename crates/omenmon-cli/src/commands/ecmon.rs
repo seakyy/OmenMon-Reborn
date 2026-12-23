@@ -2,14 +2,72 @@ use crate::args::EcmonArgs;
 use crate::commands::CliContext;
 use crate::error::{CliError, CliResult};
 use crate::format::format_ec_grid;
+use omenmon_core::hw::traits::Clock;
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+/// Upper bound on in-memory EC snapshots retained for `--save` and `--json` output
+/// so long-running monitoring sessions cannot exhaust memory.
+pub const MAX_ECMON_HISTORY: usize = 10_000;
+
+/// Maximum sleep slice between Ctrl+C / shutdown cancellation checks.
+const CTRL_C_SLEEP_SLICE: Duration = Duration::from_millis(50);
+
+fn sleep_interruptible(
+    clock: &dyn Clock,
+    cancel: &AtomicBool,
+    total: Duration,
+    deadline: Option<Instant>,
+) {
+    let mut remaining = total;
+    while !remaining.is_zero() {
+        if cancel.load(Ordering::SeqCst) {
+            break;
+        }
+        let mut slice = remaining.min(CTRL_C_SLEEP_SLICE);
+        if let Some(end) = deadline {
+            let now = clock.now();
+            if now >= end {
+                break;
+            }
+            let until_end = end.saturating_duration_since(now);
+            if until_end.is_zero() {
+                break;
+            }
+            slice = slice.min(until_end);
+        }
+        clock.sleep(slice);
+        remaining = remaining.saturating_sub(slice);
+    }
+}
+
+fn push_capped<T>(buf: &mut VecDeque<T>, item: T, cap: usize) -> bool {
+    let mut truncated = false;
+    if cap == 0 {
+        return true;
+    }
+    if buf.len() >= cap {
+        buf.pop_front();
+        truncated = true;
+    }
+    buf.push_back(item);
+    truncated
+}
 
 pub fn execute_ecmon_command(ctx: &mut CliContext, args: &EcmonArgs) -> CliResult<Value> {
+    execute_ecmon_with_cap(ctx, args, MAX_ECMON_HISTORY)
+}
+
+fn execute_ecmon_with_cap(
+    ctx: &mut CliContext,
+    args: &EcmonArgs,
+    history_cap: usize,
+) -> CliResult<Value> {
     let interval_ms = args
         .interval
         .unwrap_or_else(|| u64::from(ctx.config.ec_mon_interval));
@@ -22,6 +80,14 @@ pub fn execute_ecmon_command(ctx: &mut CliContext, args: &EcmonArgs) -> CliResul
         return Err(CliError::Usage(
             "EC monitor timeout must be greater than 0 seconds".into(),
         ));
+    }
+    if let Some(secs) = args.timeout
+        && ctx.clock.now().checked_add(Duration::from_secs(secs)).is_none()
+    {
+        return Err(CliError::Usage(format!(
+            "EC monitor timeout {} seconds overflows system clock",
+            secs
+        )));
     }
 
     let ec = ctx.ec().ok_or_else(|| {
@@ -45,7 +111,15 @@ pub fn execute_ecmon_command(ctx: &mut CliContext, args: &EcmonArgs) -> CliResul
 
     let (cancel, _ctrlc_guard) = ctx.install_cancel_handler();
     let start = ctx.clock.now();
-    let deadline = args.timeout.map(|secs| start + Duration::from_secs(secs));
+    let deadline = match args.timeout {
+        Some(secs) => Some(start.checked_add(Duration::from_secs(secs)).ok_or_else(|| {
+            CliError::Usage(format!(
+                "EC monitor timeout {} seconds overflows system clock",
+                secs
+            ))
+        })?),
+        None => None,
+    };
 
     if !ctx.json {
         writeln!(
@@ -55,10 +129,13 @@ pub fn execute_ecmon_command(ctx: &mut CliContext, args: &EcmonArgs) -> CliResul
         )?;
     }
 
+    let mut first_dump: Option<[u8; 256]> = None;
     let mut previous_dump: Option<[u8; 256]> = None;
-    let mut history: Vec<[u8; 256]> = Vec::new();
+    let mut history: VecDeque<[u8; 256]> = VecDeque::new();
+    let mut history_truncated = false;
     let mut changed_ever = [false; 256];
-    let mut samples = Vec::new();
+    let mut samples: VecDeque<Value> = VecDeque::new();
+    let mut samples_truncated = false;
     let mut iteration: u64 = 0;
 
     let stop_reason = loop {
@@ -81,15 +158,18 @@ pub fn execute_ecmon_command(ctx: &mut CliContext, args: &EcmonArgs) -> CliResul
 
         match ec.dump() {
             Ok(current_dump) => {
-                if let Some(first) = history.first() {
+                if let Some(first) = first_dump {
                     for idx in 0..256 {
                         if current_dump[idx] != first[idx] {
                             changed_ever[idx] = true;
                         }
                     }
+                } else {
+                    first_dump = Some(current_dump);
                 }
-                if save_path.is_some() {
-                    history.push(current_dump);
+
+                if save_path.is_some() && push_capped(&mut history, current_dump, history_cap) {
+                    history_truncated = true;
                 }
 
                 let mut changed = Vec::new();
@@ -107,16 +187,15 @@ pub fn execute_ecmon_command(ctx: &mut CliContext, args: &EcmonArgs) -> CliResul
                 }
 
                 if ctx.json {
+                    // Always collect bounded structured samples so stdout emits ONE clean valid
+                    // JSON document (never mixing streaming NDJSON with the final JSON summary).
                     let sample = json!({
                         "iteration": iteration,
                         "changed": changed,
                         "dump": current_dump.to_vec(),
                     });
-                    if args.count.is_some() || args.timeout.is_some() || save_path.is_some() {
-                        samples.push(sample);
-                    } else {
-                        writeln!(ctx.out, "{}", serde_json::to_string(&sample)?)?;
-                        let _ = ctx.out.flush();
+                    if push_capped(&mut samples, sample, history_cap) {
+                        samples_truncated = true;
                     }
                 } else {
                     write!(ctx.out, "\x1B[2J\x1B[1;1H")?;
@@ -152,23 +231,34 @@ pub fn execute_ecmon_command(ctx: &mut CliContext, args: &EcmonArgs) -> CliResul
             break "count";
         }
         if let Some(end) = deadline {
-            let now = ctx.clock.now();
-            if now >= end {
+            if ctx.clock.now() >= end {
                 break "timeout";
             }
-            let remaining = end.saturating_duration_since(now);
-            let sleep_dur = Duration::from_millis(interval_ms).min(remaining);
-            ctx.clock.sleep(sleep_dur);
+            sleep_interruptible(
+                ctx.clock.as_ref(),
+                cancel.as_ref(),
+                Duration::from_millis(interval_ms),
+                Some(end),
+            );
+            if cancel.load(Ordering::SeqCst) {
+                break "cancelled";
+            }
             if ctx.clock.now() >= end {
                 break "timeout";
             }
         } else {
-            ctx.clock.sleep(Duration::from_millis(interval_ms));
+            sleep_interruptible(
+                ctx.clock.as_ref(),
+                cancel.as_ref(),
+                Duration::from_millis(interval_ms),
+                None,
+            );
         }
     };
 
     let saved_report = if let Some(ref path_str) = save_path {
-        let report_text = format_ecmon_report(&history, &changed_ever);
+        let contiguous = history.make_contiguous();
+        let report_text = format_ecmon_report(contiguous, &changed_ever);
         save_ecmon_report(Path::new(path_str), &report_text)?;
         if !ctx.json {
             writeln!(ctx.out, "\nSaved EC monitor report to {}", path_str)?;
@@ -183,7 +273,9 @@ pub fn execute_ecmon_command(ctx: &mut CliContext, args: &EcmonArgs) -> CliResul
         "iterations": iteration,
         "stop_reason": stop_reason,
         "saved_report": saved_report,
-        "samples": samples,
+        "history_truncated": history_truncated,
+        "samples_truncated": samples_truncated,
+        "samples": Vec::from(samples),
     }))
 }
 
@@ -222,12 +314,7 @@ pub fn format_ecmon_report(history: &[[u8; 256]], changed_ever: &[bool; 256]) ->
 }
 
 fn save_ecmon_report(path: &Path, content: &str) -> CliResult<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, content)?;
+    omenmon_core::atomic_write_file(path, content.as_bytes())?;
     Ok(())
 }
 
@@ -238,8 +325,8 @@ mod tests {
     use omenmon_core::error::EcResult;
     use omenmon_core::hw::ec_trace::EcTraceEntry;
     use omenmon_core::hw::traits::EcIo;
-    use std::sync::atomic::{AtomicBool, AtomicUsize};
-    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Mutex};
     use tempfile::TempDir;
 
     struct SteppingCancelEc {
@@ -293,7 +380,7 @@ mod tests {
         let out = SharedBuffer::new();
         let mut ctx = CliContext::mock(
             MockTaskBackend::new(),
-            Box::new(out),
+            Box::new(out.clone()),
             Box::new(SharedBuffer::new()),
         )
         .with_ec(Some(ec))
@@ -310,6 +397,10 @@ mod tests {
         )
         .unwrap();
 
+        assert!(
+            out.as_string().is_empty(),
+            "JSON mode must not emit raw NDJSON lines directly to stdout"
+        );
         assert_eq!(val["iterations"], 2);
         assert_eq!(val["interval_ms"], 250);
         assert_eq!(val["samples"].as_array().unwrap().len(), 2);
@@ -355,6 +446,124 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.exit_code(), 2);
+    }
+
+    #[test]
+    fn test_ecmon_u64_max_timeout_returns_usage_error_without_panic() {
+        let mut ctx = CliContext::mock(
+            MockTaskBackend::new(),
+            Box::new(SharedBuffer::new()),
+            Box::new(SharedBuffer::new()),
+        )
+        .with_ec(Some(MockEc::new([0u8; 256])))
+        .with_clock(InstantClock::new());
+
+        let err = execute_ecmon_command(
+            &mut ctx,
+            &EcmonArgs {
+                interval: Some(100),
+                timeout: Some(u64::MAX),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("overflows"), "err={}", err);
+    }
+
+    #[test]
+    fn test_ecmon_sleep_is_interruptible_in_50ms_slices() {
+        struct RecordingCancelClock {
+            now: Mutex<Instant>,
+            sleeps: Mutex<Vec<Duration>>,
+            cancel: Arc<AtomicBool>,
+        }
+        impl Clock for RecordingCancelClock {
+            fn now(&self) -> Instant {
+                *self.now.lock().unwrap()
+            }
+            fn sleep(&self, dur: Duration) {
+                *self.now.lock().unwrap() += dur;
+                let mut log = self.sleeps.lock().unwrap();
+                log.push(dur);
+                if log.len() >= 2 {
+                    self.cancel.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let clock = Arc::new(RecordingCancelClock {
+            now: Mutex::new(Instant::now()),
+            sleeps: Mutex::new(Vec::new()),
+            cancel: Arc::clone(&cancel),
+        });
+        let mut ctx = CliContext::mock(
+            MockTaskBackend::new(),
+            Box::new(SharedBuffer::new()),
+            Box::new(SharedBuffer::new()),
+        )
+        .with_ec(Some(MockEc::new([0u8; 256])))
+        .with_cancel_flag(cancel)
+        .with_clock(clock.clone())
+        .with_json(true);
+
+        // 5000ms interval cancelled on the 2nd 50ms slice -> exits after only 100ms, never sleeps 5000ms!
+        let val = execute_ecmon_command(
+            &mut ctx,
+            &EcmonArgs {
+                interval: Some(5000),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(val["stop_reason"], "cancelled");
+        assert_eq!(val["iterations"], 1);
+        let sleeps = clock.sleeps.lock().unwrap().clone();
+        assert_eq!(sleeps.len(), 2);
+        assert!(sleeps.iter().all(|d| *d <= CTRL_C_SLEEP_SLICE));
+    }
+
+    #[test]
+    fn test_ecmon_history_and_samples_capped_at_max_ecmon_history() {
+        assert_eq!(MAX_ECMON_HISTORY, 10_000);
+        let dir = TempDir::new().unwrap();
+        let report_path = dir.path().join("nested").join("capped.txt");
+
+        let ec = Arc::new(SteppingCancelEc {
+            step: AtomicUsize::new(0),
+            cancel_after: None,
+            cancel_flag: None,
+        });
+        let mut ctx = CliContext::mock(
+            MockTaskBackend::new(),
+            Box::new(SharedBuffer::new()),
+            Box::new(SharedBuffer::new()),
+        )
+        .with_ec(Some(ec))
+        .with_clock(InstantClock::new())
+        .with_json(true);
+
+        let val = execute_ecmon_with_cap(
+            &mut ctx,
+            &EcmonArgs {
+                interval: Some(10),
+                count: Some(8),
+                save: Some(report_path.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+            3,
+        )
+        .unwrap();
+
+        assert_eq!(val["iterations"], 8);
+        assert_eq!(val["history_truncated"], true);
+        assert_eq!(val["samples_truncated"], true);
+        assert_eq!(val["samples"].as_array().unwrap().len(), 3);
+        assert!(report_path.exists());
+        let saved = std::fs::read_to_string(&report_path).unwrap();
+        // Header + 3 capped snapshot rows
+        assert_eq!(saved.lines().count(), 4, "saved:\n{}", saved);
     }
 
     #[test]

@@ -17,7 +17,9 @@ pub fn parse_cli_bool(raw: &str) -> Result<bool, String> {
     name = "omenmon",
     author = "OmenMon Contributors",
     version,
-    about = "OmenMon Reborn: HP Omen & Victus hardware monitoring and control"
+    about = "OmenMon Reborn: HP Omen & Victus hardware monitoring and control",
+    long_about = "OmenMon Reborn: native Rust hardware monitoring, cooling, lighting, and power utility for HP Omen & Victus laptops.\n\nRun with no arguments to wake or launch the desktop GUI. Both modern subcommands and legacy chainable `-Verb` syntax are supported.",
+    after_help = "DOCUMENTATION:\n  Run `omenmon man` for the full offline Linux man-style manual,\n  `omenmon man <command>` for detailed command docs and examples,\n  `omenmon man --list` to browse all topics, or `omenmon man --search <query>`."
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -69,6 +71,9 @@ pub enum Commands {
 
     /// Launch or control the OmenMon graphical user interface
     Gui(GuiArgs),
+
+    /// Read the embedded Linux man-style reference manual (offline, no Admin required)
+    Man(ManArgs),
 }
 
 #[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
@@ -132,6 +137,10 @@ pub struct BiosArgs {
     /// Toggle idle mode
     #[arg(long, value_parser = parse_cli_bool)]
     pub idle: Option<bool>,
+
+    /// Include unredacted baseboard serial number when querying `board` / `baseboard`
+    #[arg(long = "with-serial")]
+    pub with_serial: bool,
 
     /// Optional positional key=value assignments or single-field queries
     pub ops: Vec<String>,
@@ -305,9 +314,13 @@ pub struct BatcareArgs {
     /// Charge limit to apply ('50%', '80%', '100%', 'on', 'off'); omit to query
     pub limit: Option<String>,
 
-    /// Optional BIOS setup password for HP_BIOSSettingInterface
+    /// Optional BIOS setup password for HP_BIOSSettingInterface (prefer --password-stdin or OMENMON_BIOS_PASSWORD)
     #[arg(short, long)]
     pub password: Option<String>,
+
+    /// Read the BIOS setup password securely from stdin (avoids process command-line exposure)
+    #[arg(long = "password-stdin")]
+    pub password_stdin: bool,
 
     /// Use legacy hpqBIntM BIOS command 0x24 instead of HP_BIOSSettingInterface
     #[arg(long)]
@@ -352,6 +365,24 @@ pub struct GuiArgs {
     pub cmd: Option<String>,
 }
 
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
+pub struct ManArgs {
+    /// Manual topic or alias (e.g. 'fan', 'bios', 'safety', 'exit-status'); omit for overview + index
+    pub topic: Option<String>,
+
+    /// List all embedded manual topics grouped by category
+    #[arg(long)]
+    pub list: bool,
+
+    /// Search across all manual pages for a keyword or phrase
+    #[arg(long)]
+    pub search: Option<String>,
+
+    /// Print the complete embedded docs/MANUAL.md document
+    #[arg(long)]
+    pub all: bool,
+}
+
 /// Fully parsed CLI invocation supporting both modern single subcommands and
 /// C# v1.6.2 chainable `-Verb` syntax.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -392,6 +423,7 @@ fn classify_legacy_verb(token: &str) -> Option<(&'static str, Option<String>)> {
         "cal" => "cal",
         "batcare" => "batcare",
         "gui" => "gui",
+        "man" => "man",
         "fanmode" => "fanmode",
         "fanmax" => "fanmax",
         "fanoff" => "fanoff",
@@ -446,7 +478,9 @@ fn normalize_subcommand_flag(verb: &str, token: &str) -> Option<String> {
         ("ecmon", "timeout") => "--timeout",
         ("prog", "once") => "--once",
         ("bios" | "fan", "force") => "--force",
+        ("bios", "withserial") => "--with-serial",
         ("batcare", "password") => "--password",
+        ("batcare", "passwordstdin") => "--password-stdin",
         ("batcare", "legacy") => "--legacy",
         ("batcare", "list") => "--list",
         ("gui", "show") => "--show",
@@ -454,6 +488,9 @@ fn normalize_subcommand_flag(verb: &str, token: &str) -> Option<String> {
         ("gui", "toggle") => "--toggle",
         ("gui", "minimize") => "--minimize",
         ("gui", "quit") => "--quit",
+        ("man", "list") => "--list",
+        ("man", "search") => "--search",
+        ("man", "all") => "--all",
         _ => return None,
     };
     Some(match suffix {
@@ -513,7 +550,10 @@ fn parse_standalone_alias(
             gpupower: Some(val),
             ..Default::default()
         })),
-        _ => unreachable!(),
+        other => Err(make_clap_usage_error(format!(
+            "Unrecognized standalone alias '-{}'",
+            other
+        ))),
     }
 }
 
@@ -647,12 +687,17 @@ where
                 "cal" => "cal",
                 "batcare" => "batcare",
                 "gui" => "gui",
+                "man" => "man",
                 _ => {
                     // Let clap report the unknown subcommand nicely
                     let mut argv = vec![bin];
                     argv.extend(filtered);
                     return match Cli::try_parse_from(argv) {
-                        Ok(_) => unreachable!(),
+                        Ok(cli) => ParseOutcome::Run(ParsedInvocation {
+                            json: json || cli.json,
+                            verbose: verbose || cli.verbose,
+                            commands: cli.command.into_iter().collect(),
+                        }),
                         Err(e) => ParseOutcome::ClapExit(e),
                     };
                 }
@@ -923,5 +968,92 @@ mod tests {
             }
             other => panic!("Expected Bios, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_parse_man_command_modern_and_legacy_variants() {
+        let inv = expect_run(&["omenmon", "man", "fan"]);
+        assert_eq!(
+            inv.commands,
+            vec![Commands::Man(ManArgs {
+                topic: Some("fan".into()),
+                ..Default::default()
+            })]
+        );
+
+        let inv_legacy = expect_run(&["omenmon", "-Man", "-List"]);
+        assert_eq!(
+            inv_legacy.commands,
+            vec![Commands::Man(ManArgs {
+                list: true,
+                ..Default::default()
+            })]
+        );
+
+        let inv_search = expect_run(&["omenmon", "-Man", "-Search", "freeze", "--json"]);
+        assert!(inv_search.json);
+        assert_eq!(
+            inv_search.commands,
+            vec![Commands::Man(ManArgs {
+                search: Some("freeze".into()),
+                ..Default::default()
+            })]
+        );
+
+        let inv_all = expect_run(&["omenmon", "-Man", "-All"]);
+        assert_eq!(
+            inv_all.commands,
+            vec![Commands::Man(ManArgs {
+                all: true,
+                ..Default::default()
+            })]
+        );
+
+        match parse_invocation(["omenmon", "-man", "--help"]) {
+            ParseOutcome::ClapExit(e) => assert_eq!(e.exit_code(), 0),
+            ParseOutcome::Run(_) => panic!("Expected help exit for '-man --help'"),
+        }
+    }
+
+    #[test]
+    fn test_parse_batcare_password_stdin_and_bios_with_serial_and_help_mentions_man() {
+        let inv = expect_run(&["omenmon", "batcare", "80%", "--password-stdin"]);
+        match &inv.commands[0] {
+            Commands::Batcare(b) => {
+                assert_eq!(b.limit.as_deref(), Some("80%"));
+                assert!(b.password_stdin);
+            }
+            other => panic!("Expected Batcare, got {:?}", other),
+        }
+
+        let inv_legacy = expect_run(&["omenmon", "-BatCare", "80%", "-PasswordStdin"]);
+        match &inv_legacy.commands[0] {
+            Commands::Batcare(b) => assert!(b.password_stdin),
+            other => panic!("Expected Batcare, got {:?}", other),
+        }
+
+        let inv_bios = expect_run(&["omenmon", "-Bios", "baseboard", "-WithSerial"]);
+        match &inv_bios.commands[0] {
+            Commands::Bios(b) => {
+                assert!(b.with_serial);
+                assert_eq!(b.ops, vec!["baseboard"]);
+            }
+            other => panic!("Expected Bios, got {:?}", other),
+        }
+
+        match parse_invocation(["omenmon", "--help"]) {
+            ParseOutcome::ClapExit(e) => {
+                assert_eq!(e.exit_code(), 0);
+                let rendered = e.to_string();
+                assert!(rendered.contains("omenmon man <command>"), "help={}", rendered);
+            }
+            ParseOutcome::Run(_) => panic!("Expected --help exit"),
+        }
+    }
+
+    #[test]
+    fn test_parse_standalone_alias_unknown_returns_error_without_panic() {
+        let err = parse_standalone_alias("unknown_alias", Some("1".into()), &[]).unwrap_err();
+        assert_ne!(err.exit_code(), 0);
     }
 }

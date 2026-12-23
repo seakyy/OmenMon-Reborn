@@ -88,7 +88,7 @@ pub fn execute_diag_command(ctx: &mut CliContext, args: &DiagArgs) -> CliResult<
         } else {
             md.clone()
         };
-        std::fs::write(&path, payload)?;
+        omenmon_core::atomic_write_file(&path, payload.as_bytes())?;
         if ctx.json {
             writeln!(ctx.err, "Saved diagnostic bundle to {}", path.display())?;
         } else {
@@ -151,5 +151,37 @@ mod tests {
         let saved = std::fs::read_to_string(&save_path).unwrap();
         assert!(saved.contains("# OmenMon Diagnostic Bundle"));
         assert!(val["probe"].is_object());
+    }
+
+    #[test]
+    fn test_diag_save_creates_nested_parent_dirs_atomically() {
+        let dir = TempDir::new().unwrap();
+        let save_path = dir.path().join("sub").join("bundle").join("diag.json");
+        let mut ctx = CliContext::mock(
+            MockTaskBackend::new(),
+            Box::new(SharedBuffer::new()),
+            Box::new(SharedBuffer::new()),
+        )
+        .with_clock(InstantClock::new())
+        .with_json(true);
+
+        execute_diag_command(
+            &mut ctx,
+            &DiagArgs {
+                save: Some(save_path.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert!(save_path.exists());
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(&save_path).unwrap()).unwrap();
+        assert!(saved["probe"].is_object());
+        let entries: Vec<_> = std::fs::read_dir(save_path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(entries.len(), 1);
     }
 }

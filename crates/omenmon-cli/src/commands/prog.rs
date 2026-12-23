@@ -4,13 +4,69 @@ use crate::error::{CliError, CliResult};
 use crate::format::create_styled_table;
 use comfy_table::Cell;
 use omenmon_core::config::AppConfig;
-use omenmon_core::hw::fan_program::FanProgramRunner;
+use omenmon_core::hw::fan_program::{FanProgramRunner, TickOutcome};
 use omenmon_core::hw::platform::Platform;
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+
+/// Maximum consecutive update failures tolerated in continuous `prog` mode before
+/// aborting and restoring baseline fan control.
+pub const MAX_CONSECUTIVE_PROG_ERRORS: u32 = 5;
+
+fn parse_runner_status_metrics(msg: &str) -> Option<(u8, u8, u8, u8)> {
+    // Matches `FanProgramRunner::update`:
+    // "CPU {:02} C GPU {:02} C Fans {:02}, {:02}"
+    let after_cpu = msg.strip_prefix("CPU ")?;
+    let (cpu_s, rest) = after_cpu.split_once(" C GPU ")?;
+    let (gpu_s, fans_s) = rest.split_once(" C Fans ")?;
+    let (c_lvl_s, g_lvl_s) = fans_s.split_once(',')?;
+    Some((
+        cpu_s.trim().parse().ok()?,
+        gpu_s.trim().parse().ok()?,
+        c_lvl_s.trim().parse().ok()?,
+        g_lvl_s.trim().parse().ok()?,
+    ))
+}
+
+/// Extracts the initial `TickOutcome` already executed by `FanProgramRunner::run()`
+/// without issuing a duplicate `runner.update()` hardware write.
+fn initial_outcome_from_runner(runner: &FanProgramRunner) -> TickOutcome {
+    let Some(status) = runner.last_status() else {
+        return TickOutcome::default();
+    };
+    let Some((cpu_temp, gpu_temp, cpu_level, gpu_level)) =
+        parse_runner_status_metrics(&status.message)
+    else {
+        return TickOutcome {
+            applied: true,
+            status: Some(status.clone()),
+            ..Default::default()
+        };
+    };
+    let (effective_cpu_temp, effective_gpu_temp) = if runner.config().fan_program_shared_temperature
+    {
+        let shared = cpu_temp.max(gpu_temp);
+        (shared, shared)
+    } else {
+        (cpu_temp, gpu_temp)
+    };
+    TickOutcome {
+        applied: true,
+        deferred_resume_grace: false,
+        cpu_temp,
+        gpu_temp,
+        effective_cpu_temp,
+        effective_gpu_temp,
+        cpu_level,
+        gpu_level,
+        countdown_extended: false,
+        heartbeat_sent: false,
+        status: Some(status.clone()),
+    }
+}
 
 /// Resolves a configured fan program name case-insensitively, falling back to
 /// C# `_` -> ` ` substitution (e.g. `My_Custom_Curve` -> `My Custom Curve`).
@@ -184,7 +240,8 @@ pub fn activate_program(ctx: &mut CliContext, name: &str) -> CliResult<Value> {
         )));
     }
 
-    let outcome = runner.update(&platform)?;
+    // `runner.run()` already executes the initial `update()` tick — avoid duplicate EC/BIOS writes.
+    let outcome = initial_outcome_from_runner(&runner);
     let status_msg = runner
         .last_status()
         .map(|s| s.message.clone())
@@ -271,8 +328,11 @@ pub fn run_program_continuous(ctx: &mut CliContext, name: &str) -> CliResult<Val
         )));
     }
 
-    let mut last_outcome = guard.runner.update(&platform)?;
+    // `runner.run()` already executed the initial `update()` tick — avoid duplicate EC/BIOS writes.
+    let mut last_outcome = initial_outcome_from_runner(&guard.runner);
     let mut updates: u64 = 1;
+    let mut consecutive_errors: u32 = 0;
+    let mut transient_errors: u64 = 0;
 
     if !ctx.json {
         writeln!(
@@ -303,19 +363,37 @@ pub fn run_program_continuous(ctx: &mut CliContext, name: &str) -> CliResult<Val
             break;
         }
 
-        last_outcome = guard.runner.update(&platform)?;
-        updates += 1;
-        if !ctx.json {
-            writeln!(
-                ctx.out,
-                "  [tick {}] CPU={}°C -> L{}, GPU={}°C -> L{}",
-                updates,
-                last_outcome.effective_cpu_temp,
-                last_outcome.cpu_level,
-                last_outcome.effective_gpu_temp,
-                last_outcome.gpu_level
-            )?;
-            let _ = ctx.out.flush();
+        match guard.runner.update(&platform) {
+            Ok(outcome) => {
+                consecutive_errors = 0;
+                last_outcome = outcome;
+                updates += 1;
+                if !ctx.json {
+                    writeln!(
+                        ctx.out,
+                        "  [tick {}] CPU={}°C -> L{}, GPU={}°C -> L{}",
+                        updates,
+                        last_outcome.effective_cpu_temp,
+                        last_outcome.cpu_level,
+                        last_outcome.effective_gpu_temp,
+                        last_outcome.gpu_level
+                    )?;
+                    let _ = ctx.out.flush();
+                }
+            }
+            Err(e) => {
+                consecutive_errors += 1;
+                transient_errors += 1;
+                let _ = writeln!(
+                    ctx.err,
+                    "Warning: transient fan program update error ({}/{}): {}",
+                    consecutive_errors, MAX_CONSECUTIVE_PROG_ERRORS, e
+                );
+                if consecutive_errors >= MAX_CONSECUTIVE_PROG_ERRORS {
+                    let _ = guard.terminate_now();
+                    return Err(CliError::from(e));
+                }
+            }
         }
     }
 
@@ -338,6 +416,7 @@ pub fn run_program_continuous(ctx: &mut CliContext, name: &str) -> CliResult<Val
         "action": "run",
         "program": matched_name,
         "updates": updates,
+        "transient_errors": transient_errors,
         "restored": restored,
         "applied": last_outcome.applied,
         "cpu_temp_c": last_outcome.effective_cpu_temp,
@@ -580,5 +659,170 @@ mod tests {
         assert_eq!(*bios.fan_mode.lock().unwrap(), FanMode::Cool);
         assert_eq!(*bios.fan_levels.lock().unwrap(), (0xFF, 0xFF));
         assert_eq!(ec.regs.lock().unwrap()[0x62], 0x00); // Manual mode OFF
+    }
+
+    #[test]
+    fn test_prog_activate_once_avoids_duplicate_initial_update() {
+        let mut regs = [0u8; 256];
+        regs[0x57] = 65;
+        regs[0xB7] = 60;
+        let ec = MockEc::new(regs);
+        let bios = MockBios::new("8BCD");
+        let wmi = MockWmi::new("8BCD", "SER");
+        let cfg = AppConfig {
+            fan_level_use_ec: true,
+            ..Default::default()
+        };
+
+        let mut ctx = CliContext::mock(
+            MockTaskBackend::new(),
+            Box::new(SharedBuffer::new()),
+            Box::new(SharedBuffer::new()),
+        )
+        .with_bios(Some(bios))
+        .with_ec(Some(ec.clone()))
+        .with_wmi(Some(wmi))
+        .with_config(cfg)
+        .with_clock(InstantClock::new())
+        .with_json(true);
+
+        let val = activate_program(&mut ctx, "Power").unwrap();
+        assert_eq!(val["applied"], true);
+        assert_eq!(val["cpu_temp_c"], 65);
+        assert_eq!(val["gpu_temp_c"], 60);
+
+        // With `fan_level_use_ec = true`, SRP1 (`fan_level_reg0` = 0x34) is written ONCE by `runner.run()`, NOT twice!
+        let fan_lvl0_writes = ec
+            .writes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(reg, _)| *reg == 0x34)
+            .count();
+        assert_eq!(
+            fan_lvl0_writes, 1,
+            "expected single initial fan write, got {}",
+            fan_lvl0_writes
+        );
+    }
+
+    #[test]
+    fn test_prog_continuous_tolerates_transient_ec_errors_and_aborts_after_threshold() {
+        use omenmon_core::error::{EcError, EcResult};
+        use omenmon_core::hw::ec_trace::EcTraceEntry;
+        use omenmon_core::hw::traits::EcIo;
+
+        struct FlakyWriteEc {
+            regs: Mutex<[u8; 256]>,
+            xss1_write_calls: AtomicUsize,
+            fail_on_calls: Vec<usize>,
+            always_fail_from: Option<usize>,
+        }
+
+        impl EcIo for FlakyWriteEc {
+            fn read_byte(&self, reg: u8) -> EcResult<u8> {
+                Ok(self.regs.lock().unwrap()[reg as usize])
+            }
+            fn read_word(&self, reg: u8) -> EcResult<u16> {
+                let g = self.regs.lock().unwrap();
+                Ok((g[reg as usize] as u16) | ((g[reg.wrapping_add(1) as usize] as u16) << 8))
+            }
+            fn write_byte(&self, reg: u8, val: u8) -> EcResult<()> {
+                if reg == 0x34 && val != 0xFF {
+                    let call = self.xss1_write_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    if self.fail_on_calls.contains(&call)
+                        || self.always_fail_from.is_some_and(|from| call >= from)
+                    {
+                        return Err(EcError::MutexTimeout(200));
+                    }
+                }
+                self.regs.lock().unwrap()[reg as usize] = val;
+                Ok(())
+            }
+            fn write_word(&self, reg: u8, val: u16) -> EcResult<()> {
+                self.write_byte(reg, (val & 0xFF) as u8)?;
+                self.write_byte(reg.wrapping_add(1), ((val >> 8) & 0xFF) as u8)
+            }
+            fn dump(&self) -> EcResult<[u8; 256]> {
+                Ok(*self.regs.lock().unwrap())
+            }
+            fn trace_snapshot(&self) -> Vec<EcTraceEntry> {
+                Vec::new()
+            }
+            fn is_in_resume_grace(&self) -> bool {
+                false
+            }
+            fn notify_resume(&self, _secs: u64) {}
+            fn lock_timeout_count(&self) -> u64 {
+                0
+            }
+        }
+
+        // 1. Single transient EC error on tick 2 is tolerated and loop recovers on tick 3
+        let mut regs = [0u8; 256];
+        regs[0x57] = 65;
+        let ec1 = Arc::new(FlakyWriteEc {
+            regs: Mutex::new(regs),
+            xss1_write_calls: AtomicUsize::new(0),
+            fail_on_calls: vec![2],
+            always_fail_from: None,
+        });
+        let cancel1 = Arc::new(AtomicBool::new(false));
+        let clock1 = Arc::new(CancelAfterTicksClock {
+            now: Mutex::new(Instant::now()),
+            ticks: AtomicUsize::new(0),
+            cancel_after_ticks: 3, // 1s interval -> tick 1 (run), fail tick 2, recover tick 3, cancel
+            cancel_flag: Arc::clone(&cancel1),
+        });
+        let err1 = SharedBuffer::new();
+        let cfg = AppConfig {
+            update_program_interval: 1,
+            fan_level_use_ec: true,
+            ..Default::default()
+        };
+        let mut ctx1 = CliContext::mock(
+            MockTaskBackend::new(),
+            Box::new(SharedBuffer::new()),
+            Box::new(err1.clone()),
+        )
+        .with_bios(Some(MockBios::new("8BCD")))
+        .with_ec(Some(ec1))
+        .with_wmi(Some(MockWmi::new("8BCD", "SER")))
+        .with_config(cfg.clone())
+        .with_cancel_flag(cancel1)
+        .with_clock(clock1)
+        .with_json(true);
+
+        let ok = run_program_continuous(&mut ctx1, "Power").unwrap();
+        assert_eq!(ok["transient_errors"], 1);
+        assert_eq!(ok["updates"], 2);
+        assert_eq!(ok["restored"], true);
+        assert!(err1.as_string().contains("transient fan program update error (1/5)"));
+
+        // 2. Reaching MAX_CONSECUTIVE_PROG_ERRORS aborts cleanly and restores hardware
+        let ec2 = Arc::new(FlakyWriteEc {
+            regs: Mutex::new(regs),
+            xss1_write_calls: AtomicUsize::new(0),
+            fail_on_calls: Vec::new(),
+            always_fail_from: Some(2),
+        });
+        let bios2 = MockBios::new("8BCD");
+        let mut ctx2 = CliContext::mock(
+            MockTaskBackend::new(),
+            Box::new(SharedBuffer::new()),
+            Box::new(SharedBuffer::new()),
+        )
+        .with_bios(Some(bios2.clone()))
+        .with_ec(Some(ec2.clone()))
+        .with_wmi(Some(MockWmi::new("8BCD", "SER")))
+        .with_config(cfg)
+        .with_cancel_flag(Arc::new(AtomicBool::new(false)))
+        .with_clock(InstantClock::new())
+        .with_json(true);
+
+        let err_abort = run_program_continuous(&mut ctx2, "Power").unwrap_err();
+        assert_eq!(err_abort.exit_code(), 2);
+        // Baseline restoration ran before returning error
+        assert_eq!(ec2.regs.lock().unwrap()[0x34], 0xFF);
     }
 }

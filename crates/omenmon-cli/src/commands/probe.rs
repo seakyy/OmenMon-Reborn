@@ -65,7 +65,7 @@ pub fn execute_probe_command(ctx: &mut CliContext, args: &ProbeArgs) -> CliResul
         } else {
             md.clone()
         };
-        std::fs::write(&path, payload)?;
+        omenmon_core::atomic_write_file(&path, payload.as_bytes())?;
         if ctx.json {
             writeln!(ctx.err, "Saved probe report to {}", path.display())?;
         } else {
@@ -150,5 +150,36 @@ mod tests {
         assert!(md.contains("# Hardware Probe Report"));
         assert!(md.contains("[REDACTED]"));
         assert!(val.is_object());
+    }
+
+    #[test]
+    fn test_probe_save_uses_atomic_write_and_creates_parent_dirs() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let save_path = dir.path().join("nested").join("dir").join("probe.md");
+        let mut ctx = CliContext::mock(
+            MockTaskBackend::new(),
+            Box::new(SharedBuffer::new()),
+            Box::new(SharedBuffer::new()),
+        )
+        .with_clock(InstantClock::new());
+
+        execute_probe_command(
+            &mut ctx,
+            &ProbeArgs {
+                save: Some(save_path.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert!(save_path.exists());
+        let content = std::fs::read_to_string(&save_path).unwrap();
+        assert!(content.contains("# Hardware Probe Report"));
+        // Verify no leftover temp files remain alongside target
+        let entries: Vec<_> = std::fs::read_dir(save_path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(entries.len(), 1);
     }
 }

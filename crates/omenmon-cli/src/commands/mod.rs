@@ -6,6 +6,7 @@ pub mod ec;
 pub mod ecmon;
 pub mod fan;
 pub mod gui;
+pub mod man;
 pub mod probe;
 pub mod prog;
 pub mod run;
@@ -23,7 +24,7 @@ use omenmon_core::hw::platform::Platform;
 use omenmon_core::hw::traits::{BiosClient, Clock, EcIo, SystemClock, TaskSchedulerBackend, WmiSysInfo};
 use omenmon_core::hw::wmi_info::WmiInfo;
 use omenmon_core::os::task_scheduler::Win32TaskScheduler;
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -73,6 +74,10 @@ pub struct CliContext {
     pub json: bool,
     pub verbose: bool,
     pub live_host_diag: bool,
+    pub stdin: Option<Box<dyn BufRead>>,
+    pub bios_password_env: Option<Option<String>>,
+    #[cfg(test)]
+    pub gui_launcher: Option<Box<dyn FnMut(bool) -> CliResult<PathBuf>>>,
     pub out: Box<dyn Write>,
     pub err: Box<dyn Write>,
 }
@@ -110,6 +115,10 @@ impl CliContext {
             json,
             verbose,
             live_host_diag: true,
+            stdin: None,
+            bios_password_env: None,
+            #[cfg(test)]
+            gui_launcher: None,
             out: Box::new(std::io::stdout()),
             err: Box::new(std::io::stderr()),
         }
@@ -143,6 +152,9 @@ impl CliContext {
             json: false,
             verbose: false,
             live_host_diag: false,
+            stdin: None,
+            bios_password_env: Some(None),
+            gui_launcher: None,
             out,
             err,
         }
@@ -231,6 +243,50 @@ impl CliContext {
     pub fn with_gui_pipe_name(mut self, pipe: impl Into<String>) -> Self {
         self.gui_pipe_name = pipe.into();
         self
+    }
+
+    #[cfg(test)]
+    pub fn with_stdin(mut self, reader: Box<dyn BufRead>) -> Self {
+        self.stdin = Some(reader);
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_bios_password_env(mut self, val: Option<impl Into<String>>) -> Self {
+        self.bios_password_env = Some(val.map(Into::into));
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_gui_launcher<F>(mut self, f: F) -> Self
+    where
+        F: FnMut(bool) -> CliResult<PathBuf> + 'static,
+    {
+        self.gui_launcher = Some(Box::new(f));
+        self
+    }
+
+    /// Reads a single password line from injected stdin (in tests) or process stdin,
+    /// stripping trailing `\r`/`\n` without echoing.
+    pub fn read_stdin_line(&mut self) -> CliResult<String> {
+        let mut line = String::new();
+        if let Some(ref mut reader) = self.stdin {
+            reader.read_line(&mut line)?;
+        } else {
+            let stdin = std::io::stdin();
+            stdin.lock().read_line(&mut line)?;
+        }
+        Ok(line.trim_end_matches(['\r', '\n']).to_string())
+    }
+
+    /// Resolves the `OMENMON_BIOS_PASSWORD` environment variable fallback (injectable in tests).
+    pub fn bios_password_from_env(&self) -> Option<String> {
+        match &self.bios_password_env {
+            Some(injected) => injected.clone().filter(|s| !s.is_empty()),
+            None => std::env::var("OMENMON_BIOS_PASSWORD")
+                .ok()
+                .filter(|s| !s.is_empty()),
+        }
     }
 
     pub fn wmi(&mut self) -> Option<Arc<dyn WmiSysInfo>> {

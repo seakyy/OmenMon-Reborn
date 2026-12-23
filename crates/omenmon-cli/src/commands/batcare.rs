@@ -9,6 +9,30 @@ use omenmon_core::hw::battery_care::{
 use serde_json::{json, Value};
 use std::io::Write;
 
+fn resolve_bios_password(ctx: &mut CliContext, args: &BatcareArgs) -> CliResult<Option<String>> {
+    if args.password_stdin && args.password.is_some() {
+        return Err(CliError::Usage(
+            "Specify either --password or --password-stdin, not both.".into(),
+        ));
+    }
+
+    if args.password_stdin {
+        let pw = ctx.read_stdin_line()?;
+        if pw.is_empty() {
+            return Err(CliError::Usage(
+                "No BIOS password received on stdin (--password-stdin).".into(),
+            ));
+        }
+        return Ok(Some(pw));
+    }
+
+    if let Some(ref pw) = args.password {
+        return Ok(Some(pw.clone()));
+    }
+
+    Ok(ctx.bios_password_from_env())
+}
+
 pub fn execute_batcare_command(ctx: &mut CliContext, args: &BatcareArgs) -> CliResult<Value> {
     let parsed_limit = match &args.limit {
         Some(raw) => Some(BatteryCareLimit::parse_str(raw).ok_or_else(|| {
@@ -18,6 +42,12 @@ pub fn execute_batcare_command(ctx: &mut CliContext, args: &BatcareArgs) -> CliR
             ))
         })?),
         None => None,
+    };
+
+    let resolved_password = if parsed_limit.is_some() || args.password_stdin {
+        resolve_bios_password(ctx, args)?
+    } else {
+        None
     };
 
     if args.legacy {
@@ -31,7 +61,7 @@ pub fn execute_batcare_command(ctx: &mut CliContext, args: &BatcareArgs) -> CliR
     })?;
 
     if let Some(limit) = parsed_limit {
-        client.set_battery_care_limit(limit, args.password.as_deref())?;
+        client.set_battery_care_limit(limit, resolved_password.as_deref())?;
         if !ctx.json {
             writeln!(
                 ctx.out,
@@ -167,6 +197,7 @@ mod tests {
             &BatcareArgs {
                 limit: Some("80%".into()),
                 password: Some("pw123".into()),
+                password_stdin: false,
                 legacy: false,
                 list: false,
             },
@@ -175,6 +206,91 @@ mod tests {
         assert_eq!(s["percent"], 80);
         assert_eq!(*bc.limit.lock().unwrap(), Some(BatteryCareLimit::Percent80));
         assert_eq!(bc.last_password.lock().unwrap().as_deref(), Some("pw123"));
+    }
+
+    #[test]
+    fn test_batcare_password_stdin_and_env_fallback_without_leaking_secret() {
+        let bc = MockBatteryCare::new(Some(BatteryCareLimit::Percent100));
+        let out = SharedBuffer::new();
+        let err = SharedBuffer::new();
+        let mut ctx = CliContext::mock(
+            MockTaskBackend::new(),
+            Box::new(out.clone()),
+            Box::new(err.clone()),
+        )
+        .with_battery_care(Some(bc.clone()))
+        .with_stdin(Box::new(std::io::Cursor::new(b"SuperSecretStdinPw\r\n".to_vec())));
+
+        let res = execute_batcare_command(
+            &mut ctx,
+            &BatcareArgs {
+                limit: Some("80%".into()),
+                password_stdin: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res["percent"], 80);
+        assert_eq!(
+            bc.last_password.lock().unwrap().as_deref(),
+            Some("SuperSecretStdinPw")
+        );
+        assert!(!out.as_string().contains("SuperSecretStdinPw"));
+        assert!(!err.as_string().contains("SuperSecretStdinPw"));
+        assert!(!res.to_string().contains("SuperSecretStdinPw"));
+
+        // Rejects empty stdin
+        let mut ctx_empty = CliContext::mock(
+            MockTaskBackend::new(),
+            Box::new(SharedBuffer::new()),
+            Box::new(SharedBuffer::new()),
+        )
+        .with_battery_care(Some(bc.clone()))
+        .with_stdin(Box::new(std::io::Cursor::new(b"\r\n".to_vec())));
+        let err_empty = execute_batcare_command(
+            &mut ctx_empty,
+            &BatcareArgs {
+                limit: Some("80%".into()),
+                password_stdin: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_empty.exit_code(), 2);
+
+        // Rejects specifying both --password and --password-stdin
+        let err_both = execute_batcare_command(
+            &mut ctx_empty,
+            &BatcareArgs {
+                limit: Some("80%".into()),
+                password: Some("argpw".into()),
+                password_stdin: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_both.exit_code(), 2);
+
+        // OMENMON_BIOS_PASSWORD env fallback works when no flag is supplied
+        let mut ctx_env = CliContext::mock(
+            MockTaskBackend::new(),
+            Box::new(SharedBuffer::new()),
+            Box::new(SharedBuffer::new()),
+        )
+        .with_battery_care(Some(bc.clone()))
+        .with_bios_password_env(Some("EnvSecretPw"));
+        execute_batcare_command(
+            &mut ctx_env,
+            &BatcareArgs {
+                limit: Some("50%".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            bc.last_password.lock().unwrap().as_deref(),
+            Some("EnvSecretPw")
+        );
     }
 
     #[test]
@@ -193,6 +309,7 @@ mod tests {
             &BatcareArgs {
                 limit: Some("80%".into()),
                 password: None,
+                password_stdin: false,
                 legacy: true,
                 list: false,
             },
@@ -206,6 +323,7 @@ mod tests {
             &BatcareArgs {
                 limit: None,
                 password: None,
+                password_stdin: false,
                 legacy: true,
                 list: false,
             },
@@ -218,6 +336,7 @@ mod tests {
             &BatcareArgs {
                 limit: Some("50%".into()),
                 password: None,
+                password_stdin: false,
                 legacy: true,
                 list: false,
             },
