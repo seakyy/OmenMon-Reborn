@@ -49,13 +49,24 @@ pub fn parse_color_preset(spec: &str) -> Option<[RgbColor; 4]> {
     Some([z0, z1, z2, z3])
 }
 
+/// Formats a 4-zone `ColorTable` as canonical `"RRGGBB:RRGGBB:RRGGBB:RRGGBB"` (`Right:Mid:Left:WASD`).
+pub fn format_color_table_hex(table: &ColorTable) -> String {
+    format!(
+        "{}:{}:{}:{}",
+        table.zones[0].to_hex(),
+        table.zones[1].to_hex(),
+        table.zones[2].to_hex(),
+        table.zones[3].to_hex()
+    )
+}
+
 /// Maps UI / IPC fan mode strings (`"Auto"`, `"Default"`, `"Performance"`, `"Cool"`, `"Quiet"`, ...)
 /// into canonical `FanMode`.
 pub fn parse_ui_fan_mode(mode_str: &str) -> Option<FanMode> {
     match mode_str.trim().to_ascii_lowercase().as_str() {
         "auto" | "default" | "balanced" => Some(FanMode::Default),
-        "quiet" | "cool" => Some(FanMode::Cool),
-        "eco" => Some(FanMode::Quiet),
+        "cool" => Some(FanMode::Cool),
+        "quiet" | "eco" => Some(FanMode::Quiet),
         other => FanMode::parse_str(other),
     }
 }
@@ -79,6 +90,13 @@ pub enum PowerEvent {
     Suspend,
     Resume,
     AcChange,
+}
+
+/// Window-level action requested by the background `HardwareActor` (e.g. OMEN Key toggle).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiAction {
+    ToggleWindow,
+    ShowWindow,
 }
 
 /// Live reading for one of the 9 configured temperature sensors (`CPUT`, `GPTM`, `BIOS`,
@@ -155,6 +173,20 @@ pub struct SettingsUpdate {
     pub thermal_panic_temperature: u8,
     pub thermal_panic_hysteresis: u8,
     pub fan_program_shared_temperature: bool,
+    pub fan_program_default: String,
+    pub fan_program_default_alt: String,
+    pub preset_refresh_rate_high: u16,
+    pub preset_refresh_rate_low: u16,
+    pub key_toggle_color_preset: bool,
+    pub key_toggle_color_preset_silent: bool,
+    pub key_toggle_fan_program: bool,
+    pub key_toggle_fan_program_cycle_all: bool,
+    pub key_toggle_fan_program_show_gui_first: bool,
+    pub key_toggle_fan_program_silent: bool,
+    pub key_custom_action_enabled: bool,
+    pub key_custom_action_exec_cmd: String,
+    pub key_custom_action_exec_args: String,
+    pub key_custom_action_minimized: bool,
     pub gui_close_window_exit: bool,
     pub gui_dynamic_icon: bool,
     pub gui_dynamic_icon_has_background: bool,
@@ -178,6 +210,20 @@ impl SettingsUpdate {
             thermal_panic_temperature: cfg.thermal_panic_temperature,
             thermal_panic_hysteresis: cfg.thermal_panic_hysteresis,
             fan_program_shared_temperature: cfg.fan_program_shared_temperature,
+            fan_program_default: cfg.fan_program_default.clone(),
+            fan_program_default_alt: cfg.fan_program_default_alt.clone(),
+            preset_refresh_rate_high: cfg.preset_refresh_rate_high,
+            preset_refresh_rate_low: cfg.preset_refresh_rate_low,
+            key_toggle_color_preset: cfg.key_toggle_color_preset,
+            key_toggle_color_preset_silent: cfg.key_toggle_color_preset_silent,
+            key_toggle_fan_program: cfg.key_toggle_fan_program,
+            key_toggle_fan_program_cycle_all: cfg.key_toggle_fan_program_cycle_all,
+            key_toggle_fan_program_show_gui_first: cfg.key_toggle_fan_program_show_gui_first,
+            key_toggle_fan_program_silent: cfg.key_toggle_fan_program_silent,
+            key_custom_action_enabled: cfg.key_custom_action.enabled,
+            key_custom_action_exec_cmd: cfg.key_custom_action.exec_cmd.clone(),
+            key_custom_action_exec_args: cfg.key_custom_action.exec_args.clone(),
+            key_custom_action_minimized: cfg.key_custom_action.minimized,
             gui_close_window_exit: cfg.gui_close_window_exit,
             gui_dynamic_icon: cfg.gui_dynamic_icon,
             gui_dynamic_icon_has_background: cfg.gui_dynamic_icon_has_background,
@@ -200,6 +246,20 @@ impl SettingsUpdate {
         cfg.thermal_panic_temperature = self.thermal_panic_temperature;
         cfg.thermal_panic_hysteresis = self.thermal_panic_hysteresis;
         cfg.fan_program_shared_temperature = self.fan_program_shared_temperature;
+        cfg.fan_program_default = self.fan_program_default.clone();
+        cfg.fan_program_default_alt = self.fan_program_default_alt.clone();
+        cfg.preset_refresh_rate_high = self.preset_refresh_rate_high.clamp(30, 500);
+        cfg.preset_refresh_rate_low = self.preset_refresh_rate_low.clamp(24, 500);
+        cfg.key_toggle_color_preset = self.key_toggle_color_preset;
+        cfg.key_toggle_color_preset_silent = self.key_toggle_color_preset_silent;
+        cfg.key_toggle_fan_program = self.key_toggle_fan_program;
+        cfg.key_toggle_fan_program_cycle_all = self.key_toggle_fan_program_cycle_all;
+        cfg.key_toggle_fan_program_show_gui_first = self.key_toggle_fan_program_show_gui_first;
+        cfg.key_toggle_fan_program_silent = self.key_toggle_fan_program_silent;
+        cfg.key_custom_action.enabled = self.key_custom_action_enabled;
+        cfg.key_custom_action.exec_cmd = self.key_custom_action_exec_cmd.clone();
+        cfg.key_custom_action.exec_args = self.key_custom_action_exec_args.clone();
+        cfg.key_custom_action.minimized = self.key_custom_action_minimized;
         cfg.gui_close_window_exit = self.gui_close_window_exit;
         cfg.gui_dynamic_icon = self.gui_dynamic_icon;
         cfg.gui_dynamic_icon_has_background = self.gui_dynamic_icon_has_background;
@@ -219,6 +279,8 @@ pub struct MonitorSnapshot {
     pub is_admin: bool,
     pub ec_available: bool,
     pub bios_available: bool,
+    pub ec_init_error: Option<String>,
+    pub bios_init_error: Option<String>,
     pub has_max_fan_freeze: bool,
     pub is_transcend_14: bool,
     pub fan_writable_ceiling: u8,
@@ -243,6 +305,7 @@ pub struct MonitorSnapshot {
 
     pub power_source: String,
     pub gpu_mode: String,
+    pub gpu_mode_supported: bool,
     pub gpu_power: String,
     pub pl1_limit: u8,
     pub pl4_limit: u8,
@@ -252,11 +315,16 @@ pub struct MonitorSnapshot {
     pub available_refresh_rates: Vec<u32>,
     pub battery_care_limit: Option<BatteryCareLimit>,
     pub battery_care_available: bool,
+    pub battery_care_setting_name: Option<String>,
+    pub adaptive_battery_extender: Option<bool>,
 
     pub backlight_enabled: bool,
     pub backlight_brightness: u8,
     pub kbd_anim_mode: u8,
     pub kbd_anim_speed: u8,
+    pub kbd_color_supported: bool,
+    pub kbd_backlight_supported: bool,
+    pub kbd_unsupported_reason: Option<String>,
     pub color_table: ColorTable,
     pub color_preset_names: Vec<String>,
 
@@ -273,6 +341,14 @@ pub struct MonitorSnapshot {
     pub autocal: AutoCalProgress,
     pub diag_markdown: String,
     pub diag_title: String,
+
+    pub notification_seq: u64,
+    pub notification_title: String,
+    pub notification_body: String,
+    pub notification_is_warning: bool,
+
+    pub ui_action_seq: u64,
+    pub pending_ui_action: Option<UiAction>,
 }
 
 impl Default for MonitorSnapshot {
@@ -295,6 +371,8 @@ impl Default for MonitorSnapshot {
             is_admin: false,
             ec_available: false,
             bios_available: false,
+            ec_init_error: None,
+            bios_init_error: None,
             has_max_fan_freeze: false,
             is_transcend_14: false,
             fan_writable_ceiling: LEVEL_MAX_DEFAULT,
@@ -316,6 +394,7 @@ impl Default for MonitorSnapshot {
             fan_programs,
             power_source: "AC Adapter".into(),
             gpu_mode: "Hybrid".into(),
+            gpu_mode_supported: true,
             gpu_power: "Maximum".into(),
             pl1_limit: 65,
             pl4_limit: 115,
@@ -325,10 +404,15 @@ impl Default for MonitorSnapshot {
             available_refresh_rates: vec![60],
             battery_care_limit: None,
             battery_care_available: false,
+            battery_care_setting_name: None,
+            adaptive_battery_extender: None,
             backlight_enabled: true,
             backlight_brightness: 100,
             kbd_anim_mode: 0,
             kbd_anim_speed: 50,
+            kbd_color_supported: true,
+            kbd_backlight_supported: true,
+            kbd_unsupported_reason: None,
             color_table,
             color_preset_names,
             ec_dump: [0u8; 256],
@@ -343,6 +427,12 @@ impl Default for MonitorSnapshot {
             autocal: AutoCalProgress::default(),
             diag_markdown: String::new(),
             diag_title: String::new(),
+            notification_seq: 0,
+            notification_title: String::new(),
+            notification_body: String::new(),
+            notification_is_warning: false,
+            ui_action_seq: 0,
+            pending_ui_action: None,
         }
     }
 }
@@ -365,12 +455,57 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_color_preset_hp_zone_order() {
+    fn test_parse_ui_fan_mode_distinguishes_quiet_and_cool() {
+        assert_eq!(parse_ui_fan_mode("Quiet"), Some(FanMode::Quiet));
+        assert_eq!(parse_ui_fan_mode("quiet"), Some(FanMode::Quiet));
+        assert_eq!(parse_ui_fan_mode("eco"), Some(FanMode::Quiet));
+        assert_eq!(parse_ui_fan_mode("Cool"), Some(FanMode::Cool));
+        assert_eq!(parse_ui_fan_mode("cool"), Some(FanMode::Cool));
+        assert_eq!(parse_ui_fan_mode("Default"), Some(FanMode::Default));
+        assert_eq!(parse_ui_fan_mode("Auto"), Some(FanMode::Default));
+        assert_eq!(parse_ui_fan_mode("Performance"), Some(FanMode::Performance));
+    }
+
+    #[test]
+    fn test_parse_and_format_color_preset_hp_zone_order() {
         let parsed = parse_color_preset("0F84FA:710FFA:F9350F:FAAC0F").expect("valid preset");
         assert_eq!(parsed[0], RgbColor::new(0x0F, 0x84, 0xFA)); // Right
         assert_eq!(parsed[1], RgbColor::new(0x71, 0x0F, 0xFA)); // Mid
         assert_eq!(parsed[2], RgbColor::new(0xF9, 0x35, 0x0F)); // Left
         assert_eq!(parsed[3], RgbColor::new(0xFA, 0xAC, 0x0F)); // WASD
         assert!(parse_color_preset("0F84FA:710FFA").is_none());
+
+        let tbl = ColorTable {
+            zone_count: 3,
+            zones: parsed,
+        };
+        assert_eq!(format_color_table_hex(&tbl), "0F84FA:710FFA:F9350F:FAAC0F");
+    }
+
+    #[test]
+    fn test_settings_update_roundtrips_extended_fields() {
+        let mut cfg = AppConfig::default();
+        let mut patch = SettingsUpdate::from_config(&cfg);
+        patch.fan_program_default = "Power".into();
+        patch.fan_program_default_alt = "Silent".into();
+        patch.preset_refresh_rate_high = 240;
+        patch.preset_refresh_rate_low = 60;
+        patch.key_toggle_color_preset = true;
+        patch.key_toggle_fan_program = false;
+        patch.key_custom_action_enabled = true;
+        patch.key_custom_action_exec_cmd = "notepad.exe".into();
+        patch.key_custom_action_exec_args = "/a".into();
+        patch.key_custom_action_minimized = true;
+        patch.apply_to(&mut cfg);
+
+        assert_eq!(cfg.fan_program_default, "Power");
+        assert_eq!(cfg.fan_program_default_alt, "Silent");
+        assert_eq!(cfg.preset_refresh_rate_high, 240);
+        assert_eq!(cfg.preset_refresh_rate_low, 60);
+        assert!(cfg.key_toggle_color_preset);
+        assert!(cfg.key_custom_action.enabled);
+        assert_eq!(cfg.key_custom_action.exec_cmd, "notepad.exe");
+        assert_eq!(cfg.key_custom_action.exec_args, "/a");
+        assert!(cfg.key_custom_action.minimized);
     }
 }

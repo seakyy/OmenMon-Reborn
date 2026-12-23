@@ -1,5 +1,4 @@
-import { Button, LineEdit, Switch } from "std-widgets.slint";
-import { Card, ActionChip, CurvePointItem } from "common.slint";
+import { Card, ActionChip, AuroraButton, AuroraSwitch, AuroraInput, CurvePointItem } from "common.slint";
 
 export component FanCurvesView inherits VerticalLayout {
     in property <[string]> fan-program-names;
@@ -9,7 +8,14 @@ export component FanCurvesView inherits VerticalLayout {
     in-out property <string> editing-gpu-power: "Maximum";
     in-out property <bool> shared-temperature: false;
     in property <int> fan-writable-ceiling: 55;
+    in property <int> current-cpu-temp: 0;
+    in property <int> current-gpu-temp: 0;
     in property <[CurvePointItem]> curve-points;
+
+    in-out property <bool> pen-is-gpu: false;
+    in-out property <int> hover-temp: 0;
+    in-out property <int> hover-level: 0;
+    in-out property <bool> hover-active: false;
 
     in-out property <string> new-program-name: "";
     in-out property <string> new-point-temp: "60";
@@ -24,9 +30,12 @@ export component FanCurvesView inherits VerticalLayout {
     callback delete-program(string);
     callback save-selected-program(string, string, string);
     callback update-curve-point(int, int, int, int);
+    callback drag-curve-canvas(bool, int, int);
     callback add-curve-point(int, int, int);
     callback remove-curve-point(int);
     callback toggle-shared-temperature(bool);
+    callback browse-import-profile();
+    callback browse-export-profile(string);
     callback import-profile-path(string);
     callback export-profile-path(string, string);
 
@@ -41,15 +50,14 @@ export component FanCurvesView inherits VerticalLayout {
                 alignment: space-between;
                 Text {
                     text: "Fan Programs & Custom Curves";
-                    color: #ffffff;
+                    color: #f5f7fb;
                     font-size: 15px;
                     font-weight: 700;
                 }
-                Switch {
+                AuroraSwitch {
                     text: "Shared Max(CPU, GPU) Temp";
-                    checked: root.shared-temperature;
+                    checked <=> root.shared-temperature;
                     toggled => {
-                        root.shared-temperature = !root.shared-temperature;
                         root.toggle-shared-temperature(root.shared-temperature);
                     }
                 }
@@ -72,11 +80,11 @@ export component FanCurvesView inherits VerticalLayout {
             // Program CRUD controls
             HorizontalLayout {
                 spacing: 8px;
-                LineEdit {
+                AuroraInput {
                     placeholder-text: "New program name...";
                     text <=> root.new-program-name;
                 }
-                Button {
+                AuroraButton {
                     text: "Create";
                     clicked => {
                         if root.new-program-name != "" {
@@ -85,16 +93,18 @@ export component FanCurvesView inherits VerticalLayout {
                         }
                     }
                 }
-                Button {
+                AuroraButton {
                     text: "Run Selected";
+                    primary: true;
                     clicked => { root.run-program(root.selected-program-name); }
                 }
-                if root.active-fan-program != "" : Button {
+                if root.active-fan-program != "" : AuroraButton {
                     text: "Stop";
                     clicked => { root.stop-program(); }
                 }
-                Button {
+                AuroraButton {
                     text: "Delete";
+                    danger: true;
                     clicked => { root.delete-program(root.selected-program-name); }
                 }
             }
@@ -119,6 +129,199 @@ export component FanCurvesView inherits VerticalLayout {
         }
     }
 
+    // Interactive 2D Fan-Curve Chart / Drag-to-Edit Canvas
+    Card {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+
+            HorizontalLayout {
+                alignment: space-between;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: "Interactive 2D Fan Curve (Click or Drag to Edit)";
+                        color: #f5f7fb;
+                        font-size: 13px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                    ActionChip {
+                        text: "Pen: CPU Fan";
+                        active: !root.pen-is-gpu;
+                        active-accent: #03ef9b;
+                        clicked => { root.pen-is-gpu = false; }
+                    }
+                    ActionChip {
+                        text: "Pen: GPU Fan";
+                        active: root.pen-is-gpu;
+                        active-accent: #ff4d6d;
+                        clicked => { root.pen-is-gpu = true; }
+                    }
+                }
+                Text {
+                    text: root.hover-active
+                        ? "Cursor: " + root.hover-temp + " °C  ->  Level " + root.hover-level + " / " + root.fan-writable-ceiling
+                        : "Live: CPU " + root.current-cpu-temp + " °C  |  GPU " + root.current-gpu-temp + " °C";
+                    color: #9ca3af;
+                    font-family: "Consolas";
+                    font-size: 11px;
+                    vertical-alignment: center;
+                }
+            }
+
+            // 2D Chart Surface
+            chart := Rectangle {
+                height: 214px;
+                background: #080b14;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: #1f2740;
+                clip: true;
+
+                property <length> pad-l: 38px;
+                property <length> pad-r: 16px;
+                property <length> pad-t: 14px;
+                property <length> pad-b: 26px;
+                property <length> plot-w: Math.max(1px, self.width - self.pad-l - self.pad-r);
+                property <length> plot-h: Math.max(1px, self.height - self.pad-t - self.pad-b);
+                property <float> ceil-f: Math.max(1.0, root.fan-writable-ceiling);
+
+                // Horizontal gridlines (0%, 25%, 50%, 75%, 100%)
+                for frac in [0, 25, 50, 75, 100] : Rectangle {
+                    x: chart.pad-l;
+                    y: chart.pad-t + chart.plot-h * (1.0 - frac / 100.0);
+                    width: chart.plot-w;
+                    height: 1px;
+                    background: #ffffff.transparentize(92%);
+                }
+                for frac in [0, 50, 100] : Text {
+                    x: 4px;
+                    y: chart.pad-t + chart.plot-h * (1.0 - frac / 100.0) - 6px;
+                    width: 30px;
+                    text: Math.round(root.fan-writable-ceiling * frac / 100);
+                    color: #6b7280;
+                    font-family: "Consolas";
+                    font-size: 10px;
+                    horizontal-alignment: right;
+                }
+
+                // Vertical temperature gridlines & X-axis labels (0°..100°)
+                for deg in [0, 20, 40, 60, 80, 100] : Rectangle {
+                    x: chart.pad-l + chart.plot-w * (deg / 100.0);
+                    y: chart.pad-t;
+                    width: 1px;
+                    height: chart.plot-h;
+                    background: #ffffff.transparentize(94%);
+                }
+                for deg in [0, 20, 40, 60, 80, 100] : Text {
+                    x: deg == 0
+                        ? chart.pad-l + 2px
+                        : (deg == 100
+                            ? chart.pad-l + chart.plot-w - 28px
+                            : chart.pad-l + chart.plot-w * (deg / 100.0) - 14px);
+                    y: chart.pad-t + chart.plot-h + 6px;
+                    width: 28px;
+                    text: deg + "°";
+                    color: deg >= 80 ? #f87171 : (deg >= 60 ? #fbbf24 : #6b7280);
+                    font-family: "Consolas";
+                    font-size: 10px;
+                    horizontal-alignment: deg == 0 ? left : (deg == 100 ? right : center);
+                }
+
+                // Live CPU & GPU temperature vertical indicators
+                if root.current-cpu-temp > 0 : Rectangle {
+                    x: chart.pad-l + chart.plot-w * (Math.min(100, root.current-cpu-temp) / 100.0);
+                    y: chart.pad-t;
+                    width: 1px;
+                    height: chart.plot-h;
+                    background: #03ef9b.transparentize(40%);
+                }
+                if root.current-gpu-temp > 0 : Rectangle {
+                    x: chart.pad-l + chart.plot-w * (Math.min(100, root.current-gpu-temp) / 100.0);
+                    y: chart.pad-t;
+                    width: 1px;
+                    height: chart.plot-h;
+                    background: #ff4d6d.transparentize(45%);
+                }
+
+                // Step-wise area + top stroke for INACTIVE pen (ghost)
+                for pt in root.curve-points : Rectangle {
+                    property <int> lvl: root.pen-is-gpu ? pt.cpu : pt.gpu;
+                    property <length> top-y: chart.pad-t + chart.plot-h * (1.0 - Math.min(chart.ceil-f, lvl) / chart.ceil-f);
+                    x: chart.pad-l + chart.plot-w * (Math.min(100, pt.temp) / 100.0);
+                    y: top-y;
+                    width: Math.max(2px, chart.plot-w * ((Math.min(100, pt.next-temp) - Math.min(100, pt.temp)) / 100.0));
+                    height: 2px;
+                    background: (root.pen-is-gpu ? #03ef9b : #ff4d6d).transparentize(55%);
+                }
+
+                // Step-wise shaded area + bright step cap for ACTIVE pen
+                for pt in root.curve-points : Rectangle {
+                    property <int> lvl: root.pen-is-gpu ? pt.gpu : pt.cpu;
+                    property <length> top-y: chart.pad-t + chart.plot-h * (1.0 - Math.min(chart.ceil-f, lvl) / chart.ceil-f);
+                    x: chart.pad-l + chart.plot-w * (Math.min(100, pt.temp) / 100.0);
+                    y: top-y;
+                    width: Math.max(2px, chart.plot-w * ((Math.min(100, pt.next-temp) - Math.min(100, pt.temp)) / 100.0));
+                    height: Math.max(1px, (chart.pad-t + chart.plot-h) - top-y);
+                    background: (root.pen-is-gpu ? #ff4d6d : #03ef9b).transparentize(84%);
+
+                    Rectangle {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: 2px;
+                        background: root.pen-is-gpu ? #ff4d6d : #03ef9b;
+                    }
+                }
+
+                // Draggable circular node handles for every curve point
+                for pt in root.curve-points : Rectangle {
+                    property <int> lvl: root.pen-is-gpu ? pt.gpu : pt.cpu;
+                    x: chart.pad-l + chart.plot-w * (Math.min(100, pt.temp) / 100.0) - 5px;
+                    y: chart.pad-t + chart.plot-h * (1.0 - Math.min(chart.ceil-f, lvl) / chart.ceil-f) - 5px;
+                    width: 10px;
+                    height: 10px;
+                    border-radius: 5px;
+                    background: root.pen-is-gpu ? #ff4d6d : #03ef9b;
+                    border-width: 2px;
+                    border-color: #080b14;
+                }
+
+                // Interactive click & drag TouchArea
+                canvas-touch := TouchArea {
+                    mouse-cursor: crosshair;
+
+                    function compute-temp(mx: length) -> int {
+                        return Math.round(Math.min(1.0, Math.max(0.0, (mx - chart.pad-l) / chart.plot-w)) * 99.0);
+                    }
+
+                    function compute-level(my: length) -> int {
+                        return Math.round(Math.min(1.0, Math.max(0.0, 1.0 - (my - chart.pad-t) / chart.plot-h)) * chart.ceil-f);
+                    }
+
+                    pointer-event(ev) => {
+                        if ev.kind == PointerEventKind.down {
+                            root.hover-active = true;
+                            root.hover-temp = self.compute-temp(self.mouse-x);
+                            root.hover-level = self.compute-level(self.mouse-y);
+                            root.drag-curve-canvas(root.pen-is-gpu, root.hover-temp, root.hover-level);
+                        }
+                    }
+
+                    moved => {
+                        root.hover-active = true;
+                        root.hover-temp = self.compute-temp(self.mouse-x);
+                        root.hover-level = self.compute-level(self.mouse-y);
+                        if self.pressed {
+                            root.drag-curve-canvas(root.pen-is-gpu, root.hover-temp, root.hover-level);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Editable Curve Points Table
     Card {
         VerticalLayout {
@@ -128,13 +331,14 @@ export component FanCurvesView inherits VerticalLayout {
             HorizontalLayout {
                 alignment: space-between;
                 Text {
-                    text: "Temperature-to-Level Curve Points (Max Safe Level: " + root.fan-writable-ceiling + ")";
-                    color: #ffffff;
+                    text: "Curve Stop Points (Clamped to Safe Ceiling: 0.." + root.fan-writable-ceiling + ")";
+                    color: #f5f7fb;
                     font-size: 13px;
                     font-weight: 700;
                 }
-                Button {
+                AuroraButton {
                     text: "Save & Persist to OmenMon.xml";
+                    primary: true;
                     clicked => {
                         root.save-selected-program(
                             root.selected-program-name,
@@ -146,7 +350,7 @@ export component FanCurvesView inherits VerticalLayout {
             }
 
             for pt[idx] in root.curve-points : Rectangle {
-                background: #1a1e2b;
+                background: #171d32;
                 border-radius: 6px;
                 HorizontalLayout {
                     padding: 8px;
@@ -155,21 +359,21 @@ export component FanCurvesView inherits VerticalLayout {
 
                     HorizontalLayout {
                         spacing: 6px;
-                        Text { text: "Temp: " + pt.temp + " °C"; color: #fbbf24; font-size: 12px; font-weight: 700; vertical-alignment: center; width: 88px; }
+                        Text { text: "Temp: " + pt.temp + " °C"; color: #fbbf24; font-family: "Consolas"; font-size: 12px; font-weight: 700; vertical-alignment: center; width: 92px; }
                         ActionChip { text: "-5°"; clicked => { root.update-curve-point(idx, Math.max(0, pt.temp - 5), pt.cpu, pt.gpu); } }
                         ActionChip { text: "+5°"; clicked => { root.update-curve-point(idx, Math.min(99, pt.temp + 5), pt.cpu, pt.gpu); } }
                     }
 
                     HorizontalLayout {
                         spacing: 6px;
-                        Text { text: "CPU: " + pt.cpu; color: #ff6b8b; font-size: 12px; font-weight: 700; vertical-alignment: center; width: 58px; }
+                        Text { text: "CPU: " + pt.cpu; color: #03ef9b; font-family: "Consolas"; font-size: 12px; font-weight: 700; vertical-alignment: center; width: 62px; }
                         ActionChip { text: "-"; clicked => { root.update-curve-point(idx, pt.temp, Math.max(0, pt.cpu - 2), pt.gpu); } }
                         ActionChip { text: "+"; clicked => { root.update-curve-point(idx, pt.temp, Math.min(root.fan-writable-ceiling, pt.cpu + 2), pt.gpu); } }
                     }
 
                     HorizontalLayout {
                         spacing: 6px;
-                        Text { text: "GPU: " + pt.gpu; color: #38bdf8; font-size: 12px; font-weight: 700; vertical-alignment: center; width: 58px; }
+                        Text { text: "GPU: " + pt.gpu; color: #ff4d6d; font-family: "Consolas"; font-size: 12px; font-weight: 700; vertical-alignment: center; width: 62px; }
                         ActionChip { text: "-"; clicked => { root.update-curve-point(idx, pt.temp, pt.cpu, Math.max(0, pt.gpu - 2)); } }
                         ActionChip { text: "+"; clicked => { root.update-curve-point(idx, pt.temp, pt.cpu, Math.min(root.fan-writable-ceiling, pt.gpu + 2)); } }
                     }
@@ -185,10 +389,10 @@ export component FanCurvesView inherits VerticalLayout {
             HorizontalLayout {
                 spacing: 8px;
                 Text { text: "Add Point (°C / CPU / GPU):"; color: #9ca3af; font-size: 11px; vertical-alignment: center; }
-                LineEdit { width: 64px; text <=> root.new-point-temp; }
-                LineEdit { width: 64px; text <=> root.new-point-cpu; }
-                LineEdit { width: 64px; text <=> root.new-point-gpu; }
-                Button {
+                AuroraInput { width: 64px; text <=> root.new-point-temp; }
+                AuroraInput { width: 64px; text <=> root.new-point-cpu; }
+                AuroraInput { width: 64px; text <=> root.new-point-gpu; }
+                AuroraButton {
                     text: "Add Point";
                     clicked => {
                         root.add-curve-point(
@@ -202,29 +406,44 @@ export component FanCurvesView inherits VerticalLayout {
         }
     }
 
-    // <OmenMonFanProfile> XML Import / Export
+    // <OmenMonFanProfile> XML Import / Export (Native Win32 File Picker + Path Fallback)
     Card {
         VerticalLayout {
             padding: 16px;
             spacing: 10px;
-            Text {
-                text: "<OmenMonFanProfile> XML Import / Export";
-                color: #ffffff;
-                font-size: 13px;
-                font-weight: 700;
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: "<OmenMonFanProfile> XML Import / Export";
+                    color: #f5f7fb;
+                    font-size: 13px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    AuroraButton {
+                        text: "Browse & Import XML...";
+                        clicked => { root.browse-import-profile(); }
+                    }
+                    AuroraButton {
+                        text: "Export Selected As...";
+                        clicked => { root.browse-export-profile(root.selected-program-name); }
+                    }
+                }
             }
             HorizontalLayout {
                 spacing: 8px;
-                LineEdit {
-                    placeholder-text: "Path to OmenMonFanProfile XML file...";
+                AuroraInput {
+                    placeholder-text: "Or enter direct XML file path...";
                     text <=> root.profile-xml-path;
                 }
-                Button {
-                    text: "Import XML";
+                AuroraButton {
+                    text: "Import Path";
                     clicked => { root.import-profile-path(root.profile-xml-path); }
                 }
-                Button {
-                    text: "Export Selected";
+                AuroraButton {
+                    text: "Export Path";
                     clicked => { root.export-profile-path(root.selected-program-name, root.profile-xml-path); }
                 }
             }

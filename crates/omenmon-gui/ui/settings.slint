@@ -1,5 +1,4 @@
-import { Button, LineEdit, Switch } from "std-widgets.slint";
-import { Card, SensorItem } from "common.slint";
+import { Card, ActionChip, AuroraButton, AuroraSwitch, AuroraInput, SensorItem } from "common.slint";
 
 export component SettingsView inherits VerticalLayout {
     // Guards & Thresholds
@@ -14,6 +13,25 @@ export component SettingsView inherits VerticalLayout {
     in-out property <bool> bios-heartbeat-pause-on-battery: true;
     in-out property <bool> display-off-keep-awake: true;
     in-out property <bool> fan-data-pipe-server: true;
+
+    // AutoConfig AC/Battery Fan Programs & Display Refresh Presets
+    in property <[string]> fan-program-names;
+    in-out property <string> fan-program-default: "Power";
+    in-out property <string> fan-program-default-alt: "Silent";
+    in-out property <string> preset-refresh-high-str: "165";
+    in-out property <string> preset-refresh-low-str: "60";
+
+    // OMEN Key / Hotkey Actions
+    in-out property <bool> key-toggle-color-preset: false;
+    in-out property <bool> key-toggle-color-preset-silent: false;
+    in-out property <bool> key-toggle-fan-program: false;
+    in-out property <bool> key-toggle-fan-program-cycle-all: true;
+    in-out property <bool> key-toggle-fan-program-show-gui-first: true;
+    in-out property <bool> key-toggle-fan-program-silent: false;
+    in-out property <bool> key-custom-action-enabled: false;
+    in-out property <string> key-custom-action-exec-cmd: "";
+    in-out property <string> key-custom-action-exec-args: "";
+    in-out property <bool> key-custom-action-minimized: false;
 
     // UI & Tray Preferences
     in-out property <bool> stay-on-top: false;
@@ -46,19 +64,20 @@ export component SettingsView inherits VerticalLayout {
                 alignment: space-between;
                 Text {
                     text: "Hardware Safety Guards & Thermal Panic (Persisted to OmenMon.xml)";
-                    color: #ffffff;
+                    color: #f5f7fb;
                     font-size: 14px;
                     font-weight: 700;
                 }
-                Button {
+                AuroraButton {
                     text: "Save All Settings";
+                    primary: true;
                     clicked => { root.save-settings(); }
                 }
             }
 
             HorizontalLayout {
                 alignment: space-between;
-                Switch {
+                AuroraSwitch {
                     text: "Battery Glitch Guard (prevent false hibernate)";
                     checked <=> root.battery-glitch-guard;
                     toggled => { root.save-settings(); }
@@ -66,15 +85,15 @@ export component SettingsView inherits VerticalLayout {
                 HorizontalLayout {
                     spacing: 6px;
                     Text { text: "Drop %:"; color: #9ca3af; font-size: 11px; vertical-alignment: center; }
-                    LineEdit { width: 52px; text <=> root.battery-glitch-drop-pct; }
+                    AuroraInput { width: 52px; text <=> root.battery-glitch-drop-pct; }
                     Text { text: "Hold ms:"; color: #9ca3af; font-size: 11px; vertical-alignment: center; }
-                    LineEdit { width: 68px; text <=> root.battery-glitch-hold-ms; }
+                    AuroraInput { width: 68px; text <=> root.battery-glitch-hold-ms; }
                 }
             }
 
             HorizontalLayout {
                 alignment: space-between;
-                Switch {
+                AuroraSwitch {
                     text: "AC Flicker Guard (debounce AC/Battery switches)";
                     checked <=> root.ac-flicker-guard;
                     toggled => { root.save-settings(); }
@@ -82,13 +101,13 @@ export component SettingsView inherits VerticalLayout {
                 HorizontalLayout {
                     spacing: 6px;
                     Text { text: "Hold ms:"; color: #9ca3af; font-size: 11px; vertical-alignment: center; }
-                    LineEdit { width: 68px; text <=> root.ac-flicker-hold-ms; }
+                    AuroraInput { width: 68px; text <=> root.ac-flicker-hold-ms; }
                 }
             }
 
             HorizontalLayout {
                 alignment: space-between;
-                Switch {
+                AuroraSwitch {
                     text: "Thermal Panic Override (emergency Max Fan)";
                     checked <=> root.thermal-panic-enabled;
                     toggled => { root.save-settings(); }
@@ -96,26 +115,152 @@ export component SettingsView inherits VerticalLayout {
                 HorizontalLayout {
                     spacing: 6px;
                     Text { text: "Trigger °C:"; color: #9ca3af; font-size: 11px; vertical-alignment: center; }
-                    LineEdit { width: 52px; text <=> root.thermal-panic-temp; }
+                    AuroraInput { width: 52px; text <=> root.thermal-panic-temp; }
                     Text { text: "Hyst °C:"; color: #9ca3af; font-size: 11px; vertical-alignment: center; }
-                    LineEdit { width: 48px; text <=> root.thermal-panic-hyst; }
+                    AuroraInput { width: 48px; text <=> root.thermal-panic-hyst; }
                 }
             }
 
-            Switch {
+            AuroraSwitch {
                 text: "Pause BIOS Heartbeat on Battery (BiosHeartbeatPauseOnBattery)";
                 checked <=> root.bios-heartbeat-pause-on-battery;
                 toggled => { root.save-settings(); }
             }
-            Switch {
+            AuroraSwitch {
                 text: "Display Off Keep-Awake (prevent S0ix sleep on display off)";
                 checked <=> root.display-off-keep-awake;
                 toggled => { root.save-settings(); }
             }
-            Switch {
+            AuroraSwitch {
                 text: "Fan Telemetry Named Pipe Server (\\\\.\\pipe\\OmenMon_FanData)";
                 checked <=> root.fan-data-pipe-server;
                 toggled => { root.save-settings(); }
+            }
+        }
+    }
+
+    // AC / Battery Auto-Config Profiles & Display Refresh Rate Presets
+    Card {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+            Text {
+                text: "AC / Battery Auto-Config Profiles & Display Refresh Presets";
+                color: #f5f7fb;
+                font-size: 14px;
+                font-weight: 700;
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                Text { text: "AC Default Program:"; color: #9ca3af; font-size: 12px; width: 148px; vertical-alignment: center; }
+                for name in root.fan-program-names : ActionChip {
+                    text: name;
+                    active: root.fan-program-default == name;
+                    clicked => {
+                        root.fan-program-default = name;
+                        root.save-settings();
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                Text { text: "Battery Alt Program:"; color: #9ca3af; font-size: 12px; width: 148px; vertical-alignment: center; }
+                for name in root.fan-program-names : ActionChip {
+                    text: name;
+                    active: root.fan-program-default-alt == name;
+                    clicked => {
+                        root.fan-program-default-alt = name;
+                        root.save-settings();
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 12px;
+                alignment: start;
+                Text { text: "Refresh High (Hz):"; color: #9ca3af; font-size: 12px; vertical-alignment: center; }
+                AuroraInput { width: 70px; text <=> root.preset-refresh-high-str; }
+                Text { text: "Refresh Low (Hz):"; color: #9ca3af; font-size: 12px; vertical-alignment: center; }
+                AuroraInput { width: 70px; text <=> root.preset-refresh-low-str; }
+                AuroraButton {
+                    text: "Apply Presets";
+                    clicked => { root.save-settings(); }
+                }
+            }
+        }
+    }
+
+    // OMEN Key / Hotkey Actions
+    Card {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+            Text {
+                text: "OMEN Key Actions (Priority: Color Presets > Fan Programs > Custom Command > Toggle GUI)";
+                color: #f5f7fb;
+                font-size: 14px;
+                font-weight: 700;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                spacing: 16px;
+                alignment: start;
+                AuroraSwitch {
+                    text: "Cycle Color Presets";
+                    checked <=> root.key-toggle-color-preset;
+                    toggled => { root.save-settings(); }
+                }
+                AuroraSwitch {
+                    text: "Silent (no toast)";
+                    checked <=> root.key-toggle-color-preset-silent;
+                    toggled => { root.save-settings(); }
+                }
+            }
+            HorizontalLayout {
+                spacing: 14px;
+                alignment: start;
+                AuroraSwitch {
+                    text: "Toggle/Cycle Fan Programs";
+                    checked <=> root.key-toggle-fan-program;
+                    toggled => { root.save-settings(); }
+                }
+                AuroraSwitch {
+                    text: "Cycle All";
+                    checked <=> root.key-toggle-fan-program-cycle-all;
+                    toggled => { root.save-settings(); }
+                }
+                AuroraSwitch {
+                    text: "Show GUI First";
+                    checked <=> root.key-toggle-fan-program-show-gui-first;
+                    toggled => { root.save-settings(); }
+                }
+                AuroraSwitch {
+                    text: "Silent";
+                    checked <=> root.key-toggle-fan-program-silent;
+                    toggled => { root.save-settings(); }
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                AuroraSwitch {
+                    text: "Custom Command";
+                    checked <=> root.key-custom-action-enabled;
+                    toggled => { root.save-settings(); }
+                }
+                AuroraInput {
+                    placeholder-text: "Executable (e.g. cmd.exe)";
+                    text <=> root.key-custom-action-exec-cmd;
+                }
+                AuroraInput {
+                    placeholder-text: "Arguments...";
+                    text <=> root.key-custom-action-exec-args;
+                }
+                AuroraSwitch {
+                    text: "Minimized";
+                    checked <=> root.key-custom-action-minimized;
+                    toggled => { root.save-settings(); }
+                }
             }
         }
     }
@@ -127,17 +272,17 @@ export component SettingsView inherits VerticalLayout {
             spacing: 10px;
             Text {
                 text: "Temperature Sensor Use Toggles (TNT2–TNT5 disabled by default)";
-                color: #ffffff;
+                color: #f5f7fb;
                 font-size: 14px;
                 font-weight: 700;
             }
             HorizontalLayout {
                 spacing: 8px;
                 for s in root.sensors : Rectangle {
-                    background: #1a1e2b;
+                    background: #171d32;
                     border-radius: 6px;
                     border-width: 1px;
-                    border-color: s.use-flag ? #10b981 : #2c3246;
+                    border-color: s.use-flag ? #03ef9b : #2c3552;
                     TouchArea {
                         clicked => { root.toggle-sensor-use(s.name, !s.use-flag); }
                         mouse-cursor: pointer;
@@ -145,11 +290,12 @@ export component SettingsView inherits VerticalLayout {
                     VerticalLayout {
                         padding: 6px;
                         spacing: 2px;
-                        Text { text: s.name; color: #ffffff; font-size: 11px; font-weight: 700; horizontal-alignment: center; }
-                        Text { text: s.reg-hex; color: #9ca3af; font-size: 9px; horizontal-alignment: center; }
+                        Text { text: s.name; color: #f5f7fb; font-family: "Consolas"; font-size: 11px; font-weight: 700; horizontal-alignment: center; }
+                        Text { text: s.reg-hex; color: #9ca3af; font-family: "Consolas"; font-size: 9px; horizontal-alignment: center; }
                         Text {
                             text: s.use-flag ? "ON" : "OFF";
-                            color: s.use-flag ? #10b981 : #6b7280;
+                            color: s.use-flag ? #03ef9b : #6b7280;
+                            font-family: "Consolas";
                             font-size: 10px;
                             font-weight: 700;
                             horizontal-alignment: center;
@@ -170,36 +316,36 @@ export component SettingsView inherits VerticalLayout {
                 spacing: 10px;
                 Text {
                     text: "UI, Tray & Startup Behavior";
-                    color: #ffffff;
+                    color: #f5f7fb;
                     font-size: 14px;
                     font-weight: 700;
                 }
-                Switch {
+                AuroraSwitch {
                     text: "Dynamic Tray Temperature Icon (IconDyn)";
                     checked <=> root.icon-dyn;
                     toggled => { root.save-settings(); }
                 }
-                Switch {
+                AuroraSwitch {
                     text: "Dynamic Icon Background (IconDynBg)";
                     checked <=> root.icon-dyn-bg;
                     toggled => { root.save-settings(); }
                 }
-                Switch {
+                AuroraSwitch {
                     text: "Stay On Top (GuiStayOnTop)";
                     checked <=> root.stay-on-top;
                     toggled => { root.save-settings(); }
                 }
-                Switch {
+                AuroraSwitch {
                     text: "Display Temperatures in Fahrenheit (°F)";
                     checked <=> root.use-fahrenheit;
                     toggled => { root.save-settings(); }
                 }
-                Switch {
+                AuroraSwitch {
                     text: "Auto-Config AC/Battery Fan Programs";
                     checked <=> root.auto-config;
                     toggled => { root.save-settings(); }
                 }
-                Switch {
+                AuroraSwitch {
                     text: "Exit App on Close (unchecked = Minimize to Tray)";
                     checked <=> root.close-window-exit;
                     toggled => { root.save-settings(); }
@@ -213,27 +359,27 @@ export component SettingsView inherits VerticalLayout {
                 spacing: 10px;
                 Text {
                     text: "Windows Task Scheduler Integration";
-                    color: #ffffff;
+                    color: #f5f7fb;
                     font-size: 14px;
                     font-weight: 700;
                 }
                 Text {
-                    text: "Registers elevated HighestAvailable scheduled tasks matching OmenMon C# parity.";
+                    text: "Registers elevated HighestAvailable scheduled tasks and permanent WMI event subscriptions.";
                     color: #9ca3af;
                     font-size: 11px;
                     wrap: word-wrap;
                 }
-                Switch {
+                AuroraSwitch {
                     text: "OmenMon GUI Logon Task (Gui)";
                     checked <=> root.task-gui-enabled;
                     toggled => { root.set-task-enabled("gui", root.task-gui-enabled); }
                 }
-                Switch {
+                AuroraSwitch {
                     text: "OmenMon OMEN Key Handler Task (Key)";
                     checked <=> root.task-key-enabled;
                     toggled => { root.set-task-enabled("key", root.task-key-enabled); }
                 }
-                Switch {
+                AuroraSwitch {
                     text: "OmenMon GPU MUX Helper Task (Mux)";
                     checked <=> root.task-mux-enabled;
                     toggled => { root.set-task-enabled("mux", root.task-mux-enabled); }

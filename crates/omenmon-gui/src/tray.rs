@@ -1,9 +1,12 @@
 use crate::state::MonitorSnapshot;
 use crate::tray_icon_gen::{build_tray_icon, celsius_to_fahrenheit};
-use muda::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
+use muda::{
+    CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu,
+};
 use omenmon_core::config::AppConfig;
+use omenmon_core::hw::traits::TaskKind;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 /// High-level actions dispatched immediately by `TrayIconEvent` and `MenuEvent` handlers.
@@ -14,13 +17,20 @@ pub enum TrayAction {
     SetFanMode(String),
     RunFanProgram(String),
     StopFanProgram,
+    ImportFanProfile,
+    ExportFanProfile,
     ToggleFanMax,
     ToggleFanOff,
     SetGpuMode(String),
     SetGpuPower(String),
+    SetRefreshHigh,
+    SetRefreshLow,
+    ReloadColorSettings,
+    SetDisplayOff,
     ToggleBacklight,
     ApplyColorPreset(String),
     ToggleSetting(TraySettingToggle),
+    ToggleTask(TaskKind),
     OpenAutoCal,
     CopyDiagnostics,
     OpenContributeHwData,
@@ -48,13 +58,19 @@ struct IconRenderKey {
     has_background: bool,
 }
 
-/// Event-driven Windows system tray controller with full C# parity menu, `CheckMenuItem`
-/// state synchronization, and dynamic `IoMon.ttf` temperature badge updates.
+/// Event-driven Windows system tray controller with full C# parity menu, dynamic
+/// `Fan Programs` / `Color Presets` submenu rebuilding, `CheckMenuItem` state sync,
+/// and dynamic `IoMon.ttf` temperature badge updates.
 ///
 /// Must live on the main STA UI thread (never wrapped in `Arc`).
 pub struct SystemTray {
     tray_icon: TrayIcon,
     _menu: Menu,
+    action_map: Arc<Mutex<HashMap<MenuId, TrayAction>>>,
+
+    // Dynamic submenus rebuilt when programs or color presets change at runtime
+    programs_submenu: Submenu,
+    lighting_submenu: Submenu,
 
     // Synchronized check items
     chk_mode_default: CheckMenuItem,
@@ -71,6 +87,8 @@ pub struct SystemTray {
     chk_gpu_pwr_max: CheckMenuItem,
     chk_gpu_pwr_med: CheckMenuItem,
     chk_gpu_pwr_min: CheckMenuItem,
+    item_refresh_high: MenuItem,
+    item_refresh_low: MenuItem,
 
     chk_backlight: CheckMenuItem,
 
@@ -82,7 +100,13 @@ pub struct SystemTray {
     chk_set_thermal_panic: CheckMenuItem,
     chk_set_glitch_guard: CheckMenuItem,
     chk_set_flicker_guard: CheckMenuItem,
+    chk_task_gui: CheckMenuItem,
+    chk_task_key: CheckMenuItem,
+    chk_task_mux: CheckMenuItem,
 
+    last_program_names: Vec<String>,
+    last_preset_names: Vec<String>,
+    last_refresh_presets: (u16, u16),
     last_icon_key: Option<IconRenderKey>,
     last_tooltip: String,
 }
@@ -95,29 +119,30 @@ impl SystemTray {
         F: Fn(TrayAction) + Send + Sync + 'static,
     {
         let menu = Menu::new();
-        let mut action_map: HashMap<MenuId, TrayAction> = HashMap::new();
+        let action_map = Arc::new(Mutex::new(HashMap::<MenuId, TrayAction>::new()));
+        let mut map = action_map.lock().unwrap_or_else(|e| e.into_inner());
 
         let item_toggle = MenuItem::new("Show / Hide OmenMon", true, None);
-        action_map.insert(item_toggle.id().clone(), TrayAction::ToggleWindow);
+        map.insert(item_toggle.id().clone(), TrayAction::ToggleWindow);
 
         // --- Fan Modes submenu ---
         let chk_mode_default = CheckMenuItem::new("Default / Auto", true, true, None);
         let chk_mode_perf = CheckMenuItem::new("Performance", true, false, None);
         let chk_mode_cool = CheckMenuItem::new("Cool", true, false, None);
         let chk_mode_quiet = CheckMenuItem::new("Quiet / Eco", true, false, None);
-        action_map.insert(
+        map.insert(
             chk_mode_default.id().clone(),
             TrayAction::SetFanMode("Default".into()),
         );
-        action_map.insert(
+        map.insert(
             chk_mode_perf.id().clone(),
             TrayAction::SetFanMode("Performance".into()),
         );
-        action_map.insert(
+        map.insert(
             chk_mode_cool.id().clone(),
             TrayAction::SetFanMode("Cool".into()),
         );
-        action_map.insert(
+        map.insert(
             chk_mode_quiet.id().clone(),
             TrayAction::SetFanMode("Quiet".into()),
         );
@@ -128,63 +153,73 @@ impl SystemTray {
         modes_submenu.append(&chk_mode_cool)?;
         modes_submenu.append(&chk_mode_quiet)?;
 
-        // --- Fan Programs submenu ---
+        // --- Fan Programs submenu (dynamically rebuilt when programs change) ---
         let programs_submenu = Submenu::new("Fan Programs", true);
-        let mut chk_programs = Vec::new();
-        for prog_name in config.fan_programs.keys() {
-            let item = CheckMenuItem::new(prog_name, true, false, None);
-            action_map.insert(
-                item.id().clone(),
-                TrayAction::RunFanProgram(prog_name.clone()),
-            );
-            programs_submenu.append(&item)?;
-            chk_programs.push((prog_name.clone(), item));
-        }
-        if !chk_programs.is_empty() {
-            programs_submenu.append(&PredefinedMenuItem::separator())?;
-        }
-        let item_stop_prog = MenuItem::new("Stop Active Program", true, None);
-        action_map.insert(item_stop_prog.id().clone(), TrayAction::StopFanProgram);
-        programs_submenu.append(&item_stop_prog)?;
+        let initial_program_names: Vec<String> = config.fan_programs.keys().cloned().collect();
+        let chk_programs = populate_programs_submenu(
+            &programs_submenu,
+            &initial_program_names,
+            &mut map,
+        )?;
 
         let chk_fan_max = CheckMenuItem::new("Fan Max", true, false, None);
-        action_map.insert(chk_fan_max.id().clone(), TrayAction::ToggleFanMax);
+        map.insert(chk_fan_max.id().clone(), TrayAction::ToggleFanMax);
         let chk_fan_off = CheckMenuItem::new("Fan Off", true, false, None);
-        action_map.insert(chk_fan_off.id().clone(), TrayAction::ToggleFanOff);
+        map.insert(chk_fan_off.id().clone(), TrayAction::ToggleFanOff);
 
-        // --- GPU submenu ---
+        // --- GPU & Display submenu ---
         let chk_gpu_hybrid = CheckMenuItem::new("Mode: Hybrid", true, true, None);
         let chk_gpu_discrete = CheckMenuItem::new("Mode: Discrete", true, false, None);
         let chk_gpu_optimus = CheckMenuItem::new("Mode: Optimus", true, false, None);
         let chk_gpu_pwr_max = CheckMenuItem::new("Power: Maximum", true, true, None);
         let chk_gpu_pwr_med = CheckMenuItem::new("Power: Medium", true, false, None);
         let chk_gpu_pwr_min = CheckMenuItem::new("Power: Minimum", true, false, None);
-        action_map.insert(
+        let item_refresh_high = MenuItem::new(
+            format!("Refresh Rate: High ({} Hz)", config.preset_refresh_rate_high),
+            true,
+            None,
+        );
+        let item_refresh_low = MenuItem::new(
+            format!("Refresh Rate: Low ({} Hz)", config.preset_refresh_rate_low),
+            true,
+            None,
+        );
+        let item_reload_color = MenuItem::new("Reload Display Color Settings", true, None);
+        let item_display_off = MenuItem::new("Turn Display Off", true, None);
+
+        map.insert(
             chk_gpu_hybrid.id().clone(),
             TrayAction::SetGpuMode("Hybrid".into()),
         );
-        action_map.insert(
+        map.insert(
             chk_gpu_discrete.id().clone(),
             TrayAction::SetGpuMode("Discrete".into()),
         );
-        action_map.insert(
+        map.insert(
             chk_gpu_optimus.id().clone(),
             TrayAction::SetGpuMode("Optimus".into()),
         );
-        action_map.insert(
+        map.insert(
             chk_gpu_pwr_max.id().clone(),
             TrayAction::SetGpuPower("Maximum".into()),
         );
-        action_map.insert(
+        map.insert(
             chk_gpu_pwr_med.id().clone(),
             TrayAction::SetGpuPower("Medium".into()),
         );
-        action_map.insert(
+        map.insert(
             chk_gpu_pwr_min.id().clone(),
             TrayAction::SetGpuPower("Minimum".into()),
         );
+        map.insert(item_refresh_high.id().clone(), TrayAction::SetRefreshHigh);
+        map.insert(item_refresh_low.id().clone(), TrayAction::SetRefreshLow);
+        map.insert(
+            item_reload_color.id().clone(),
+            TrayAction::ReloadColorSettings,
+        );
+        map.insert(item_display_off.id().clone(), TrayAction::SetDisplayOff);
 
-        let gpu_submenu = Submenu::new("GPU", true);
+        let gpu_submenu = Submenu::new("GPU & Display", true);
         gpu_submenu.append(&chk_gpu_hybrid)?;
         gpu_submenu.append(&chk_gpu_discrete)?;
         gpu_submenu.append(&chk_gpu_optimus)?;
@@ -192,26 +227,24 @@ impl SystemTray {
         gpu_submenu.append(&chk_gpu_pwr_max)?;
         gpu_submenu.append(&chk_gpu_pwr_med)?;
         gpu_submenu.append(&chk_gpu_pwr_min)?;
+        gpu_submenu.append(&PredefinedMenuItem::separator())?;
+        gpu_submenu.append(&item_refresh_high)?;
+        gpu_submenu.append(&item_refresh_low)?;
+        gpu_submenu.append(&item_reload_color)?;
+        gpu_submenu.append(&item_display_off)?;
 
-        // --- Lighting & Color Presets submenu ---
+        // --- Lighting & Color Presets submenu (dynamically rebuilt when presets change) ---
         let chk_backlight = CheckMenuItem::new("Keyboard Backlight", true, true, None);
-        action_map.insert(chk_backlight.id().clone(), TrayAction::ToggleBacklight);
-
         let lighting_submenu = Submenu::new("Keyboard Lighting", true);
-        lighting_submenu.append(&chk_backlight)?;
-        if !config.color_presets.is_empty() {
-            lighting_submenu.append(&PredefinedMenuItem::separator())?;
-            for preset_name in config.color_presets.keys() {
-                let item = MenuItem::new(format!("Preset: {}", preset_name), true, None);
-                action_map.insert(
-                    item.id().clone(),
-                    TrayAction::ApplyColorPreset(preset_name.clone()),
-                );
-                lighting_submenu.append(&item)?;
-            }
-        }
+        let initial_preset_names: Vec<String> = config.color_presets.keys().cloned().collect();
+        populate_lighting_submenu(
+            &lighting_submenu,
+            &chk_backlight,
+            &initial_preset_names,
+            &mut map,
+        )?;
 
-        // --- Settings submenu ---
+        // --- Settings & Task Scheduler submenu ---
         let chk_set_dyn_icon = CheckMenuItem::new(
             "Dynamic Temperature Icon",
             true,
@@ -253,37 +286,53 @@ impl SystemTray {
         let chk_set_flicker_guard =
             CheckMenuItem::new("AC Flicker Guard", true, config.ac_flicker_guard, None);
 
-        action_map.insert(
+        let chk_task_gui = CheckMenuItem::new("Task: GUI on Logon", true, false, None);
+        let chk_task_key = CheckMenuItem::new("Task: OMEN Key Handler", true, false, None);
+        let chk_task_mux = CheckMenuItem::new("Task: GPU MUX Helper", true, false, None);
+
+        map.insert(
             chk_set_dyn_icon.id().clone(),
             TrayAction::ToggleSetting(TraySettingToggle::DynamicIcon),
         );
-        action_map.insert(
+        map.insert(
             chk_set_dyn_bg.id().clone(),
             TrayAction::ToggleSetting(TraySettingToggle::DynamicIconBg),
         );
-        action_map.insert(
+        map.insert(
             chk_set_fahrenheit.id().clone(),
             TrayAction::ToggleSetting(TraySettingToggle::Fahrenheit),
         );
-        action_map.insert(
+        map.insert(
             chk_set_stay_on_top.id().clone(),
             TrayAction::ToggleSetting(TraySettingToggle::StayOnTop),
         );
-        action_map.insert(
+        map.insert(
             chk_set_auto_config.id().clone(),
             TrayAction::ToggleSetting(TraySettingToggle::AutoConfig),
         );
-        action_map.insert(
+        map.insert(
             chk_set_thermal_panic.id().clone(),
             TrayAction::ToggleSetting(TraySettingToggle::ThermalPanic),
         );
-        action_map.insert(
+        map.insert(
             chk_set_glitch_guard.id().clone(),
             TrayAction::ToggleSetting(TraySettingToggle::BatteryGlitchGuard),
         );
-        action_map.insert(
+        map.insert(
             chk_set_flicker_guard.id().clone(),
             TrayAction::ToggleSetting(TraySettingToggle::AcFlickerGuard),
+        );
+        map.insert(
+            chk_task_gui.id().clone(),
+            TrayAction::ToggleTask(TaskKind::Gui),
+        );
+        map.insert(
+            chk_task_key.id().clone(),
+            TrayAction::ToggleTask(TaskKind::Key),
+        );
+        map.insert(
+            chk_task_mux.id().clone(),
+            TrayAction::ToggleTask(TaskKind::Mux),
         );
 
         let settings_submenu = Submenu::new("Settings", true);
@@ -296,6 +345,10 @@ impl SystemTray {
         settings_submenu.append(&chk_set_thermal_panic)?;
         settings_submenu.append(&chk_set_glitch_guard)?;
         settings_submenu.append(&chk_set_flicker_guard)?;
+        settings_submenu.append(&PredefinedMenuItem::separator())?;
+        settings_submenu.append(&chk_task_gui)?;
+        settings_submenu.append(&chk_task_key)?;
+        settings_submenu.append(&chk_task_mux)?;
 
         // --- Diagnostics, Auto-Cal, About, Exit ---
         let item_autocal = MenuItem::new("Auto-Calibration Wizard...", true, None);
@@ -304,14 +357,16 @@ impl SystemTray {
         let item_about = MenuItem::new("About OmenMon Reborn", true, None);
         let item_exit = MenuItem::new("Exit", true, None);
 
-        action_map.insert(item_autocal.id().clone(), TrayAction::OpenAutoCal);
-        action_map.insert(item_copy_diag.id().clone(), TrayAction::CopyDiagnostics);
-        action_map.insert(
+        map.insert(item_autocal.id().clone(), TrayAction::OpenAutoCal);
+        map.insert(item_copy_diag.id().clone(), TrayAction::CopyDiagnostics);
+        map.insert(
             item_contribute.id().clone(),
             TrayAction::OpenContributeHwData,
         );
-        action_map.insert(item_about.id().clone(), TrayAction::OpenAbout);
-        action_map.insert(item_exit.id().clone(), TrayAction::Exit);
+        map.insert(item_about.id().clone(), TrayAction::OpenAbout);
+        map.insert(item_exit.id().clone(), TrayAction::Exit);
+
+        drop(map);
 
         // Assemble root context menu
         menu.append(&item_toggle)?;
@@ -359,17 +414,25 @@ impl SystemTray {
             }
         }));
 
-        let menu_map = Arc::new(action_map);
+        let menu_map = Arc::clone(&action_map);
         let menu_handler = Arc::clone(&handler);
         MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
-            if let Some(action) = menu_map.get(&event.id) {
-                menu_handler(action.clone());
+            let action = menu_map
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&event.id)
+                .cloned();
+            if let Some(action) = action {
+                menu_handler(action);
             }
         }));
 
         Ok(Self {
             tray_icon,
             _menu: menu,
+            action_map,
+            programs_submenu,
+            lighting_submenu,
             chk_mode_default,
             chk_mode_perf,
             chk_mode_cool,
@@ -383,6 +446,8 @@ impl SystemTray {
             chk_gpu_pwr_max,
             chk_gpu_pwr_med,
             chk_gpu_pwr_min,
+            item_refresh_high,
+            item_refresh_low,
             chk_backlight,
             chk_set_dyn_icon,
             chk_set_dyn_bg,
@@ -392,14 +457,74 @@ impl SystemTray {
             chk_set_thermal_panic,
             chk_set_glitch_guard,
             chk_set_flicker_guard,
+            chk_task_gui,
+            chk_task_key,
+            chk_task_mux,
+            last_program_names: initial_program_names,
+            last_preset_names: initial_preset_names,
+            last_refresh_presets: (
+                config.preset_refresh_rate_high,
+                config.preset_refresh_rate_low,
+            ),
             last_icon_key: None,
             last_tooltip: String::new(),
         })
     }
 
-    /// Synchronizes all tray `CheckMenuItem` states, dynamic `IoMon.ttf` icon, and tooltip
-    /// from the latest `MonitorSnapshot`.
+    fn rebuild_programs_submenu(&mut self, names: &[String]) {
+        let existing = self.programs_submenu.items();
+        let mut map = self.action_map.lock().unwrap_or_else(|e| e.into_inner());
+        for item in &existing {
+            map.remove(item.id());
+        }
+        while self.programs_submenu.remove_at(0).is_some() {}
+        if let Ok(new_chk) = populate_programs_submenu(&self.programs_submenu, names, &mut map) {
+            self.chk_programs = new_chk;
+            self.last_program_names = names.to_vec();
+        }
+    }
+
+    fn rebuild_lighting_submenu(&mut self, preset_names: &[String]) {
+        let existing = self.lighting_submenu.items();
+        let mut map = self.action_map.lock().unwrap_or_else(|e| e.into_inner());
+        for item in &existing {
+            map.remove(item.id());
+        }
+        while self.lighting_submenu.remove_at(0).is_some() {}
+        if populate_lighting_submenu(
+            &self.lighting_submenu,
+            &self.chk_backlight,
+            preset_names,
+            &mut map,
+        )
+        .is_ok()
+        {
+            self.last_preset_names = preset_names.to_vec();
+        }
+    }
+
+    /// Synchronizes dynamic submenus, all `CheckMenuItem` states, dynamic `IoMon.ttf` icon,
+    /// and cached tooltip from the latest `MonitorSnapshot`.
     pub fn sync_from_snapshot(&mut self, snap: &MonitorSnapshot) {
+        // 0. Rebuild dynamic submenus if Fan Programs or Color Presets changed at runtime
+        if snap.fan_program_names != self.last_program_names {
+            self.rebuild_programs_submenu(&snap.fan_program_names);
+        }
+        if snap.color_preset_names != self.last_preset_names {
+            self.rebuild_lighting_submenu(&snap.color_preset_names);
+        }
+        let refresh_pair = (
+            snap.config.preset_refresh_rate_high,
+            snap.config.preset_refresh_rate_low,
+        );
+        if refresh_pair != self.last_refresh_presets {
+            self.item_refresh_high
+                .set_text(format!("Refresh Rate: High ({} Hz)", refresh_pair.0));
+            self.item_refresh_low
+                .set_text(format!("Refresh Rate: Low ({} Hz)", refresh_pair.1));
+            self.last_refresh_presets = refresh_pair;
+        }
+
         // 1. CheckMenuItem state sync
         let mode_lower = snap.fan_mode.to_ascii_lowercase();
         let no_override = !snap.is_fan_max && !snap.is_fan_off && snap.active_fan_program.is_none();
@@ -439,11 +564,13 @@ impl SystemTray {
             .set_checked(gpu_pwr_lower == "minimum" || gpu_pwr_lower == "min");
 
         self.chk_backlight.set_checked(snap.backlight_enabled);
+        self.chk_backlight.set_enabled(snap.kbd_backlight_supported);
 
         self.chk_set_dyn_icon
             .set_checked(snap.config.gui_dynamic_icon);
         self.chk_set_dyn_bg
             .set_checked(snap.config.gui_dynamic_icon_has_background);
+        self.chk_set_dyn_bg.set_enabled(snap.config.gui_dynamic_icon);
         self.chk_set_fahrenheit
             .set_checked(snap.config.temperature_use_fahrenheit);
         self.chk_set_stay_on_top
@@ -456,38 +583,12 @@ impl SystemTray {
             .set_checked(snap.config.battery_glitch_guard);
         self.chk_set_flicker_guard
             .set_checked(snap.config.ac_flicker_guard);
+        self.chk_task_gui.set_checked(snap.tasks.gui_enabled);
+        self.chk_task_key.set_checked(snap.tasks.key_enabled);
+        self.chk_task_mux.set_checked(snap.tasks.mux_enabled);
 
-        // 2. Tooltip sync (honoring °C/°F and GPU parked N/A)
-        let use_f = snap.config.temperature_use_fahrenheit;
-        let unit = if use_f { "°F" } else { "°C" };
-        let fmt_t = |c: u8| -> String {
-            if c == 0 {
-                "N/A".into()
-            } else if use_f {
-                format!("{}{}", celsius_to_fahrenheit(c), unit)
-            } else {
-                format!("{}{}", c, unit)
-            }
-        };
-        let cpu_str = fmt_t(snap.cpu_temp_c);
-        let gpu_str = if snap.gpu_parked {
-            "N/A".to_string()
-        } else {
-            fmt_t(snap.gpu_temp_c)
-        };
-        let profile = if let Some(ref prog) = snap.active_fan_program {
-            format!("Program: {}", prog)
-        } else if snap.is_fan_max {
-            "Max Fan".to_string()
-        } else if snap.is_fan_off {
-            "Fan Off".to_string()
-        } else {
-            snap.fan_mode.clone()
-        };
-        let tooltip = format!(
-            "OmenMon: CPU {} | GPU {} | Fans {}/{} RPM | {}",
-            cpu_str, gpu_str, snap.cpu_rpm, snap.gpu_rpm, profile
-        );
+        // 2. Tooltip sync (cached sensor values only; honors °C/°F, GPU parked N/A, panic state)
+        let tooltip = format_tray_tooltip(snap);
         if tooltip != self.last_tooltip {
             let _ = self.tray_icon.set_tooltip(Some(&tooltip));
             self.last_tooltip = tooltip;
@@ -501,7 +602,7 @@ impl SystemTray {
             } else {
                 0
             },
-            use_fahrenheit: use_f,
+            use_fahrenheit: snap.config.temperature_use_fahrenheit,
             dynamic_enabled: snap.config.gui_dynamic_icon,
             has_background: snap.config.gui_dynamic_icon_has_background,
         };
@@ -516,5 +617,129 @@ impl SystemTray {
             let _ = self.tray_icon.set_icon(Some(icon));
             self.last_icon_key = Some(key);
         }
+    }
+}
+
+/// Formats the system tray hover tooltip purely from cached snapshot telemetry.
+pub fn format_tray_tooltip(snap: &MonitorSnapshot) -> String {
+    let use_f = snap.config.temperature_use_fahrenheit;
+    let unit = if use_f { "°F" } else { "°C" };
+    let fmt_t = |c: u8| -> String {
+        if c == 0 {
+            "--".into()
+        } else if use_f {
+            format!("{}{}", celsius_to_fahrenheit(c), unit)
+        } else {
+            format!("{}{}", c, unit)
+        }
+    };
+    let cpu_str = fmt_t(snap.cpu_temp_c);
+    let gpu_str = if snap.gpu_parked {
+        "N/A".to_string()
+    } else {
+        fmt_t(snap.gpu_temp_c)
+    };
+    let profile = if snap.guards.thermal_panic_active {
+        "THERMAL PANIC (MAX)".to_string()
+    } else if let Some(ref prog) = snap.active_fan_program {
+        format!("Program: {}", prog)
+    } else if snap.is_fan_max {
+        "Max Fan".to_string()
+    } else if snap.is_fan_off {
+        "Fan Off".to_string()
+    } else {
+        snap.fan_mode.clone()
+    };
+
+    let mut tip = format!("OmenMon: CPU {} | GPU {} | {}", cpu_str, gpu_str, profile);
+    if tip.len() > 120 {
+        tip.truncate(117);
+        tip.push_str("...");
+    }
+    tip
+}
+
+fn populate_programs_submenu(
+    submenu: &Submenu,
+    names: &[String],
+    map: &mut HashMap<MenuId, TrayAction>,
+) -> anyhow::Result<Vec<(String, CheckMenuItem)>> {
+    let mut chk_programs = Vec::with_capacity(names.len());
+    for prog_name in names {
+        let item = CheckMenuItem::new(prog_name, true, false, None);
+        map.insert(
+            item.id().clone(),
+            TrayAction::RunFanProgram(prog_name.clone()),
+        );
+        submenu.append(&item)?;
+        chk_programs.push((prog_name.clone(), item));
+    }
+    if !chk_programs.is_empty() {
+        submenu.append(&PredefinedMenuItem::separator())?;
+    }
+    let item_stop_prog = MenuItem::new("Stop Active Program", true, None);
+    map.insert(item_stop_prog.id().clone(), TrayAction::StopFanProgram);
+    submenu.append(&item_stop_prog)?;
+    submenu.append(&PredefinedMenuItem::separator())?;
+
+    let item_import = MenuItem::new("Import Fan Profile...", true, None);
+    map.insert(item_import.id().clone(), TrayAction::ImportFanProfile);
+    submenu.append(&item_import)?;
+
+    let item_export = MenuItem::new("Export Active/Selected Profile...", true, None);
+    map.insert(item_export.id().clone(), TrayAction::ExportFanProfile);
+    submenu.append(&item_export)?;
+
+    Ok(chk_programs)
+}
+
+fn populate_lighting_submenu(
+    submenu: &Submenu,
+    chk_backlight: &CheckMenuItem,
+    preset_names: &[String],
+    map: &mut HashMap<MenuId, TrayAction>,
+) -> anyhow::Result<()> {
+    map.insert(chk_backlight.id().clone(), TrayAction::ToggleBacklight);
+    submenu.append(chk_backlight)?;
+    if !preset_names.is_empty() {
+        submenu.append(&PredefinedMenuItem::separator())?;
+        for preset_name in preset_names {
+            let item = MenuItem::new(format!("Preset: {}", preset_name), true, None);
+            map.insert(
+                item.id().clone(),
+                TrayAction::ApplyColorPreset(preset_name.clone()),
+            );
+            submenu.append(&item)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_tray_tooltip_honors_units_parked_gpu_and_panic() {
+        let mut snap = MonitorSnapshot {
+            cpu_temp_c: 65,
+            gpu_temp_c: 0,
+            gpu_parked: true,
+            fan_mode: "Quiet".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_tray_tooltip(&snap),
+            "OmenMon: CPU 65°C | GPU N/A | Quiet"
+        );
+
+        snap.config.temperature_use_fahrenheit = true;
+        snap.gpu_parked = false;
+        snap.gpu_temp_c = 50;
+        snap.guards.thermal_panic_active = true;
+        assert_eq!(
+            format_tray_tooltip(&snap),
+            "OmenMon: CPU 149°F | GPU 122°F | THERMAL PANIC (MAX)"
+        );
     }
 }

@@ -1,8 +1,14 @@
-import { Button, LineEdit, TextEdit } from "std-widgets.slint";
-import { Card } from "common.slint";
+import { ScrollView } from "std-widgets.slint";
+import { Card, AuroraButton, AuroraInput } from "common.slint";
 
 export component DialogOverlays inherits Rectangle {
-    // 0 = none, 1 = AutoCal Wizard, 2 = Diagnostics / Contribute, 3 = About
+    // 0 = none
+    // 1 = AutoCal Wizard
+    // 2 = Diagnostics / Contribute
+    // 3 = About
+    // 4 = HasMaxFanFreeze Safety Confirmation
+    // 5 = Reboot System Confirmation
+    // 6 = Unknown Model Auto-Detect Offer
     in-out property <int> active-dialog: 0;
 
     // AutoCal state
@@ -12,13 +18,14 @@ export component DialogOverlays inherits Rectangle {
     in property <int> autocal-percent: 0;
     in property <string> autocal-report: "";
     in property <bool> has-max-fan-freeze: false;
+    in property <int> fan-writable-ceiling: 55;
 
     // Diagnostics / Contribute modal
     in property <string> diag-title: "Diagnostics & Hardware Contribution";
     in property <string> diag-markdown: "";
     in-out property <string> diag-save-path: "OmenMon-Diag.md";
 
-    // About info
+    // About / Board info
     in property <string> product-name: "HP Omen / Victus";
     in property <string> board-id: "?";
     in property <string> preset-display-name: "Default";
@@ -29,8 +36,12 @@ export component DialogOverlays inherits Rectangle {
     callback cancel-autocal();
     callback generate-diag(bool);
     callback generate-probe(bool);
+    callback browse-save-diag();
     callback save-diag-file(string);
     callback copy-text(string);
+    callback confirm-fan-max-safe();
+    callback confirm-restart-system();
+    callback run-autodetect();
 
     visible: root.active-dialog != 0;
     background: #000000.transparentize(30%);
@@ -52,11 +63,11 @@ export component DialogOverlays inherits Rectangle {
                 alignment: space-between;
                 Text {
                     text: "Auto-Calibration Wizard (4-Step EC Diff Sweep)";
-                    color: #ffffff;
+                    color: #f5f7fb;
                     font-size: 16px;
                     font-weight: 700;
                 }
-                Button {
+                AuroraButton {
                     text: "Close";
                     enabled: !root.autocal-running;
                     clicked => { root.active-dialog = 0; }
@@ -74,14 +85,14 @@ export component DialogOverlays inherits Rectangle {
 
             Rectangle {
                 height: 10px;
-                background: #232838;
+                background: #1e2440;
                 border-radius: 5px;
                 Rectangle {
                     x: 0px;
                     y: 0px;
                     width: parent.width * (Math.min(100, Math.max(0, root.autocal-percent)) / 100);
                     height: parent.height;
-                    background: #ff2a5f;
+                    background: #03ef9b;
                     border-radius: 5px;
                 }
             }
@@ -95,7 +106,8 @@ export component DialogOverlays inherits Rectangle {
                 }
                 Text {
                     text: root.autocal-percent + "%";
-                    color: #ff2a5f;
+                    color: #03ef9b;
+                    font-family: "Consolas";
                     font-size: 12px;
                     font-weight: 700;
                 }
@@ -104,25 +116,42 @@ export component DialogOverlays inherits Rectangle {
             HorizontalLayout {
                 spacing: 10px;
                 alignment: start;
-                Button {
+                AuroraButton {
                     text: "Start Calibration Sweep";
+                    primary: true;
                     enabled: !root.autocal-running;
                     clicked => { root.start-autocal(); }
                 }
-                Button {
+                AuroraButton {
                     text: "Cancel & Restore Fans";
+                    danger: true;
                     enabled: root.autocal-running;
                     clicked => { root.cancel-autocal(); }
                 }
-                if root.autocal-report != "" : Button {
+                if root.autocal-report != "" : AuroraButton {
                     text: "Copy Calibration Report";
                     clicked => { root.copy-text(root.autocal-report); }
                 }
             }
 
-            TextEdit {
-                read-only: true;
-                text: root.autocal-report == "" ? "Calibration report will appear here after the sweep finishes." : root.autocal-report;
+            Rectangle {
+                background: #090d18;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: #232a42;
+                ScrollView {
+                    VerticalLayout {
+                        padding: 10px;
+                        TextInput {
+                            read-only: true;
+                            wrap: word-wrap;
+                            color: #d1d5db;
+                            font-family: "Consolas";
+                            font-size: 11px;
+                            text: root.autocal-report == "" ? "Calibration report will appear here after the sweep finishes." : root.autocal-report;
+                        }
+                    }
+                }
             }
         }
     }
@@ -142,11 +171,11 @@ export component DialogOverlays inherits Rectangle {
                 alignment: space-between;
                 Text {
                     text: root.diag-title;
-                    color: #ffffff;
+                    color: #f5f7fb;
                     font-size: 16px;
                     font-weight: 700;
                 }
-                Button {
+                AuroraButton {
                     text: "Close";
                     clicked => { root.active-dialog = 0; }
                 }
@@ -154,40 +183,60 @@ export component DialogOverlays inherits Rectangle {
 
             Text {
                 text: "Serial numbers are redacted to [REDACTED] by default before copying or submitting to GitHub.";
-                color: #34d399;
+                color: #03ef9b;
                 font-size: 11px;
             }
 
             HorizontalLayout {
                 spacing: 8px;
                 alignment: start;
-                Button {
+                AuroraButton {
                     text: "Generate Full Diagnostics";
+                    primary: true;
                     clicked => { root.generate-diag(false); }
                 }
-                Button {
+                AuroraButton {
                     text: "Generate Contribute Probe";
                     clicked => { root.generate-probe(false); }
                 }
-                Button {
+                AuroraButton {
                     text: "Copy to Clipboard";
                     clicked => { root.copy-text(root.diag-markdown); }
                 }
+                AuroraButton {
+                    text: "Save As...";
+                    clicked => { root.browse-save-diag(); }
+                }
             }
 
-            TextEdit {
-                read-only: true;
-                text: root.diag-markdown == "" ? "Click Generate Full Diagnostics or Generate Contribute Probe to build a serial-redacted Markdown bundle." : root.diag-markdown;
+            Rectangle {
+                background: #090d18;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: #232a42;
+                ScrollView {
+                    VerticalLayout {
+                        padding: 10px;
+                        TextInput {
+                            read-only: true;
+                            wrap: word-wrap;
+                            color: #d1d5db;
+                            font-family: "Consolas";
+                            font-size: 11px;
+                            text: root.diag-markdown == "" ? "Click Generate Full Diagnostics or Generate Contribute Probe to build a serial-redacted Markdown bundle." : root.diag-markdown;
+                        }
+                    }
+                }
             }
 
             HorizontalLayout {
                 spacing: 8px;
-                LineEdit {
-                    placeholder-text: "Output Markdown path...";
+                AuroraInput {
+                    placeholder-text: "Or enter output Markdown path...";
                     text <=> root.diag-save-path;
                 }
-                Button {
-                    text: "Save Markdown";
+                AuroraButton {
+                    text: "Save Path";
                     clicked => { root.save-diag-file(root.diag-save-path); }
                 }
             }
@@ -198,8 +247,8 @@ export component DialogOverlays inherits Rectangle {
     if root.active-dialog == 3 : Card {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
-        width: 480px;
-        height: 310px;
+        width: 500px;
+        height: 330px;
 
         VerticalLayout {
             padding: 22px;
@@ -207,13 +256,23 @@ export component DialogOverlays inherits Rectangle {
 
             HorizontalLayout {
                 alignment: space-between;
-                Text {
-                    text: "About OmenMon Reborn";
-                    color: #ffffff;
-                    font-size: 17px;
-                    font-weight: 800;
+                HorizontalLayout {
+                    spacing: 10px;
+                    Image {
+                        source: @image-url("../../../Resources/Logo.png");
+                        width: 28px;
+                        height: 28px;
+                        image-fit: contain;
+                    }
+                    Text {
+                        text: "About OmenMon Reborn";
+                        color: #f5f7fb;
+                        font-size: 17px;
+                        font-weight: 800;
+                        vertical-alignment: center;
+                    }
                 }
-                Button {
+                AuroraButton {
                     text: "Close";
                     clicked => { root.active-dialog = 0; }
                 }
@@ -221,25 +280,169 @@ export component DialogOverlays inherits Rectangle {
 
             Text {
                 text: "Version 2.0.0 — Rust + Slint + PawnIO Hardware Monitor & Control";
-                color: #ff2a5f;
+                color: #03ef9b;
                 font-size: 12px;
                 font-weight: 700;
             }
             Text {
-                text: "License: GPL-3.0-or-later\nRepository: https://github.com/seakyy/OmenMon-Reborn";
+                text: "License: GPL-3.0-or-later\nOriginal OmenMon: Copyright (c) 2023-2024 Piotr Szczepanski\nOmenMon-Reborn: Copyright (c) 2026 OmenMon Contributors\nRepository: https://github.com/seakyy/OmenMon-Reborn";
                 color: #d1d5db;
-                font-size: 12px;
+                font-size: 11px;
                 wrap: word-wrap;
             }
-            Rectangle { height: 1px; background: #232838; }
+            Rectangle { height: 1px; background: #232a42; }
             Text {
                 text: "System: " + root.product-name
                     + "\nBoard ID: " + root.board-id + " (" + root.preset-display-name + ")"
                     + "\nBIOS WMI: " + (root.bios-available ? "Connected" : "Unavailable")
                     + "   |   EC (PawnIO): " + (root.ec-available ? "Connected" : "Unavailable");
                 color: #9ca3af;
+                font-family: "Consolas";
                 font-size: 11px;
                 wrap: word-wrap;
+            }
+        }
+    }
+
+    // 4: HasMaxFanFreeze Safety Confirmation Modal
+    if root.active-dialog == 4 : Card {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 500px;
+        height: 250px;
+        border-color: #ea580c;
+
+        VerticalLayout {
+            padding: 22px;
+            spacing: 12px;
+
+            Text {
+                text: "Fan Safety Warning — Board " + root.board-id;
+                color: #fbbf24;
+                font-size: 16px;
+                font-weight: 800;
+            }
+            Text {
+                text: "Model " + root.board-id + " has a known HP firmware issue where setting fans to true 100% via BIOS SetMaxFan(true) can cause an unrecoverable Embedded Controller freeze requiring a hard reboot.\n\nOmenMon will instead engage the freeze-safe maximum ceiling (Level " + root.fan-writable-ceiling + " / 55) to keep your EC responsive.";
+                color: #e5e7eb;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+            Rectangle { }
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: end;
+                AuroraButton {
+                    text: "Cancel";
+                    clicked => { root.active-dialog = 0; }
+                }
+                AuroraButton {
+                    text: "Engage Safe Max (Level " + root.fan-writable-ceiling + "/55)";
+                    danger: true;
+                    clicked => {
+                        root.active-dialog = 0;
+                        root.confirm-fan-max-safe();
+                    }
+                }
+            }
+        }
+    }
+
+    // 5: System Reboot Confirmation Modal (for GPU MUX switch)
+    if root.active-dialog == 5 : Card {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 460px;
+        height: 210px;
+        border-color: #4182c9;
+
+        VerticalLayout {
+            padding: 22px;
+            spacing: 12px;
+
+            Text {
+                text: "Restart Windows Now?";
+                color: #f5f7fb;
+                font-size: 16px;
+                font-weight: 800;
+            }
+            Text {
+                text: "Switching the hardware GPU MUX mode takes effect on the next boot. Save all open work before restarting.";
+                color: #d1d5db;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+            Rectangle { }
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: end;
+                AuroraButton {
+                    text: "Cancel";
+                    clicked => { root.active-dialog = 0; }
+                }
+                AuroraButton {
+                    text: "Restart System";
+                    danger: true;
+                    clicked => {
+                        root.active-dialog = 0;
+                        root.confirm-restart-system();
+                    }
+                }
+            }
+        }
+    }
+
+    // 6: Unknown Model First-Show Auto-Detect Modal
+    if root.active-dialog == 6 : Card {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 540px;
+        height: 270px;
+        border-color: #4182c9;
+
+        VerticalLayout {
+            padding: 22px;
+            spacing: 12px;
+
+            Text {
+                text: "Unknown HP Model Detected (" + root.board-id + ")";
+                color: #f5f7fb;
+                font-size: 16px;
+                font-weight: 800;
+            }
+            Text {
+                text: "Motherboard " + root.board-id + " is not in the built-in OmenMon.xml database yet.\n\nYou can run a strictly read-only EC heuristic scan (zero hardware writes) to verify whether your laptop matches the standard register layout and save it automatically, or run the 4-step Auto-Calibration Wizard.";
+                color: #d1d5db;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+            Rectangle { }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+                AuroraButton {
+                    text: "Dismiss";
+                    clicked => { root.active-dialog = 0; }
+                }
+                AuroraButton {
+                    text: "Contribute Data";
+                    clicked => {
+                        root.active-dialog = 2;
+                        root.generate-probe(false);
+                    }
+                }
+                AuroraButton {
+                    text: "Auto-Calibrate...";
+                    clicked => { root.active-dialog = 1; }
+                }
+                AuroraButton {
+                    text: "Run Read-Only Scan";
+                    primary: true;
+                    clicked => {
+                        root.active-dialog = 0;
+                        root.run-autodetect();
+                    }
+                }
             }
         }
     }

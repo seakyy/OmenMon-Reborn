@@ -1,8 +1,9 @@
-import { Button, LineEdit, Slider, Switch } from "std-widgets.slint";
-import { Card, ModeButton } from "common.slint";
+import { Slider } from "std-widgets.slint";
+import { Card, ModeButton, AuroraButton, AuroraSwitch, AuroraInput } from "common.slint";
 
 export component PowerGpuView inherits VerticalLayout {
     in-out property <string> gpu-mode: "Hybrid";
+    in property <bool> gpu-mode-supported: true;
     in-out property <string> gpu-power: "Maximum";
     in-out property <int> pl1-limit: 65;
     in-out property <int> pl4-limit: 115;
@@ -13,6 +14,8 @@ export component PowerGpuView inherits VerticalLayout {
     in property <int> preset-refresh-low: 60;
     in property <string> battery-care-str: "Unavailable";
     in property <bool> battery-care-available: false;
+    in property <string> battery-care-setting-name: "";
+    in property <bool> is-adaptive-extender-only: false;
     in-out property <string> bios-password: "";
 
     callback set-gpu-mode(string);
@@ -22,6 +25,8 @@ export component PowerGpuView inherits VerticalLayout {
     callback set-idle(bool);
     callback set-refresh-high();
     callback set-refresh-low();
+    callback reload-color-settings();
+    callback request-reboot-confirm();
     callback set-display-off();
     callback set-battery-care(string, string);
 
@@ -32,11 +37,25 @@ export component PowerGpuView inherits VerticalLayout {
         VerticalLayout {
             padding: 16px;
             spacing: 12px;
-            Text {
-                text: "GPU Graphics Mode (MUX / Advanced Optimus)";
-                color: #ffffff;
-                font-size: 14px;
-                font-weight: 700;
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: "GPU Graphics Mode (MUX / Advanced Optimus)";
+                    color: #f5f7fb;
+                    font-size: 14px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                AuroraButton {
+                    text: "Reboot to Apply MUX...";
+                    clicked => { root.request-reboot-confirm(); }
+                }
+            }
+            if !root.gpu-mode-supported : Text {
+                text: "Note: Firmware did not report hardware MUX switch support; mode changes may be ignored by BIOS.";
+                color: #fbbf24;
+                font-size: 11px;
+                wrap: word-wrap;
             }
             HorizontalLayout {
                 spacing: 10px;
@@ -95,7 +114,7 @@ export component PowerGpuView inherits VerticalLayout {
             spacing: 12px;
             Text {
                 text: "CPU Power Limits, Memory XMP & BIOS Idle";
-                color: #ffffff;
+                color: #f5f7fb;
                 font-size: 14px;
                 font-weight: 700;
             }
@@ -104,7 +123,7 @@ export component PowerGpuView inherits VerticalLayout {
                 HorizontalLayout {
                     alignment: space-between;
                     Text { text: "PL1 (Sustained Power Limit)"; color: #9ca3af; font-size: 12px; }
-                    Text { text: root.pl1-limit + " W"; color: #00e5ff; font-size: 12px; font-weight: 700; }
+                    Text { text: root.pl1-limit + " W"; color: #03ef9b; font-family: "Consolas"; font-size: 12px; font-weight: 700; }
                 }
                 Slider {
                     minimum: 15;
@@ -118,7 +137,7 @@ export component PowerGpuView inherits VerticalLayout {
                 HorizontalLayout {
                     alignment: space-between;
                     Text { text: "PL4 (Peak Instantaneous Limit)"; color: #9ca3af; font-size: 12px; }
-                    Text { text: root.pl4-limit + " W"; color: #ff2a5f; font-size: 12px; font-weight: 700; }
+                    Text { text: root.pl4-limit + " W"; color: #ff4d6d; font-family: "Consolas"; font-size: 12px; font-weight: 700; }
                 }
                 Slider {
                     minimum: 35;
@@ -130,23 +149,22 @@ export component PowerGpuView inherits VerticalLayout {
             HorizontalLayout {
                 spacing: 16px;
                 alignment: space-between;
-                Button {
+                AuroraButton {
                     text: "Apply PL1 / PL4 via BIOS";
+                    primary: true;
                     clicked => { root.apply-power-limits(root.pl1-limit, root.pl4-limit); }
                 }
-                Switch {
+                AuroraSwitch {
                     text: "Memory XMP";
-                    checked: root.memory-xmp-enabled;
+                    checked <=> root.memory-xmp-enabled;
                     toggled => {
-                        root.memory-xmp-enabled = !root.memory-xmp-enabled;
                         root.set-memory-xmp(root.memory-xmp-enabled);
                     }
                 }
-                Switch {
+                AuroraSwitch {
                     text: "BIOS Idle Mode";
-                    checked: root.idle-enabled;
+                    checked <=> root.idle-enabled;
                     toggled => {
-                        root.idle-enabled = !root.idle-enabled;
                         root.set-idle(root.idle-enabled);
                     }
                 }
@@ -163,14 +181,15 @@ export component PowerGpuView inherits VerticalLayout {
                 padding: 16px;
                 spacing: 10px;
                 Text {
-                    text: "Display Refresh Rate";
-                    color: #ffffff;
+                    text: "Display Refresh Rate & Color Profile";
+                    color: #f5f7fb;
                     font-size: 14px;
                     font-weight: 700;
                 }
                 Text {
                     text: "Current: " + root.current-refresh-hz + " Hz";
-                    color: #38bdf8;
+                    color: #4182c9;
+                    font-family: "Consolas";
                     font-size: 12px;
                     font-weight: 600;
                 }
@@ -187,9 +206,16 @@ export component PowerGpuView inherits VerticalLayout {
                         clicked => { root.set-refresh-low(); }
                     }
                 }
-                Button {
-                    text: "Turn Display Off (Modern Standby Keep-Awake)";
-                    clicked => { root.set-display-off(); }
+                HorizontalLayout {
+                    spacing: 8px;
+                    AuroraButton {
+                        text: "Reload Color Settings (WCS)";
+                        clicked => { root.reload-color-settings(); }
+                    }
+                    AuroraButton {
+                        text: "Turn Display Off";
+                        clicked => { root.set-display-off(); }
+                    }
                 }
             }
         }
@@ -198,15 +224,39 @@ export component PowerGpuView inherits VerticalLayout {
             VerticalLayout {
                 padding: 16px;
                 spacing: 10px;
-                Text {
-                    text: "HP Battery Care Charge Limit";
-                    color: #ffffff;
-                    font-size: 14px;
-                    font-weight: 700;
+                HorizontalLayout {
+                    alignment: space-between;
+                    Text {
+                        text: "HP Battery Care Charge Limit";
+                        color: #f5f7fb;
+                        font-size: 14px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                    if root.battery-care-setting-name != "" : Rectangle {
+                        background: #03ef9b.transparentize(86%);
+                        border-width: 1px;
+                        border-color: #03ef9b.transparentize(45%);
+                        border-radius: 4px;
+                        HorizontalLayout {
+                            padding-left: 6px;
+                            padding-right: 6px;
+                            padding-top: 2px;
+                            padding-bottom: 2px;
+                            Text {
+                                text: root.battery-care-setting-name;
+                                color: #03ef9b;
+                                font-family: "Consolas";
+                                font-size: 9px;
+                                font-weight: 700;
+                            }
+                        }
+                    }
                 }
                 Text {
                     text: "Current BIOS Limit: " + root.battery-care-str;
-                    color: root.battery-care-available ? #10b981 : #9ca3af;
+                    color: root.battery-care-available ? #03ef9b : #9ca3af;
+                    font-family: "Consolas";
                     font-size: 12px;
                     font-weight: 600;
                 }
@@ -214,23 +264,25 @@ export component PowerGpuView inherits VerticalLayout {
                     spacing: 8px;
                     ModeButton {
                         text: "50%";
+                        subtext: root.is-adaptive-extender-only ? "N/A on ABE" : "Storage";
+                        enabled: !root.is-adaptive-extender-only;
                         active: root.battery-care-str == "50%";
                         clicked => { root.set-battery-care("50%", root.bios-password); }
                     }
                     ModeButton {
-                        text: "80%";
+                        text: root.is-adaptive-extender-only ? "Enable (~80%)" : "80%";
                         subtext: "Longevity";
                         active: root.battery-care-str == "80%";
                         clicked => { root.set-battery-care("80%", root.bios-password); }
                     }
                     ModeButton {
-                        text: "100%";
+                        text: root.is-adaptive-extender-only ? "Disable (100%)" : "100%";
                         subtext: "Full Charge";
                         active: root.battery-care-str == "100%";
                         clicked => { root.set-battery-care("100%", root.bios-password); }
                     }
                 }
-                LineEdit {
+                AuroraInput {
                     placeholder-text: "Optional BIOS Setup Password (if configured)";
                     input-type: password;
                     text <=> root.bios-password;

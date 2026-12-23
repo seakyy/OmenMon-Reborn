@@ -1,5 +1,4 @@
-import { Button, CheckBox, LineEdit } from "std-widgets.slint";
-import { Card, EcByteCell, EcTraceRow } from "common.slint";
+import { Card, AuroraButton, AuroraCheckBox, AuroraInput, EcByteCell, EcTraceRow } from "common.slint";
 
 export component EcRegistersView inherits VerticalLayout {
     in property <bool> ec-available: false;
@@ -15,6 +14,7 @@ export component EcRegistersView inherits VerticalLayout {
     callback refresh-ec-dump();
     callback ec-read-hex(string);
     callback ec-write-hex(string, string);
+    callback select-ec-register(int);
 
     spacing: 14px;
 
@@ -27,67 +27,84 @@ export component EcRegistersView inherits VerticalLayout {
                 alignment: space-between;
                 VerticalLayout {
                     Text {
-                        text: "Live 16×16 Embedded Controller (EC) Hex Diff Grid";
-                        color: #ffffff;
+                        text: "Live 16x16 Embedded Controller (EC) Hex Diff Grid";
+                        color: #f5f7fb;
                         font-size: 14px;
                         font-weight: 700;
                     }
                     Text {
                         text: root.ec-available
-                            ? "Changed bytes since previous snapshot are highlighted in amber. Last read: " + root.ec-last-read-str
+                            ? "Changed bytes highlighted in amber. Click any cell to load its address. Last read: " + root.ec-last-read-str
                             : "EC unavailable — run as Administrator with PawnIO installed to inspect live registers.";
                         color: root.ec-available ? #9ca3af : #fbbf24;
                         font-size: 11px;
+                        wrap: word-wrap;
                     }
                 }
-                Button {
+                AuroraButton {
                     text: "Refresh Dump";
                     clicked => { root.refresh-ec-dump(); }
                 }
             }
 
-            // Column headers
-            HorizontalLayout {
-                spacing: 3px;
-                Text { text: "    "; font-family: "Consolas"; font-size: 10px; width: 32px; }
-                for col in ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F"] : Text {
-                    text: "0" + col;
-                    color: #6b7280;
-                    font-family: "Consolas";
-                    font-size: 10px;
-                    font-weight: 700;
-                    horizontal-alignment: center;
-                }
+            if root.ec-bytes.length != 256 : Text {
+                text: "Waiting for 256-byte EC snapshot (click Refresh Dump to sample live EC memory)...";
+                color: #7c849d;
+                font-family: "Consolas";
+                font-size: 11px;
             }
 
-            // 16 rows x 16 cols
-            for row in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] : HorizontalLayout {
+            if root.ec-bytes.length == 256 : VerticalLayout {
                 spacing: 3px;
-                Text {
-                    text: row == 0 ? "0x00" : row == 1 ? "0x10" : row == 2 ? "0x20" : row == 3 ? "0x30" :
-                          row == 4 ? "0x40" : row == 5 ? "0x50" : row == 6 ? "0x60" : row == 7 ? "0x70" :
-                          row == 8 ? "0x80" : row == 9 ? "0x90" : row == 10 ? "0xA0" : row == 11 ? "0xB0" :
-                          row == 12 ? "0xC0" : row == 13 ? "0xD0" : row == 14 ? "0xE0" : "0xF0";
-                    color: #6b7280;
-                    font-family: "Consolas";
-                    font-size: 10px;
-                    width: 32px;
-                    vertical-alignment: center;
-                }
-                for col in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] : Rectangle {
-                    height: 19px;
-                    border-radius: 3px;
-                    background: root.ec-bytes[row * 16 + col].changed ? #78350f : #11141d;
-                    border-width: root.ec-bytes[row * 16 + col].changed ? 1px : 0px;
-                    border-color: #f59e0b;
-                    Text {
-                        text: root.ec-bytes[row * 16 + col].hex;
-                        color: root.ec-bytes[row * 16 + col].changed ? #fef08a
-                             : (root.ec-bytes[row * 16 + col].hex == "00" ? #4b5563 : #d1d5db);
+
+                // Column headers
+                HorizontalLayout {
+                    spacing: 3px;
+                    Text { text: "    "; font-family: "Consolas"; font-size: 10px; width: 34px; }
+                    for col in ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F"] : Text {
+                        text: "0" + col;
+                        color: #6b7280;
                         font-family: "Consolas";
                         font-size: 10px;
+                        font-weight: 700;
                         horizontal-alignment: center;
+                    }
+                }
+
+                // 16 rows x 16 cols (safely guarded by ec-bytes.length == 256)
+                for row in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] : HorizontalLayout {
+                    spacing: 3px;
+                    Text {
+                        text: row == 0 ? "0x00" : row == 1 ? "0x10" : row == 2 ? "0x20" : row == 3 ? "0x30" :
+                              row == 4 ? "0x40" : row == 5 ? "0x50" : row == 6 ? "0x60" : row == 7 ? "0x70" :
+                              row == 8 ? "0x80" : row == 9 ? "0x90" : row == 10 ? "0xA0" : row == 11 ? "0xB0" :
+                              row == 12 ? "0xC0" : row == 13 ? "0xD0" : row == 14 ? "0xE0" : "0xF0";
+                        color: #6b7280;
+                        font-family: "Consolas";
+                        font-size: 10px;
+                        width: 34px;
                         vertical-alignment: center;
+                    }
+                    for col in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] : Rectangle {
+                        property <int> idx: row * 16 + col;
+                        height: 19px;
+                        border-radius: 3px;
+                        background: root.ec-bytes[idx].changed ? #78350f : (cell-touch.has-hover ? #1f2842 : #0b0f1b);
+                        border-width: root.ec-bytes[idx].changed ? 1px : 0px;
+                        border-color: #f59e0b;
+                        cell-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.select-ec-register(idx); }
+                        }
+                        Text {
+                            text: root.ec-bytes[idx].hex;
+                            color: root.ec-bytes[idx].changed ? #fef08a
+                                 : (root.ec-bytes[idx].hex == "00" ? #4b5563 : #d1d5db);
+                            font-family: "Consolas";
+                            font-size: 10px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
                     }
                 }
             }
@@ -101,26 +118,27 @@ export component EcRegistersView inherits VerticalLayout {
             spacing: 10px;
             Text {
                 text: "Guarded Manual EC Register Read / Write";
-                color: #ffffff;
+                color: #f5f7fb;
                 font-size: 13px;
                 font-weight: 700;
             }
             HorizontalLayout {
                 spacing: 8px;
-                Text { text: "Reg (hex): 0x"; color: #9ca3af; font-size: 12px; vertical-alignment: center; }
-                LineEdit { width: 64px; text <=> root.input-reg-hex; }
-                Button {
+                Text { text: "Reg (hex): 0x"; color: #9ca3af; font-family: "Consolas"; font-size: 12px; vertical-alignment: center; }
+                AuroraInput { width: 64px; text <=> root.input-reg-hex; }
+                AuroraButton {
                     text: "Read Byte";
                     clicked => { root.ec-read-hex(root.input-reg-hex); }
                 }
-                Text { text: "Val (hex): 0x"; color: #9ca3af; font-size: 12px; vertical-alignment: center; }
-                LineEdit { width: 64px; text <=> root.input-val-hex; }
-                CheckBox {
+                Text { text: "Val (hex): 0x"; color: #9ca3af; font-family: "Consolas"; font-size: 12px; vertical-alignment: center; }
+                AuroraInput { width: 64px; text <=> root.input-val-hex; }
+                AuroraCheckBox {
                     text: "Unlock Write";
                     checked <=> root.unlock-ec-writes;
                 }
-                Button {
+                AuroraButton {
                     text: "Write Byte";
+                    danger: true;
                     enabled: root.unlock-ec-writes && root.ec-available && !root.in-resume-grace;
                     clicked => { root.ec-write-hex(root.input-reg-hex, root.input-val-hex); }
                 }
@@ -135,7 +153,7 @@ export component EcRegistersView inherits VerticalLayout {
             spacing: 8px;
             Text {
                 text: "Recent EC I/O Trace (EcTrace Ring Buffer)";
-                color: #ffffff;
+                color: #f5f7fb;
                 font-size: 13px;
                 font-weight: 700;
             }
@@ -147,8 +165,8 @@ export component EcRegistersView inherits VerticalLayout {
             for row in root.ec-trace-rows : HorizontalLayout {
                 spacing: 12px;
                 Text { text: row.delta; color: #6b7280; font-family: "Consolas"; font-size: 11px; width: 70px; }
-                Text { text: row.op; color: row.op == "WRITE" ? #f87171 : #34d399; font-family: "Consolas"; font-size: 11px; width: 52px; }
-                Text { text: row.reg; color: #38bdf8; font-family: "Consolas"; font-size: 11px; width: 52px; }
+                Text { text: row.op; color: row.op == "WRITE" ? #f87171 : #03ef9b; font-family: "Consolas"; font-size: 11px; width: 52px; }
+                Text { text: row.reg; color: #4182c9; font-family: "Consolas"; font-size: 11px; width: 52px; }
                 Text { text: row.val; color: #e5e7eb; font-family: "Consolas"; font-size: 11px; }
             }
         }

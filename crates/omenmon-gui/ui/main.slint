@@ -12,16 +12,22 @@ export { SensorItem, CurvePointItem, EcByteCell, EcTraceRow }
 
 export component MainWindow inherits Window {
     title: "OmenMon Reborn v2.0.0";
-    preferred-width: 1020px;
-    preferred-height: 700px;
+    preferred-width: 1100px;
+    preferred-height: 720px;
     min-width: 880px;
     min-height: 600px;
-    background: #0d0f14;
+    background: #07090f;
     default-font-family: "Segoe UI";
 
     // Navigation & Dialogs
     in-out property <int> active-tab: 0;
     in-out property <int> active-dialog: 0;
+
+    // In-app OSD Toast Notification
+    in-out property <bool> toast-visible: false;
+    in-out property <string> toast-title: "";
+    in-out property <string> toast-body: "";
+    in-out property <bool> toast-is-warning: false;
 
     // Platform / Status
     in-out property <string> product-name: "HP Omen / Victus";
@@ -31,6 +37,8 @@ export component MainWindow inherits Window {
     in-out property <bool> is-admin: false;
     in-out property <bool> ec-available: false;
     in-out property <bool> bios-available: false;
+    in-out property <string> ec-init-error: "";
+    in-out property <string> bios-init-error: "";
     in-out property <bool> has-max-fan-freeze: false;
     in-out property <bool> thermal-panic-active: false;
     in-out property <bool> in-resume-grace: false;
@@ -43,8 +51,10 @@ export component MainWindow inherits Window {
     in-out property <string> temp-unit: "°C";
     in-out property <string> cpu-temp-str: "--";
     in-out property <float> cpu-temp-progress: 0.0;
+    in-out property <int> cpu-temp-raw: 0;
     in-out property <string> gpu-temp-str: "N/A";
     in-out property <float> gpu-temp-progress: 0.0;
+    in-out property <int> gpu-temp-raw: 0;
     in-out property <bool> gpu-parked: true;
     in-out property <bool> gpu-temp-observed: false;
     in-out property <string> cpu-rpm-str: "0";
@@ -71,6 +81,7 @@ export component MainWindow inherits Window {
 
     // Power & GPU
     in-out property <string> gpu-mode: "Hybrid";
+    in-out property <bool> gpu-mode-supported: true;
     in-out property <string> gpu-power: "Maximum";
     in-out property <int> pl1-limit: 65;
     in-out property <int> pl4-limit: 115;
@@ -81,22 +92,29 @@ export component MainWindow inherits Window {
     in-out property <int> preset-refresh-low: 60;
     in-out property <string> battery-care-str: "Unavailable";
     in-out property <bool> battery-care-available: false;
+    in-out property <string> battery-care-setting-name: "";
+    in-out property <bool> is-adaptive-extender-only: false;
 
     // Lighting (HP order: 0=Right, 1=Mid, 2=Left, 3=WASD)
     in-out property <bool> backlight-enabled: true;
     in-out property <int> backlight-brightness: 100;
     in-out property <int> anim-mode: 0;
     in-out property <int> anim-speed: 50;
+    in-out property <bool> kbd-color-supported: true;
+    in-out property <bool> kbd-backlight-supported: true;
+    in-out property <string> kbd-unsupported-reason: "";
     in-out property <color> zone0-color: #0080ff;
     in-out property <color> zone1-color: #00ff00;
     in-out property <color> zone2-color: #00ff00;
     in-out property <color> zone3-color: #ffffff;
+    in-out property <string> hex-input: "0080FF:00FF00:00FF00:FFFFFF";
     in-out property <[string]> color-preset-names;
 
     // EC View
     in-out property <[EcByteCell]> ec-bytes;
     in-out property <[EcTraceRow]> ec-trace-rows;
     in-out property <string> ec-last-read-str: "--";
+    in-out property <string> ec-input-reg-hex: "57";
 
     // Settings & Guards
     in-out property <bool> battery-glitch-guard: true;
@@ -110,6 +128,20 @@ export component MainWindow inherits Window {
     in-out property <bool> bios-heartbeat-pause-on-battery: true;
     in-out property <bool> display-off-keep-awake: true;
     in-out property <bool> fan-data-pipe-server: true;
+    in-out property <string> fan-program-default: "Power";
+    in-out property <string> fan-program-default-alt: "Silent";
+    in-out property <string> preset-refresh-high-str: "165";
+    in-out property <string> preset-refresh-low-str: "60";
+    in-out property <bool> key-toggle-color-preset: false;
+    in-out property <bool> key-toggle-color-preset-silent: false;
+    in-out property <bool> key-toggle-fan-program: false;
+    in-out property <bool> key-toggle-fan-program-cycle-all: true;
+    in-out property <bool> key-toggle-fan-program-show-gui-first: true;
+    in-out property <bool> key-toggle-fan-program-silent: false;
+    in-out property <bool> key-custom-action-enabled: false;
+    in-out property <string> key-custom-action-exec-cmd: "";
+    in-out property <string> key-custom-action-exec-args: "";
+    in-out property <bool> key-custom-action-minimized: false;
     in-out property <bool> stay-on-top: false;
     in-out property <bool> icon-dyn: false;
     in-out property <bool> icon-dyn-bg: false;
@@ -128,7 +160,10 @@ export component MainWindow inherits Window {
     in-out property <string> diag-title: "Diagnostics & Hardware Contribution";
     in-out property <string> diag-markdown: "";
 
-    // Callbacks -> Rust HardwareActor
+    // Callbacks -> Rust HardwareActor / Window Controller
+    callback active-tab-changed(int);
+    callback hide-window-requested();
+
     callback set-fan-mode(string);
     callback toggle-fan-max();
     callback toggle-fan-off();
@@ -140,9 +175,12 @@ export component MainWindow inherits Window {
     callback delete-program(string);
     callback save-selected-program(string, string, string);
     callback update-curve-point(int, int, int, int);
+    callback drag-curve-canvas(bool, int, int);
     callback add-curve-point(int, int, int);
     callback remove-curve-point(int);
     callback toggle-shared-temperature(bool);
+    callback browse-import-profile();
+    callback browse-export-profile(string);
     callback import-profile-path(string);
     callback export-profile-path(string, string);
 
@@ -153,18 +191,24 @@ export component MainWindow inherits Window {
     callback set-idle(bool);
     callback set-refresh-high();
     callback set-refresh-low();
+    callback reload-color-settings();
+    callback restart-system();
     callback set-display-off();
     callback set-battery-care(string, string);
 
     callback toggle-backlight();
     callback set-zone-rgb(int, int, int, int);
+    callback apply-hex-colors(string);
     callback apply-color-preset(string);
+    callback save-color-preset(string, string);
+    callback delete-color-preset(string);
     callback set-brightness(int);
     callback set-animation(int, int);
 
     callback refresh-ec-dump();
     callback ec-read-hex(string);
     callback ec-write-hex(string, string);
+    callback select-ec-register(int);
 
     callback save-settings();
     callback toggle-fahrenheit();
@@ -173,289 +217,395 @@ export component MainWindow inherits Window {
 
     callback start-autocal();
     callback cancel-autocal();
+    callback run-autodetect();
     callback generate-diag(bool);
     callback generate-probe(bool);
+    callback browse-save-diag();
     callback save-diag-file(string);
     callback copy-text(string);
 
-    HorizontalLayout {
-        // Left Sidebar Navigation
-        Rectangle {
-            width: 214px;
-            background: #12141c;
-            border-width: 1px;
-            border-color: #1e2230;
+    // Keyboard shortcuts: Esc (close dialog or hide to tray), F1 (open About)
+    FocusScope {
+        width: 100%;
+        height: 100%;
 
-            VerticalLayout {
-                padding: 14px;
-                spacing: 6px;
-
-                HorizontalLayout {
-                    spacing: 10px;
-                    alignment: start;
-                    padding-bottom: 10px;
-                    Rectangle {
-                        width: 28px;
-                        height: 28px;
-                        background: #ff2a5f;
-                        border-radius: 6px;
-                        Text {
-                            text: "OM";
-                            color: #ffffff;
-                            font-size: 12px;
-                            font-weight: 800;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
+        key-pressed(ev) => {
+            if ev.text == Key.Escape {
+                if root.active-dialog != 0 {
+                    if !(root.active-dialog == 1 && root.autocal-running) {
+                        root.active-dialog = 0;
                     }
-                    VerticalLayout {
-                        alignment: center;
-                        Text { text: "OMENMON"; color: #ffffff; font-size: 14px; font-weight: 800; letter-spacing: 1px; }
-                        Text { text: "REBORN v2.0.0"; color: #ff2a5f; font-size: 9px; font-weight: 700; }
-                    }
+                } else {
+                    root.hide-window-requested();
                 }
+                return accept;
+            }
+            if ev.text == Key.F1 {
+                root.active-dialog = 3;
+                return accept;
+            }
+            return reject;
+        }
 
-                Rectangle {
-                    height: 26px;
-                    background: #1a1e2b;
-                    border-radius: 6px;
+        HorizontalLayout {
+            // Left Sidebar Navigation (zero emojis — crisp typographic glyphs + Aurora accent)
+            Rectangle {
+                width: 218px;
+                background: #0d1222;
+                border-width: 1px;
+                border-color: #1c243b;
+
+                VerticalLayout {
+                    padding: 14px;
+                    spacing: 5px;
+
                     HorizontalLayout {
-                        padding-left: 8px;
-                        padding-right: 8px;
-                        alignment: space-between;
-                        Text { text: "Board: " + root.board-id; color: #9ca3af; font-size: 10px; vertical-alignment: center; }
-                        Text {
-                            text: root.is-admin ? "ADMIN" : "USER";
-                            color: root.is-admin ? #10b981 : #f59e0b;
-                            font-size: 9px;
-                            font-weight: 700;
-                            vertical-alignment: center;
+                        spacing: 10px;
+                        alignment: start;
+                        padding-bottom: 10px;
+                        Image {
+                            source: @image-url("../../../Resources/Logo.png");
+                            width: 28px;
+                            height: 28px;
+                            image-fit: contain;
                         }
-                    }
-                }
-
-                Rectangle { height: 6px; }
-
-                NavItem { title: "Dashboard"; icon: "⚡"; active: root.active-tab == 0; clicked => { root.active-tab = 0; } }
-                NavItem { title: "Fan Curves"; icon: "📈"; active: root.active-tab == 1; clicked => { root.active-tab = 1; } }
-                NavItem { title: "Power & GPU"; icon: "🚀"; active: root.active-tab == 2; clicked => { root.active-tab = 2; } }
-                NavItem { title: "RGB Lighting"; icon: "🎨"; active: root.active-tab == 3; clicked => { root.active-tab = 3; } }
-                NavItem { title: "EC Registers"; icon: "🔍"; active: root.active-tab == 4; clicked => { root.active-tab = 4; } }
-                NavItem { title: "Settings & Guards"; icon: "⚙"; active: root.active-tab == 5; clicked => { root.active-tab = 5; } }
-
-                Rectangle { }
-
-                // Utility shortcuts
-                NavItem { title: "Auto-Calibration"; icon: "🎯"; active: root.active-dialog == 1; clicked => { root.active-dialog = 1; } }
-                NavItem { title: "Diag / Contribute"; icon: "📋"; active: root.active-dialog == 2; clicked => { root.active-dialog = 2; root.generate-diag(false); } }
-                NavItem { title: "About"; icon: "ℹ"; active: root.active-dialog == 3; clicked => { root.active-dialog = 3; } }
-
-                Rectangle {
-                    height: 36px;
-                    background: #181c26;
-                    border-radius: 6px;
-                    HorizontalLayout {
-                        padding-left: 10px;
-                        padding-right: 10px;
                         VerticalLayout {
                             alignment: center;
-                            Text { text: "Power Source"; color: #6b7280; font-size: 9px; }
-                            Text { text: root.power-source; color: #d1d5db; font-size: 11px; font-weight: 600; }
+                            Text { text: "OMENMON"; color: #f5f7fb; font-size: 14px; font-weight: 800; letter-spacing: 1px; }
+                            Text { text: "REBORN v2.0.0"; color: #03ef9b; font-family: "Consolas"; font-size: 9px; font-weight: 700; }
+                        }
+                    }
+
+                    Rectangle {
+                        height: 26px;
+                        background: #141a2e;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: #232c47;
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            alignment: space-between;
+                            Text { text: "Board: " + root.board-id; color: #9ca3af; font-family: "Consolas"; font-size: 10px; vertical-alignment: center; }
+                            Text {
+                                text: root.is-admin ? "ADMIN" : "USER";
+                                color: root.is-admin ? #03ef9b : #f59e0b;
+                                font-family: "Consolas";
+                                font-size: 9px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    Rectangle { height: 6px; }
+
+                    NavItem { title: "Dashboard"; glyph: "OV"; active: root.active-tab == 0; clicked => { root.active-tab = 0; root.active-tab-changed(0); } }
+                    NavItem { title: "Fan Curves"; glyph: "FC"; active: root.active-tab == 1; clicked => { root.active-tab = 1; root.active-tab-changed(1); } }
+                    NavItem { title: "Power & GPU"; glyph: "PG"; active: root.active-tab == 2; clicked => { root.active-tab = 2; root.active-tab-changed(2); } }
+                    NavItem { title: "RGB Lighting"; glyph: "KB"; active: root.active-tab == 3; clicked => { root.active-tab = 3; root.active-tab-changed(3); } }
+                    NavItem { title: "EC Registers"; glyph: "EC"; active: root.active-tab == 4; clicked => { root.active-tab = 4; root.active-tab-changed(4); } }
+                    NavItem { title: "Settings & Guards"; glyph: "CF"; active: root.active-tab == 5; clicked => { root.active-tab = 5; root.active-tab-changed(5); } }
+
+                    Rectangle { }
+
+                    // Utility shortcuts
+                    NavItem { title: "Auto-Calibration"; glyph: "AC"; active: root.active-dialog == 1; clicked => { root.active-dialog = 1; } }
+                    NavItem { title: "Diag / Contribute"; glyph: "DG"; active: root.active-dialog == 2; clicked => { root.active-dialog = 2; root.generate-diag(false); } }
+                    NavItem { title: "About (F1)"; glyph: "AB"; active: root.active-dialog == 3; clicked => { root.active-dialog = 3; } }
+
+                    Rectangle {
+                        height: 38px;
+                        background: #141a2e;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: #232c47;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            VerticalLayout {
+                                alignment: center;
+                                Text { text: "Power Source"; color: #6b7280; font-size: 9px; }
+                                Text {
+                                    text: root.power-source;
+                                    color: #e5e7eb;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Main Content Pane (native OS titlebar with Win32 DWM dark mode)
+            VerticalLayout {
+                Rectangle {
+                    height: 44px;
+                    background: #0b0f1c;
+                    border-width: 1px;
+                    border-color: #1c243b;
+                    HorizontalLayout {
+                        padding-left: 18px;
+                        padding-right: 14px;
+                        alignment: space-between;
+                        Text {
+                            text: root.active-tab == 0 ? "System Overview & Cooling Control" :
+                                  root.active-tab == 1 ? "Custom Thermal Fan Curves & Profiles" :
+                                  root.active-tab == 2 ? "Power Limits, GPU MUX, Display & Battery Care" :
+                                  root.active-tab == 3 ? "4-Zone RGB Keyboard Lighting" :
+                                  root.active-tab == 4 ? "Embedded Controller (EC) 256-Byte Map & Trace" :
+                                  "Settings, Hardware Guards, OMEN Key & Task Scheduler";
+                            color: #f5f7fb;
+                            font-size: 14px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: end;
+                            ActionChip {
+                                text: root.use-fahrenheit ? "°F" : "°C";
+                                clicked => { root.toggle-fahrenheit(); }
+                            }
+                            ActionChip {
+                                text: "Auto-Cal";
+                                clicked => { root.active-dialog = 1; }
+                            }
+                            ActionChip {
+                                text: "Diagnostics";
+                                clicked => { root.active-dialog = 2; root.generate-diag(false); }
+                            }
+                        }
+                    }
+                }
+
+                ScrollView {
+                    VerticalLayout {
+                        padding: 18px;
+
+                        if root.active-tab == 0 : DashboardView {
+                            is-admin: root.is-admin;
+                            ec-available: root.ec-available;
+                            ec-init-error: root.ec-init-error;
+                            bios-init-error: root.bios-init-error;
+                            has-max-fan-freeze: root.has-max-fan-freeze;
+                            thermal-panic-active: root.thermal-panic-active;
+                            in-resume-grace: root.in-resume-grace;
+                            unknown-model: root.unknown-model;
+                            board-id: root.board-id;
+                            last-warning: root.last-warning;
+                            status-message: root.status-message;
+                            use-fahrenheit: root.use-fahrenheit;
+                            temp-unit: root.temp-unit;
+                            cpu-temp-str: root.cpu-temp-str;
+                            cpu-temp-progress: root.cpu-temp-progress;
+                            gpu-temp-str: root.gpu-temp-str;
+                            gpu-temp-progress: root.gpu-temp-progress;
+                            gpu-parked: root.gpu-parked;
+                            gpu-temp-observed: root.gpu-temp-observed;
+                            cpu-rpm-str: root.cpu-rpm-str;
+                            cpu-rpm-progress: root.cpu-rpm-progress;
+                            gpu-rpm-str: root.gpu-rpm-str;
+                            gpu-rpm-progress: root.gpu-rpm-progress;
+                            sensors: root.sensors;
+                            current-fan-mode: root.current-fan-mode;
+                            is-fan-max: root.is-fan-max;
+                            is-fan-off: root.is-fan-off;
+                            active-fan-program: root.active-fan-program;
+                            fan-program-names: root.fan-program-names;
+                            manual-fan-percent <=> root.manual-fan-percent;
+                            fan-level-cpu: root.fan-level-cpu;
+                            fan-level-gpu: root.fan-level-gpu;
+                            fan-writable-ceiling: root.fan-writable-ceiling;
+                            set-fan-mode(m) => { root.set-fan-mode(m); }
+                            toggle-fan-max() => { root.toggle-fan-max(); }
+                            request-fan-max-confirm() => { root.active-dialog = 4; }
+                            toggle-fan-off() => { root.toggle-fan-off(); }
+                            set-manual-fan-percent(p) => { root.set-manual-fan-percent(p); }
+                            run-fan-program(n) => { root.run-fan-program(n); }
+                            stop-fan-program() => { root.stop-fan-program(); }
+                            toggle-fahrenheit() => { root.toggle-fahrenheit(); }
+                            run-autodetect() => { root.run-autodetect(); }
+                            open-autocal-dialog() => { root.active-dialog = 1; }
+                            open-contribute-dialog() => { root.active-dialog = 2; root.generate-probe(false); }
+                        }
+
+                        if root.active-tab == 1 : FanCurvesView {
+                            fan-program-names: root.fan-program-names;
+                            selected-program-name <=> root.selected-program-name;
+                            active-fan-program: root.active-fan-program;
+                            editing-fan-mode <=> root.editing-fan-mode;
+                            editing-gpu-power <=> root.editing-gpu-power;
+                            shared-temperature <=> root.fan-shared-temp;
+                            fan-writable-ceiling: root.fan-writable-ceiling;
+                            current-cpu-temp: root.cpu-temp-raw;
+                            current-gpu-temp: root.gpu-temp-raw;
+                            curve-points: root.curve-points;
+                            select-program(n) => { root.select-program(n); }
+                            run-program(n) => { root.run-fan-program(n); }
+                            stop-program() => { root.stop-fan-program(); }
+                            create-program(n) => { root.create-program(n); }
+                            delete-program(n) => { root.delete-program(n); }
+                            save-selected-program(n, m, g) => { root.save-selected-program(n, m, g); }
+                            update-curve-point(i, t, c, g) => { root.update-curve-point(i, t, c, g); }
+                            drag-curve-canvas(g, t, l) => { root.drag-curve-canvas(g, t, l); }
+                            add-curve-point(t, c, g) => { root.add-curve-point(t, c, g); }
+                            remove-curve-point(i) => { root.remove-curve-point(i); }
+                            toggle-shared-temperature(v) => { root.toggle-shared-temperature(v); }
+                            browse-import-profile() => { root.browse-import-profile(); }
+                            browse-export-profile(n) => { root.browse-export-profile(n); }
+                            import-profile-path(p) => { root.import-profile-path(p); }
+                            export-profile-path(n, p) => { root.export-profile-path(n, p); }
+                        }
+
+                        if root.active-tab == 2 : PowerGpuView {
+                            gpu-mode <=> root.gpu-mode;
+                            gpu-mode-supported: root.gpu-mode-supported;
+                            gpu-power <=> root.gpu-power;
+                            pl1-limit <=> root.pl1-limit;
+                            pl4-limit <=> root.pl4-limit;
+                            memory-xmp-enabled <=> root.memory-xmp-enabled;
+                            idle-enabled <=> root.idle-enabled;
+                            current-refresh-hz: root.current-refresh-hz;
+                            preset-refresh-high: root.preset-refresh-high;
+                            preset-refresh-low: root.preset-refresh-low;
+                            battery-care-str: root.battery-care-str;
+                            battery-care-available: root.battery-care-available;
+                            battery-care-setting-name: root.battery-care-setting-name;
+                            is-adaptive-extender-only: root.is-adaptive-extender-only;
+                            set-gpu-mode(m) => { root.set-gpu-mode(m); }
+                            set-gpu-power(p) => { root.set-gpu-power(p); }
+                            apply-power-limits(p1, p4) => { root.apply-power-limits(p1, p4); }
+                            set-memory-xmp(v) => { root.set-memory-xmp(v); }
+                            set-idle(v) => { root.set-idle(v); }
+                            set-refresh-high() => { root.set-refresh-high(); }
+                            set-refresh-low() => { root.set-refresh-low(); }
+                            reload-color-settings() => { root.reload-color-settings(); }
+                            request-reboot-confirm() => { root.active-dialog = 5; }
+                            set-display-off() => { root.set-display-off(); }
+                            set-battery-care(l, pw) => { root.set-battery-care(l, pw); }
+                        }
+
+                        if root.active-tab == 3 : LightingView {
+                            backlight-enabled <=> root.backlight-enabled;
+                            backlight-brightness <=> root.backlight-brightness;
+                            anim-mode <=> root.anim-mode;
+                            anim-speed <=> root.anim-speed;
+                            kbd-color-supported: root.kbd-color-supported;
+                            kbd-backlight-supported: root.kbd-backlight-supported;
+                            kbd-unsupported-reason: root.kbd-unsupported-reason;
+                            zone0-color: root.zone0-color;
+                            zone1-color: root.zone1-color;
+                            zone2-color: root.zone2-color;
+                            zone3-color: root.zone3-color;
+                            hex-input <=> root.hex-input;
+                            color-preset-names: root.color-preset-names;
+                            toggle-backlight() => { root.toggle-backlight(); }
+                            set-zone-rgb(z, r, g, b) => { root.set-zone-rgb(z, r, g, b); }
+                            apply-hex-colors(h) => { root.apply-hex-colors(h); }
+                            apply-color-preset(n) => { root.apply-color-preset(n); }
+                            save-color-preset(n, s) => { root.save-color-preset(n, s); }
+                            delete-color-preset(n) => { root.delete-color-preset(n); }
+                            set-brightness(b) => { root.set-brightness(b); }
+                            set-animation(m, s) => { root.set-animation(m, s); }
+                        }
+
+                        if root.active-tab == 4 : EcRegistersView {
+                            ec-available: root.ec-available;
+                            in-resume-grace: root.in-resume-grace;
+                            ec-bytes: root.ec-bytes;
+                            ec-trace-rows: root.ec-trace-rows;
+                            ec-last-read-str: root.ec-last-read-str;
+                            input-reg-hex <=> root.ec-input-reg-hex;
+                            refresh-ec-dump() => { root.refresh-ec-dump(); }
+                            ec-read-hex(r) => { root.ec-read-hex(r); }
+                            ec-write-hex(r, v) => { root.ec-write-hex(r, v); }
+                            select-ec-register(a) => { root.select-ec-register(a); }
+                        }
+
+                        if root.active-tab == 5 : SettingsView {
+                            battery-glitch-guard <=> root.battery-glitch-guard;
+                            battery-glitch-drop-pct <=> root.battery-glitch-drop-pct;
+                            battery-glitch-hold-ms <=> root.battery-glitch-hold-ms;
+                            ac-flicker-guard <=> root.ac-flicker-guard;
+                            ac-flicker-hold-ms <=> root.ac-flicker-hold-ms;
+                            thermal-panic-enabled <=> root.thermal-panic-enabled;
+                            thermal-panic-temp <=> root.thermal-panic-temp;
+                            thermal-panic-hyst <=> root.thermal-panic-hyst;
+                            bios-heartbeat-pause-on-battery <=> root.bios-heartbeat-pause-on-battery;
+                            display-off-keep-awake <=> root.display-off-keep-awake;
+                            fan-data-pipe-server <=> root.fan-data-pipe-server;
+                            fan-program-names: root.fan-program-names;
+                            fan-program-default <=> root.fan-program-default;
+                            fan-program-default-alt <=> root.fan-program-default-alt;
+                            preset-refresh-high-str <=> root.preset-refresh-high-str;
+                            preset-refresh-low-str <=> root.preset-refresh-low-str;
+                            key-toggle-color-preset <=> root.key-toggle-color-preset;
+                            key-toggle-color-preset-silent <=> root.key-toggle-color-preset-silent;
+                            key-toggle-fan-program <=> root.key-toggle-fan-program;
+                            key-toggle-fan-program-cycle-all <=> root.key-toggle-fan-program-cycle-all;
+                            key-toggle-fan-program-show-gui-first <=> root.key-toggle-fan-program-show-gui-first;
+                            key-toggle-fan-program-silent <=> root.key-toggle-fan-program-silent;
+                            key-custom-action-enabled <=> root.key-custom-action-enabled;
+                            key-custom-action-exec-cmd <=> root.key-custom-action-exec-cmd;
+                            key-custom-action-exec-args <=> root.key-custom-action-exec-args;
+                            key-custom-action-minimized <=> root.key-custom-action-minimized;
+                            stay-on-top <=> root.stay-on-top;
+                            icon-dyn <=> root.icon-dyn;
+                            icon-dyn-bg <=> root.icon-dyn-bg;
+                            use-fahrenheit <=> root.use-fahrenheit;
+                            auto-config <=> root.auto-config;
+                            close-window-exit <=> root.close-window-exit;
+                            task-gui-enabled <=> root.task-gui-enabled;
+                            task-key-enabled <=> root.task-key-enabled;
+                            task-mux-enabled <=> root.task-mux-enabled;
+                            sensors: root.sensors;
+                            save-settings() => { root.save-settings(); }
+                            toggle-sensor-use(n, e) => { root.toggle-sensor-use(n, e); }
+                            set-task-enabled(k, e) => { root.set-task-enabled(k, e); }
                         }
                     }
                 }
             }
         }
+    }
 
-        // Main Content Pane (uses native OS titlebar — no duplicate custom minimize/close buttons!)
-        VerticalLayout {
-            Rectangle {
-                height: 42px;
-                background: #0d0f14;
-                border-width: 1px;
-                border-color: #1a1e2b;
-                HorizontalLayout {
-                    padding-left: 18px;
-                    padding-right: 14px;
-                    alignment: space-between;
-                    Text {
-                        text: root.active-tab == 0 ? "System Overview & Cooling Control" :
-                              root.active-tab == 1 ? "Custom Thermal Fan Curves & Profiles" :
-                              root.active-tab == 2 ? "Power Limits, GPU MUX, Display & Battery Care" :
-                              root.active-tab == 3 ? "4-Zone RGB Keyboard Lighting" :
-                              root.active-tab == 4 ? "Embedded Controller (EC) 256-Byte Map & Trace" :
-                              "Settings, Hardware Guards & Task Scheduler";
-                        color: #ffffff;
-                        font-size: 14px;
-                        font-weight: 600;
-                        vertical-alignment: center;
-                    }
-                    HorizontalLayout {
-                        spacing: 6px;
-                        alignment: end;
-                        ActionChip {
-                            text: root.use-fahrenheit ? "°F" : "°C";
-                            clicked => { root.toggle-fahrenheit(); }
-                        }
-                        ActionChip {
-                            text: "Auto-Cal";
-                            clicked => { root.active-dialog = 1; }
-                        }
-                        ActionChip {
-                            text: "Diagnostics";
-                            clicked => { root.active-dialog = 2; root.generate-diag(false); }
-                        }
-                    }
+    // In-app OSD Toast Banner (top-right)
+    if root.toast-visible : Rectangle {
+        x: parent.width - self.width - 20px;
+        y: 54px;
+        width: 340px;
+        height: 68px;
+        background: root.toast-is-warning ? #3b1313 : #121c33;
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: root.toast-is-warning ? #ef4444 : #03ef9b;
+
+        HorizontalLayout {
+            padding: 12px;
+            spacing: 10px;
+            alignment: space-between;
+            VerticalLayout {
+                spacing: 3px;
+                alignment: center;
+                Text {
+                    text: root.toast-title;
+                    color: root.toast-is-warning ? #fecaca : #03ef9b;
+                    font-size: 12px;
+                    font-weight: 700;
+                }
+                Text {
+                    text: root.toast-body;
+                    color: #e5e7eb;
+                    font-size: 11px;
+                    wrap: word-wrap;
                 }
             }
-
-            ScrollView {
-                VerticalLayout {
-                    padding: 18px;
-
-                    if root.active-tab == 0 : DashboardView {
-                        is-admin: root.is-admin;
-                        ec-available: root.ec-available;
-                        has-max-fan-freeze: root.has-max-fan-freeze;
-                        thermal-panic-active: root.thermal-panic-active;
-                        in-resume-grace: root.in-resume-grace;
-                        unknown-model: root.unknown-model;
-                        board-id: root.board-id;
-                        last-warning: root.last-warning;
-                        status-message: root.status-message;
-                        use-fahrenheit: root.use-fahrenheit;
-                        temp-unit: root.temp-unit;
-                        cpu-temp-str: root.cpu-temp-str;
-                        cpu-temp-progress: root.cpu-temp-progress;
-                        gpu-temp-str: root.gpu-temp-str;
-                        gpu-temp-progress: root.gpu-temp-progress;
-                        gpu-parked: root.gpu-parked;
-                        gpu-temp-observed: root.gpu-temp-observed;
-                        cpu-rpm-str: root.cpu-rpm-str;
-                        cpu-rpm-progress: root.cpu-rpm-progress;
-                        gpu-rpm-str: root.gpu-rpm-str;
-                        gpu-rpm-progress: root.gpu-rpm-progress;
-                        sensors: root.sensors;
-                        current-fan-mode: root.current-fan-mode;
-                        is-fan-max: root.is-fan-max;
-                        is-fan-off: root.is-fan-off;
-                        active-fan-program: root.active-fan-program;
-                        fan-program-names: root.fan-program-names;
-                        manual-fan-percent <=> root.manual-fan-percent;
-                        fan-level-cpu: root.fan-level-cpu;
-                        fan-level-gpu: root.fan-level-gpu;
-                        fan-writable-ceiling: root.fan-writable-ceiling;
-                        set-fan-mode(m) => { root.set-fan-mode(m); }
-                        toggle-fan-max() => { root.toggle-fan-max(); }
-                        toggle-fan-off() => { root.toggle-fan-off(); }
-                        set-manual-fan-percent(p) => { root.set-manual-fan-percent(p); }
-                        run-fan-program(n) => { root.run-fan-program(n); }
-                        stop-fan-program() => { root.stop-fan-program(); }
-                        toggle-fahrenheit() => { root.toggle-fahrenheit(); }
-                        open-contribute-dialog() => { root.active-dialog = 2; root.generate-probe(false); }
-                    }
-
-                    if root.active-tab == 1 : FanCurvesView {
-                        fan-program-names: root.fan-program-names;
-                        selected-program-name <=> root.selected-program-name;
-                        active-fan-program: root.active-fan-program;
-                        editing-fan-mode <=> root.editing-fan-mode;
-                        editing-gpu-power <=> root.editing-gpu-power;
-                        shared-temperature <=> root.fan-shared-temp;
-                        fan-writable-ceiling: root.fan-writable-ceiling;
-                        curve-points: root.curve-points;
-                        select-program(n) => { root.select-program(n); }
-                        run-program(n) => { root.run-fan-program(n); }
-                        stop-program() => { root.stop-fan-program(); }
-                        create-program(n) => { root.create-program(n); }
-                        delete-program(n) => { root.delete-program(n); }
-                        save-selected-program(n, m, g) => { root.save-selected-program(n, m, g); }
-                        update-curve-point(i, t, c, g) => { root.update-curve-point(i, t, c, g); }
-                        add-curve-point(t, c, g) => { root.add-curve-point(t, c, g); }
-                        remove-curve-point(i) => { root.remove-curve-point(i); }
-                        toggle-shared-temperature(v) => { root.toggle-shared-temperature(v); }
-                        import-profile-path(p) => { root.import-profile-path(p); }
-                        export-profile-path(n, p) => { root.export-profile-path(n, p); }
-                    }
-
-                    if root.active-tab == 2 : PowerGpuView {
-                        gpu-mode <=> root.gpu-mode;
-                        gpu-power <=> root.gpu-power;
-                        pl1-limit <=> root.pl1-limit;
-                        pl4-limit <=> root.pl4-limit;
-                        memory-xmp-enabled <=> root.memory-xmp-enabled;
-                        idle-enabled <=> root.idle-enabled;
-                        current-refresh-hz: root.current-refresh-hz;
-                        preset-refresh-high: root.preset-refresh-high;
-                        preset-refresh-low: root.preset-refresh-low;
-                        battery-care-str: root.battery-care-str;
-                        battery-care-available: root.battery-care-available;
-                        set-gpu-mode(m) => { root.set-gpu-mode(m); }
-                        set-gpu-power(p) => { root.set-gpu-power(p); }
-                        apply-power-limits(p1, p4) => { root.apply-power-limits(p1, p4); }
-                        set-memory-xmp(v) => { root.set-memory-xmp(v); }
-                        set-idle(v) => { root.set-idle(v); }
-                        set-refresh-high() => { root.set-refresh-high(); }
-                        set-refresh-low() => { root.set-refresh-low(); }
-                        set-display-off() => { root.set-display-off(); }
-                        set-battery-care(l, pw) => { root.set-battery-care(l, pw); }
-                    }
-
-                    if root.active-tab == 3 : LightingView {
-                        backlight-enabled <=> root.backlight-enabled;
-                        backlight-brightness <=> root.backlight-brightness;
-                        anim-mode <=> root.anim-mode;
-                        anim-speed <=> root.anim-speed;
-                        zone0-color: root.zone0-color;
-                        zone1-color: root.zone1-color;
-                        zone2-color: root.zone2-color;
-                        zone3-color: root.zone3-color;
-                        color-preset-names: root.color-preset-names;
-                        toggle-backlight() => { root.toggle-backlight(); }
-                        set-zone-rgb(z, r, g, b) => { root.set-zone-rgb(z, r, g, b); }
-                        apply-color-preset(n) => { root.apply-color-preset(n); }
-                        set-brightness(b) => { root.set-brightness(b); }
-                        set-animation(m, s) => { root.set-animation(m, s); }
-                    }
-
-                    if root.active-tab == 4 : EcRegistersView {
-                        ec-available: root.ec-available;
-                        in-resume-grace: root.in-resume-grace;
-                        ec-bytes: root.ec-bytes;
-                        ec-trace-rows: root.ec-trace-rows;
-                        ec-last-read-str: root.ec-last-read-str;
-                        refresh-ec-dump() => { root.refresh-ec-dump(); }
-                        ec-read-hex(r) => { root.ec-read-hex(r); }
-                        ec-write-hex(r, v) => { root.ec-write-hex(r, v); }
-                    }
-
-                    if root.active-tab == 5 : SettingsView {
-                        battery-glitch-guard <=> root.battery-glitch-guard;
-                        battery-glitch-drop-pct <=> root.battery-glitch-drop-pct;
-                        battery-glitch-hold-ms <=> root.battery-glitch-hold-ms;
-                        ac-flicker-guard <=> root.ac-flicker-guard;
-                        ac-flicker-hold-ms <=> root.ac-flicker-hold-ms;
-                        thermal-panic-enabled <=> root.thermal-panic-enabled;
-                        thermal-panic-temp <=> root.thermal-panic-temp;
-                        thermal-panic-hyst <=> root.thermal-panic-hyst;
-                        bios-heartbeat-pause-on-battery <=> root.bios-heartbeat-pause-on-battery;
-                        display-off-keep-awake <=> root.display-off-keep-awake;
-                        fan-data-pipe-server <=> root.fan-data-pipe-server;
-                        stay-on-top <=> root.stay-on-top;
-                        icon-dyn <=> root.icon-dyn;
-                        icon-dyn-bg <=> root.icon-dyn-bg;
-                        use-fahrenheit <=> root.use-fahrenheit;
-                        auto-config <=> root.auto-config;
-                        close-window-exit <=> root.close-window-exit;
-                        task-gui-enabled <=> root.task-gui-enabled;
-                        task-key-enabled <=> root.task-key-enabled;
-                        task-mux-enabled <=> root.task-mux-enabled;
-                        sensors: root.sensors;
-                        save-settings() => { root.save-settings(); }
-                        toggle-sensor-use(n, e) => { root.toggle-sensor-use(n, e); }
-                        set-task-enabled(k, e) => { root.set-task-enabled(k, e); }
-                    }
-                }
+            ActionChip {
+                text: "OK";
+                clicked => { root.toast-visible = false; }
             }
         }
     }
@@ -470,6 +620,7 @@ export component MainWindow inherits Window {
         autocal-percent: root.autocal-percent;
         autocal-report: root.autocal-report;
         has-max-fan-freeze: root.has-max-fan-freeze;
+        fan-writable-ceiling: root.fan-writable-ceiling;
         diag-title: root.diag-title;
         diag-markdown: root.diag-markdown;
         product-name: root.product-name;
@@ -481,7 +632,11 @@ export component MainWindow inherits Window {
         cancel-autocal() => { root.cancel-autocal(); }
         generate-diag(s) => { root.generate-diag(s); }
         generate-probe(s) => { root.generate-probe(s); }
+        browse-save-diag() => { root.browse-save-diag(); }
         save-diag-file(p) => { root.save-diag-file(p); }
         copy-text(t) => { root.copy-text(t); }
+        confirm-fan-max-safe() => { root.toggle-fan-max(); }
+        confirm-restart-system() => { root.restart-system(); }
+        run-autodetect() => { root.run-autodetect(); }
     }
 }

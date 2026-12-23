@@ -37,6 +37,7 @@ pub enum IpcCommand {
     Toggle,
     Minimize,
     Quit,
+    OmenKey,
     SetFanMode(String),
     SetFanMax(bool),
     Unknown(String),
@@ -56,6 +57,8 @@ impl IpcCommand {
             Self::Minimize
         } else if lower == "quit" || lower == "exit" {
             Self::Quit
+        } else if lower == "key" || lower == "omenkey" {
+            Self::OmenKey
         } else if lower.starts_with("fanmode=") || lower.starts_with("fanmode ") {
             let mode = trimmed[8..].trim();
             if mode.is_empty() {
@@ -514,6 +517,8 @@ mod tests {
         assert_eq!(IpcCommand::parse("minimize"), IpcCommand::Minimize);
         assert_eq!(IpcCommand::parse("quit"), IpcCommand::Quit);
         assert_eq!(IpcCommand::parse("exit"), IpcCommand::Quit);
+        assert_eq!(IpcCommand::parse("key"), IpcCommand::OmenKey);
+        assert_eq!(IpcCommand::parse("KEY"), IpcCommand::OmenKey);
 
         assert_eq!(
             IpcCommand::parse("fanmode=performance"),
