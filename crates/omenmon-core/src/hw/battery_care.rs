@@ -30,6 +30,10 @@ pub const HP_BIOS_SETTING_INTERFACE_CLASS: &str = "HP_BIOSSettingInterface";
 /// Canonical HP BIOS setting name for Battery Care / charge limit.
 pub const BATTERY_CARE_SETTING_NAME: &str = "Battery Care Function";
 
+/// Alternate HP BIOS setting name exposed on modern HP OMEN/Victus firmwares
+/// (`Enable` ~80% / `Disable` 100%, matching `OmenForge`).
+pub const ADAPTIVE_BATTERY_EXTENDER_SETTING_NAME: &str = "Adaptive Battery Extender";
+
 /// Supported HP Battery Care charge-limit thresholds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BatteryCareLimit {
@@ -133,10 +137,12 @@ pub trait BatteryCareClient: Send + Sync {
     /// Returns all `HP_BIOSSetting` rows whose name contains `"Battery"` (case-insensitive).
     fn list_battery_settings(&self) -> Result<Vec<BiosBatterySetting>>;
 
-    /// Queries the current `"Battery Care Function"` limit, if exposed by BIOS.
+    /// Queries the current charge-limit state from `"Battery Care Function"` or
+    /// `"Adaptive Battery Extender"`, if exposed by BIOS.
     fn get_battery_care_limit(&self) -> Result<Option<BatteryCareLimit>>;
 
-    /// Sets `"Battery Care Function"` to `"50%"`, `"80%"`, or `"100%"` with an optional BIOS setup password.
+    /// Sets `"Battery Care Function"` (`"50%"`/`"80%"`/`"100%"`) or `"Adaptive Battery Extender"`
+    /// (`"Enable"`/`"Disable"`) with an optional BIOS setup password.
     fn set_battery_care_limit(
         &self,
         limit: BatteryCareLimit,
@@ -150,6 +156,85 @@ pub trait BatteryCareClient: Send + Sync {
         value: &str,
         bios_password: Option<&str>,
     ) -> Result<()>;
+
+    /// Queries `"Adaptive Battery Extender"` specifically (`Some(true)` = Enabled,
+    /// `Some(false)` = Disabled, `None` = not exposed by BIOS).
+    fn get_adaptive_battery_extender(&self) -> Result<Option<bool>> {
+        let settings = self.list_battery_settings()?;
+        let found = settings
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(ADAPTIVE_BATTERY_EXTENDER_SETTING_NAME));
+        Ok(found.and_then(|s| parse_enable_disable(&s.raw_value)))
+    }
+
+    /// Sets `"Adaptive Battery Extender"` (`"Enable"` / `"Disable"`).
+    fn set_adaptive_battery_extender(
+        &self,
+        enabled: bool,
+        bios_password: Option<&str>,
+    ) -> Result<()> {
+        self.set_bios_setting(
+            ADAPTIVE_BATTERY_EXTENDER_SETTING_NAME,
+            if enabled { "Enable" } else { "Disable" },
+            bios_password,
+        )
+    }
+
+    /// Returns whichever HP charge-limit BIOS setting name is present on this platform
+    /// (`"Battery Care Function"` or `"Adaptive Battery Extender"`).
+    fn detected_setting_name(&self) -> Result<Option<String>> {
+        let settings = self.list_battery_settings()?;
+        if let Some(s) = settings
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(BATTERY_CARE_SETTING_NAME))
+            .or_else(|| {
+                settings
+                    .iter()
+                    .find(|s| s.name.to_ascii_lowercase().contains("battery care"))
+            })
+        {
+            return Ok(Some(s.name.clone()));
+        }
+        if let Some(s) = settings
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(ADAPTIVE_BATTERY_EXTENDER_SETTING_NAME))
+        {
+            return Ok(Some(s.name.clone()));
+        }
+        Ok(None)
+    }
+}
+
+/// Parses `"Enable"`/`"Enabled"` or `"Disable"`/`"Disabled"` (including starred option lists).
+pub fn parse_enable_disable(raw: &str) -> Option<bool> {
+    let active = extract_active_bios_value(raw);
+    match active.trim().to_ascii_lowercase().as_str() {
+        "enable" | "enabled" | "on" | "true" | "1" => Some(true),
+        "disable" | "disabled" | "off" | "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// Selects the most informative value string when an `HP_BIOSSetting` instance exposes
+/// both `Value` (often a starred option list like `"50%,*80%,100%"`) and `CurrentValue`
+/// (e.g. `"Enable"` on modern HP OMEN/Victus firmwares).
+pub fn select_hp_bios_setting_value(
+    value_prop: Option<String>,
+    current_value_prop: Option<String>,
+) -> String {
+    let val = value_prop
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let cur = current_value_prop
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    match (val, cur) {
+        (Some(v), _) if v.contains('*') => v,
+        (_, Some(c)) => c,
+        (Some(v), None) => v,
+        (None, None) => String::new(),
+    }
 }
 
 /// Low-level transport abstraction underneath `WmiBatteryCareClient` for deterministic unit testing.
@@ -242,7 +327,9 @@ impl BatteryCareTransport for WmiBatteryCareTransport {
     fn query_all_bios_settings(&self) -> Result<Vec<(String, String)>> {
         unsafe {
             let lang = BSTR::from("WQL");
-            let query = BSTR::from("SELECT Name, Value FROM HP_BIOSSetting");
+            // Use SELECT * so older firmwares lacking CurrentValue and newer firmwares exposing
+            // CurrentValue (e.g. Adaptive Battery Extender) both succeed cleanly.
+            let query = BSTR::from("SELECT * FROM HP_BIOSSetting");
             let enumerator = self
                 .services
                 .ExecQuery(
@@ -269,7 +356,9 @@ impl BatteryCareTransport for WmiBatteryCareTransport {
                 if let Some(obj) = objs[0].as_ref()
                     && let Some(name) = get_bstr_property(obj, "Name")
                 {
-                    let value = get_bstr_property(obj, "Value").unwrap_or_default();
+                    let val_prop = get_bstr_property(obj, "Value");
+                    let cur_prop = get_bstr_property(obj, "CurrentValue");
+                    let value = select_hp_bios_setting_value(val_prop, cur_prop);
                     out.push((name, value));
                 }
             }
@@ -375,15 +464,32 @@ impl BatteryCareClient for WmiBatteryCareClient {
 
     fn get_battery_care_limit(&self) -> Result<Option<BatteryCareLimit>> {
         let settings = self.list_battery_settings()?;
-        let found = settings
+        if let Some(found) = settings
             .iter()
             .find(|s| s.name.eq_ignore_ascii_case(BATTERY_CARE_SETTING_NAME))
             .or_else(|| {
                 settings
                     .iter()
                     .find(|s| s.name.to_ascii_lowercase().contains("battery care"))
-            });
-        Ok(found.and_then(|s| BatteryCareLimit::parse_str(&s.raw_value)))
+            })
+        {
+            return Ok(BatteryCareLimit::parse_str(&found.raw_value));
+        }
+
+        if let Some(abe) = settings
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(ADAPTIVE_BATTERY_EXTENDER_SETTING_NAME))
+        {
+            return Ok(parse_enable_disable(&abe.raw_value).map(|enabled| {
+                if enabled {
+                    BatteryCareLimit::Percent80
+                } else {
+                    BatteryCareLimit::Percent100
+                }
+            }));
+        }
+
+        Ok(None)
     }
 
     fn set_battery_care_limit(
@@ -391,6 +497,37 @@ impl BatteryCareClient for WmiBatteryCareClient {
         limit: BatteryCareLimit,
         bios_password: Option<&str>,
     ) -> Result<()> {
+        if let Ok(settings) = self.list_battery_settings() {
+            if let Some(bcf) = settings
+                .iter()
+                .find(|s| s.name.eq_ignore_ascii_case(BATTERY_CARE_SETTING_NAME))
+                .or_else(|| {
+                    settings
+                        .iter()
+                        .find(|s| s.name.to_ascii_lowercase().contains("battery care"))
+                })
+            {
+                return self.set_bios_setting(&bcf.name, limit.as_bios_value(), bios_password);
+            }
+
+            if settings
+                .iter()
+                .any(|s| s.name.eq_ignore_ascii_case(ADAPTIVE_BATTERY_EXTENDER_SETTING_NAME))
+            {
+                return match limit {
+                    BatteryCareLimit::Percent80 => {
+                        self.set_adaptive_battery_extender(true, bios_password)
+                    }
+                    BatteryCareLimit::Percent100 => {
+                        self.set_adaptive_battery_extender(false, bios_password)
+                    }
+                    BatteryCareLimit::Percent50 => Err(OmenError::Wmi(
+                        "Adaptive Battery Extender only supports Enable (~80%) and Disable (100%), not 50%".into(),
+                    )),
+                };
+            }
+        }
+
         self.set_bios_setting(
             BATTERY_CARE_SETTING_NAME,
             limit.as_bios_value(),
@@ -431,10 +568,30 @@ impl BatteryCareClient for WmiBatteryCareClient {
 
 /// Optional legacy `hpqBIntM` BIOS command `0x24` helper for older HP platforms that
 /// expose charge-care control via the WMI thermal/legacy BIOS mailbox (`BiosCmd::Default`, `0x24`).
+///
+/// Tries three firmware payload variants matching `OmenForge/BiosBattery.cs`:
+/// 1. `out_size = 0`, `[flag, 0, 0, 0]`
+/// 2. `out_size = 4`, `[flag, 0, 0, 0]`
+/// 3. `out_size = 0`, `[flag, 1, 0, 0]`
 pub fn legacy_set_battery_care(bios: &dyn BiosClient, enable_80_percent: bool) -> BiosResult<()> {
     let flag = if enable_80_percent { 1u8 } else { 0u8 };
-    let _ = bios.send_raw(BiosCmd::Default as u32, 0x24, &[flag, 0, 0, 0], 0)?;
-    Ok(())
+    let first_err = match bios.send_raw(BiosCmd::Default as u32, 0x24, &[flag, 0, 0, 0], 0) {
+        Ok(_) => return Ok(()),
+        Err(e) => e,
+    };
+    if bios
+        .send_raw(BiosCmd::Default as u32, 0x24, &[flag, 0, 0, 0], 4)
+        .is_ok()
+    {
+        return Ok(());
+    }
+    if bios
+        .send_raw(BiosCmd::Default as u32, 0x24, &[flag, 0x01, 0, 0], 0)
+        .is_ok()
+    {
+        return Ok(());
+    }
+    Err(first_err)
 }
 
 /// Optional legacy `hpqBIntM` BIOS command `0x24` query helper.
@@ -734,5 +891,155 @@ mod tests {
         let calls = bios.raw_calls.lock().unwrap();
         assert_eq!(calls[1], (BiosCmd::Default as u32, 0x24, vec![1, 0, 0, 0], 0));
         assert_eq!(calls[3], (BiosCmd::Default as u32, 0x24, vec![0, 0, 0, 0], 0));
+    }
+
+    #[test]
+    fn test_adaptive_battery_extender_dual_path_and_current_value_selection() {
+        assert_eq!(
+            select_hp_bios_setting_value(Some("50%,*80%,100%".into()), Some("80%".into())),
+            "50%,*80%,100%"
+        );
+        assert_eq!(
+            select_hp_bios_setting_value(Some("Disable,Enable".into()), Some("Enable".into())),
+            "Enable"
+        );
+        assert_eq!(
+            select_hp_bios_setting_value(None, Some("Disable".into())),
+            "Disable"
+        );
+        assert_eq!(parse_enable_disable("Enable"), Some(true));
+        assert_eq!(parse_enable_disable("Disable,*Enable"), Some(true));
+        assert_eq!(parse_enable_disable("Disable"), Some(false));
+        assert_eq!(parse_enable_disable("unknown"), None);
+
+        let transport = MockBatteryTransport::new(vec![
+            ("Adaptive Battery Extender", "Disable"),
+            ("Fan Always on while on AC Power", "*Disable,Enable"),
+        ]);
+        let client: Arc<dyn BatteryCareClient> =
+            Arc::new(WmiBatteryCareClient::with_transport(Box::new(SharedTransport(
+                transport.clone(),
+            ))));
+
+        assert_eq!(
+            client.detected_setting_name().unwrap().as_deref(),
+            Some("Adaptive Battery Extender")
+        );
+        assert_eq!(client.get_adaptive_battery_extender().unwrap(), Some(false));
+        assert_eq!(
+            client.get_battery_care_limit().unwrap(),
+            Some(BatteryCareLimit::Percent100)
+        );
+
+        // Enabling 80% routes to Adaptive Battery Extender = "Enable"
+        client
+            .set_battery_care_limit(BatteryCareLimit::Percent80, None)
+            .unwrap();
+        assert_eq!(client.get_adaptive_battery_extender().unwrap(), Some(true));
+        assert_eq!(
+            client.get_battery_care_limit().unwrap(),
+            Some(BatteryCareLimit::Percent80)
+        );
+
+        // Disabling (100%) routes to Adaptive Battery Extender = "Disable"
+        client
+            .set_battery_care_limit(BatteryCareLimit::Percent100, Some("pw"))
+            .unwrap();
+        assert_eq!(client.get_adaptive_battery_extender().unwrap(), Some(false));
+
+        // 50% is rejected cleanly on ABE-only hardware
+        let err = client
+            .set_battery_care_limit(BatteryCareLimit::Percent50, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("Adaptive Battery Extender"));
+
+        let calls = transport.calls.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec![
+                (
+                    "Adaptive Battery Extender".to_string(),
+                    "Enable".to_string(),
+                    "".to_string()
+                ),
+                (
+                    "Adaptive Battery Extender".to_string(),
+                    "Disable".to_string(),
+                    "pw".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_legacy_cmd_0x24_variant_fallback() {
+        struct VariantFallbackBios {
+            calls: Mutex<Vec<RawBiosCall>>,
+            accept_call_idx: usize,
+        }
+        impl BiosClient for VariantFallbackBios {
+            fn board_id(&self) -> &str { "8BCD" }
+            fn send_raw(
+                &self,
+                cmd: u32,
+                cmd_type: u32,
+                input: &[u8],
+                out_size: usize,
+            ) -> BiosResult<Vec<u8>> {
+                let mut calls = self.calls.lock().unwrap();
+                let idx = calls.len();
+                calls.push((cmd, cmd_type, input.to_vec(), out_size));
+                if idx == self.accept_call_idx {
+                    Ok(vec![0; out_size])
+                } else {
+                    Err(BiosError::CommandUnavailable)
+                }
+            }
+            fn get_temperature(&self) -> BiosResult<u8> { Ok(50) }
+            fn get_fan_count(&self) -> BiosResult<u8> { Ok(2) }
+            fn get_fan_level(&self) -> BiosResult<(u8, u8)> { Ok((20, 20)) }
+            fn set_fan_level(&self, _fan1: u8, _fan2: u8) -> BiosResult<()> { Ok(()) }
+            fn set_fan_mode(&self, _mode: FanMode) -> BiosResult<()> { Ok(()) }
+            fn get_max_fan(&self) -> BiosResult<bool> { Ok(false) }
+            fn set_max_fan(&self, _enable: bool) -> BiosResult<()> { Ok(()) }
+            fn get_fan_table(&self) -> BiosResult<FanTable> { Ok(FanTable::default()) }
+            fn set_fan_table(&self, _table: &FanTable) -> BiosResult<()> { Ok(()) }
+            fn get_fan_type(&self) -> BiosResult<u8> { Ok(0) }
+            fn get_gpu_power(&self) -> BiosResult<GpuPowerData> { Ok(GpuPowerData::default()) }
+            fn set_gpu_power(&self, _power: &GpuPowerData) -> BiosResult<()> { Ok(()) }
+            fn get_gpu_mode(&self) -> BiosResult<GpuMode> { Ok(GpuMode::Hybrid) }
+            fn set_gpu_mode(&self, _mode: GpuMode) -> BiosResult<()> { Ok(()) }
+            fn get_system_data(&self) -> BiosResult<SystemData> { Ok(SystemData::default()) }
+            fn get_adapter(&self) -> BiosResult<AdapterStatus> { Ok(AdapterStatus::MeetsRequirement) }
+            fn get_born_date(&self) -> BiosResult<String> { Ok("20250101".into()) }
+            fn get_kbd_type(&self) -> BiosResult<KbdType> { Ok(KbdType::Standard) }
+            fn has_backlight(&self) -> BiosResult<bool> { Ok(true) }
+            fn get_backlight(&self) -> BiosResult<Backlight> { Ok(Backlight::On) }
+            fn set_backlight(&self, _val: Backlight) -> BiosResult<()> { Ok(()) }
+            fn has_kbd_color_support(&self) -> BiosResult<bool> { Ok(true) }
+            fn get_color_table(&self) -> BiosResult<ColorTable> { Ok(ColorTable::default()) }
+            fn set_color_table(&self, _table: &ColorTable) -> BiosResult<()> { Ok(()) }
+            fn get_anim_table(&self) -> BiosResult<AnimTable> { Ok(AnimTable::default()) }
+            fn set_anim_table(&self, _table: &AnimTable) -> BiosResult<()> { Ok(()) }
+            fn set_cpu_power(&self, _power: &CpuPowerData) -> BiosResult<()> { Ok(()) }
+            fn has_overclock(&self) -> BiosResult<u8> { Ok(0) }
+            fn has_memory_overclock(&self) -> BiosResult<u8> { Ok(0) }
+            fn set_memory_xmp(&self, _enable: bool) -> BiosResult<()> { Ok(()) }
+            fn has_undervolt_bios(&self) -> BiosResult<u8> { Ok(0) }
+            fn get_throttling(&self) -> BiosResult<Throttling> { Ok(Throttling::Default) }
+            fn set_idle(&self, _on: bool) -> BiosResult<()> { Ok(()) }
+        }
+
+        // Succeeds on Variant C (index 2: [1, 1, 0, 0], out_size=0)
+        let bios = VariantFallbackBios {
+            calls: Mutex::new(Vec::new()),
+            accept_call_idx: 2,
+        };
+        legacy_set_battery_care(&bios, true).unwrap();
+        let calls = bios.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0], (BiosCmd::Default as u32, 0x24, vec![1, 0, 0, 0], 0));
+        assert_eq!(calls[1], (BiosCmd::Default as u32, 0x24, vec![1, 0, 0, 0], 4));
+        assert_eq!(calls[2], (BiosCmd::Default as u32, 0x24, vec![1, 1, 0, 0], 0));
     }
 }

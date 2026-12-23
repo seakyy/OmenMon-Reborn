@@ -4,7 +4,7 @@ use crate::hw::autocal::AutoCalStore;
 use crate::hw::autodetector::AutoDetector;
 use crate::hw::bios::BiosSession;
 use crate::hw::bios_types::FanMode;
-use crate::hw::ec::EmbeddedController;
+use crate::hw::ec::{EcTimingConfig, EmbeddedController};
 use crate::hw::preset::{
     has_max_fan_freeze, is_transcend_14, FanRpmSource, PlatformPreset, RpmEncoding, TempPolicy,
 };
@@ -14,6 +14,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub const DEFAULT_MAX_BELIEVABLE_TEMP: u8 = 99;
+pub const DEFAULT_MAX_BELIEVABLE_RPM: u16 = 8_000;
 
 pub struct Platform {
     pub bios: Option<Arc<dyn BiosClient>>,
@@ -25,6 +26,9 @@ pub struct Platform {
     pub fan_level_use_ec: bool,
     pub fan_level_need_manual: bool,
     pub max_believable_temp: u8,
+    pub max_believable_rpm: u16,
+    bios_init_error: Option<String>,
+    ec_init_error: Option<String>,
     last_cpu_temp: u8,
     last_gpu_temp: u8,
     last_max_temp: u8,
@@ -41,21 +45,27 @@ impl Platform {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "?".into());
 
-        let bios: Option<Arc<dyn BiosClient>> = BiosSession::connect_with_board_id(&product_id)
-            .ok()
-            .map(|b| Arc::new(b) as Arc<dyn BiosClient>);
-        let ec: Option<Arc<dyn EcIo>> = EmbeddedController::open()
-            .ok()
-            .map(|e| Arc::new(e) as Arc<dyn EcIo>);
+        let (bios, bios_init_error) = match BiosSession::connect_with_board_id(&product_id) {
+            Ok(b) => (Some(Arc::new(b) as Arc<dyn BiosClient>), None),
+            Err(e) => (None, Some(e.to_string())),
+        };
+        let timing = EcTimingConfig::from_app_config(&cfg);
+        let (ec, ec_init_error) = match EmbeddedController::open_with_timing(timing) {
+            Ok(e) => (Some(Arc::new(e) as Arc<dyn EcIo>), None),
+            Err(e) => (None, Some(e.to_string())),
+        };
 
         let autocal_path = AutoCalStore::default_sidecar_path();
-        Ok(Self::from_config_and_interfaces(
+        let mut platform = Self::from_config_and_interfaces(
             product_id,
             &cfg,
             bios,
             ec,
             autocal_path.as_deref(),
-        ))
+        );
+        platform.bios_init_error = bios_init_error;
+        platform.ec_init_error = ec_init_error;
+        Ok(platform)
     }
 
     /// Deterministic constructor resolving model DB -> read-only AutoDetector -> default_2022(),
@@ -154,11 +164,22 @@ impl Platform {
             fan_level_use_ec,
             fan_level_need_manual,
             max_believable_temp: DEFAULT_MAX_BELIEVABLE_TEMP,
+            max_believable_rpm: DEFAULT_MAX_BELIEVABLE_RPM,
+            bios_init_error: None,
+            ec_init_error: None,
             last_cpu_temp: 0,
             last_gpu_temp: 0,
             last_max_temp: 0,
             gpu_temp_observed: false,
         }
+    }
+
+    pub fn bios_init_error(&self) -> Option<&str> {
+        self.bios_init_error.as_deref()
+    }
+
+    pub fn ec_init_error(&self) -> Option<&str> {
+        self.ec_init_error.as_deref()
     }
 
     pub fn has_max_fan_freeze(&self) -> bool {
@@ -289,7 +310,12 @@ impl Platform {
     pub fn read_fan_rpm(&self, fan_idx: usize) -> Option<u16> {
         let src = self.fan_rpm_sources.get(fan_idx)?;
         match src.encoding {
-            RpmEncoding::LittleEndian16 => self.ec.as_ref()?.read_word(src.reg).ok(),
+            RpmEncoding::LittleEndian16 => self
+                .ec
+                .as_ref()?
+                .read_word(src.reg)
+                .ok()
+                .filter(|&rpm| rpm <= self.max_believable_rpm),
             RpmEncoding::DirectMultiplier8 => self.ec.as_ref()?.read_byte(src.reg).ok().map(|b| {
                 (b as u16).saturating_mul(src.effective_multiplier())
             }),
@@ -310,40 +336,38 @@ impl Platform {
     }
 
     pub fn get_fan_speeds(&self) -> (u16, u16) {
-        let read_one = |idx: usize, fallback_reg: u8| -> u16 {
-            let src = self.fan_rpm_sources[idx];
-            match src.encoding {
-                RpmEncoding::BiosLevelMirror => self.read_fan_rpm(idx).unwrap_or(0),
-                RpmEncoding::PeriodEncoded8 => {
-                    if let Some(rpm) = self.read_fan_rpm(idx) {
-                        rpm
-                    } else if let Some(ref ec) = self.ec {
-                        // Period == 0 means stopped / invalid period (zero guard), do not wrap to LE16
-                        if matches!(ec.read_byte(src.reg), Ok(0)) {
-                            0
-                        } else {
-                            ec.read_word(fallback_reg).unwrap_or(0)
-                        }
-                    } else {
-                        0
-                    }
-                }
-                RpmEncoding::LittleEndian16 | RpmEncoding::DirectMultiplier8 => {
-                    if let Some(rpm) = self.read_fan_rpm(idx) {
-                        rpm
-                    } else if let Some(ref ec) = self.ec {
-                        ec.read_word(fallback_reg).unwrap_or(0)
-                    } else {
-                        0
-                    }
-                }
-            }
-        };
-
         (
-            read_one(0, self.preset.fan_speed_reg0),
-            read_one(1, self.preset.fan_speed_reg1),
+            self.read_fan_rpm(0).unwrap_or(0),
+            self.read_fan_rpm(1).unwrap_or(0),
         )
+    }
+
+    /// Reads the EC fan duty-cycle rate percentages (`XGS1`/`XGS2`), clamped to `0..=100`
+    /// (implausible values `> 100` are reported as `0`, matching C# `MaxBelievablePercent`).
+    pub fn get_fan_rates(&self) -> (u8, u8) {
+        let Some(ref ec) = self.ec else {
+            return (0, 0);
+        };
+        let clamp_pct = |reg: u8| -> u8 {
+            ec.read_byte(reg)
+                .ok()
+                .filter(|&v| v <= 100)
+                .unwrap_or(0)
+        };
+        (
+            clamp_pct(self.preset.fan_rate_read_reg0),
+            clamp_pct(self.preset.fan_rate_read_reg1),
+        )
+    }
+
+    /// Writes the EC fan duty-cycle rate percentages (`XSS1`/`XSS2`), clamped to `0..=100`.
+    pub fn set_fan_rates(&self, fan0_pct: u8, fan1_pct: u8) -> Result<()> {
+        let ec = self.ec.as_ref().ok_or_else(|| {
+            OmenError::Platform("EC interface required to set fan rates".into())
+        })?;
+        ec.write_byte(self.preset.fan_rate_write_reg0, fan0_pct.min(100))?;
+        ec.write_byte(self.preset.fan_rate_write_reg1, fan1_pct.min(100))?;
+        Ok(())
     }
 
     pub fn get_fan_levels(&self) -> (u8, u8) {
@@ -438,6 +462,13 @@ impl Platform {
         }
     }
 
+    pub fn get_fan_off(&self) -> Result<bool> {
+        let ec = self.ec.as_ref().ok_or_else(|| {
+            OmenError::Platform("EC interface required to read fan off switch".into())
+        })?;
+        Ok(ec.read_byte(self.preset.switch_reg)? == 0x02)
+    }
+
     pub fn set_fan_off(&self, off: bool) -> Result<()> {
         if !self.fan_level_use_ec
             && off
@@ -454,6 +485,16 @@ impl Platform {
         Ok(())
     }
 
+    pub fn get_max_fan(&self) -> Result<bool> {
+        if let Some(ref bios) = self.bios {
+            Ok(bios.get_max_fan()?)
+        } else {
+            Err(OmenError::Platform(
+                "BIOS interface required to query max fan".into(),
+            ))
+        }
+    }
+
     pub fn set_max_fan(&self, enable: bool) -> Result<()> {
         if let Some(ref bios) = self.bios {
             bios.set_max_fan(enable)?;
@@ -463,6 +504,16 @@ impl Platform {
                 "BIOS interface required to toggle max fan".into(),
             ))
         }
+    }
+
+    /// Returns `true` if BIOS `SystemData` advertises GPU MUX mode switching support
+    /// (`SUPPORTED4` or `SUPPORTED8`).
+    pub fn is_gpu_mode_supported(&self) -> bool {
+        self.bios
+            .as_ref()
+            .and_then(|b| b.get_system_data().ok())
+            .map(|sys| sys.gpu_mode_switch_flags().is_supported())
+            .unwrap_or(false)
     }
 }
 
@@ -911,5 +962,109 @@ mod tests {
             assert_eq!(plat.read_fan_rpm(1), exp1);
             assert_eq!(plat.get_fan_speeds(), (exp0.unwrap_or(0), exp1.unwrap_or(0)));
         }
+    }
+
+    #[test]
+    fn test_fan_rates_fan_off_max_fan_gpu_mode_support_and_init_errors() {
+        let mut regs = [0u8; 256];
+        regs[0x2E] = 48; // XGS1
+        regs[0x2F] = 150; // implausible > 100 -> reported as 0
+        regs[0xF4] = 0x02; // SFAN off
+        let ec = MockEc::new(regs);
+        let bios = MockBios::new("8BCD", 55, (20, 20));
+
+        let plat = Platform::from_config_and_interfaces(
+            "8BCD",
+            &AppConfig::default(),
+            Some(bios),
+            Some(ec.clone()),
+            None,
+        );
+
+        assert_eq!(plat.bios_init_error(), None);
+        assert_eq!(plat.ec_init_error(), None);
+        assert_eq!(plat.get_fan_rates(), (48, 0));
+        plat.set_fan_rates(65, 120).unwrap(); // 120 clamped to 100
+        assert_eq!(ec.read_byte(plat.preset.fan_rate_write_reg0).unwrap(), 65);
+        assert_eq!(ec.read_byte(plat.preset.fan_rate_write_reg1).unwrap(), 100);
+
+        assert!(plat.get_fan_off().unwrap());
+        plat.set_fan_off(false).unwrap();
+        assert!(!plat.get_fan_off().unwrap());
+
+        assert!(!plat.get_max_fan().unwrap());
+        assert!(!plat.is_gpu_mode_supported());
+    }
+
+    #[test]
+    fn test_direct_multiplier8_failure_never_falls_back_to_read_word_and_le16_plausibility_bound() {
+        struct FailByteEc {
+            word_val: u16,
+            word_reads: Mutex<usize>,
+        }
+        impl EcIo for FailByteEc {
+            fn read_byte(&self, _reg: u8) -> EcResult<u8> {
+                Err(crate::error::EcError::WaitTimeout("simulated".into()))
+            }
+            fn read_word(&self, _reg: u8) -> EcResult<u16> {
+                *self.word_reads.lock().unwrap() += 1;
+                Ok(self.word_val)
+            }
+            fn write_byte(&self, _reg: u8, _val: u8) -> EcResult<()> {
+                Ok(())
+            }
+            fn write_word(&self, _reg: u8, _val: u16) -> EcResult<()> {
+                Ok(())
+            }
+            fn dump(&self) -> EcResult<[u8; 256]> {
+                Ok([0u8; 256])
+            }
+            fn trace_snapshot(&self) -> Vec<EcTraceEntry> {
+                Vec::new()
+            }
+            fn is_in_resume_grace(&self) -> bool {
+                false
+            }
+            fn notify_resume(&self, _secs: u64) {}
+            fn lock_timeout_count(&self) -> u64 {
+                0
+            }
+        }
+
+        // DirectMultiplier8 failure must return 0 without calling read_word on preset LE16 fallback
+        let fail_ec = Arc::new(FailByteEc {
+            word_val: 4200,
+            word_reads: Mutex::new(0),
+        });
+        let plat_dm = Platform::from_config_and_interfaces(
+            "8BD4",
+            &AppConfig::default(),
+            None,
+            Some(fail_ec.clone()),
+            None,
+        );
+        assert_eq!(plat_dm.get_fan_speeds(), (0, 0));
+        assert_eq!(
+            *fail_ec.word_reads.lock().unwrap(),
+            0,
+            "DirectMultiplier8 failure must never fall back to LE16 read_word"
+        );
+
+        // Raw LE16 plausibility bound rejects bogus >8000 RPM values (e.g. 0xFFFF or ASCII string bytes)
+        let mut bogus_regs = [0u8; 256];
+        bogus_regs[0xB0] = 0xFF; // 65535 RPM -> rejected -> 0
+        bogus_regs[0xB1] = 0xFF;
+        bogus_regs[0xB2] = (5400u16 & 0xFF) as u8; // 5400 RPM -> valid
+        bogus_regs[0xB3] = (5400u16 >> 8) as u8;
+        let plat_le = Platform::from_config_and_interfaces(
+            "8BCD",
+            &AppConfig::default(),
+            None,
+            Some(MockEc::new(bogus_regs)),
+            None,
+        );
+        assert_eq!(plat_le.read_fan_rpm(0), None);
+        assert_eq!(plat_le.read_fan_rpm(1), Some(5400));
+        assert_eq!(plat_le.get_fan_speeds(), (0, 5400));
     }
 }

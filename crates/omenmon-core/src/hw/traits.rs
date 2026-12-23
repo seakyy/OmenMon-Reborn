@@ -83,6 +83,14 @@ pub trait BiosClient: Send + Sync {
     fn set_gpu_power_level(&self, level: GpuPowerLevel) -> BiosResult<()> {
         self.set_gpu_power(&GpuPowerData::from_level(level))
     }
+
+    fn set_gpu_power_with_interval(
+        &self,
+        power: &GpuPowerData,
+        _interval: Duration,
+    ) -> BiosResult<()> {
+        self.set_gpu_power(power)
+    }
 }
 
 pub trait WmiSysInfo: Send + Sync {

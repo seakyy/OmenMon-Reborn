@@ -124,15 +124,14 @@ unsafe fn query_hpqbintm_instance_path(services: &IWbemServices) -> Option<Strin
 unsafe fn get_bstr_property(obj: &IWbemClassObject, name: &str) -> Option<String> {
     unsafe {
         let prop_name = BSTR::from(name);
-        let mut var = VariantInit();
+        let mut var = VariantGuard::init();
         let mut out = None;
-        if obj.Get(&prop_name, 0, &mut var, None, None).is_ok() {
-            let raw = &*var.Anonymous.Anonymous;
+        if obj.Get(&prop_name, 0, var.as_mut(), None, None).is_ok() {
+            let raw = &*var.as_ref().Anonymous.Anonymous;
             if raw.vt == VT_BSTR {
                 out = Some(raw.Anonymous.bstrVal.to_string());
             }
         }
-        let _ = VariantClear(&mut var);
         out
     }
 }
@@ -188,42 +187,58 @@ impl BiosTransport for WmiBiosTransport {
             let data_in_instance = data_in_class.SpawnInstance(0).map_err(BiosError::WmiQuery)?;
 
             // Set Sign: 4 bytes SECU [0x53, 0x45, 0x43, 0x55]
-            let mut sign_var = create_byte_array_variant(&[0x53, 0x45, 0x43, 0x55])?;
-            let sign_prop = BSTR::from("Sign");
-            let _ = data_in_instance.Put(&sign_prop, 0, &sign_var, 0);
-            let _ = VariantClear(&mut sign_var);
+            {
+                let sign_var = VariantGuard::new(create_byte_array_variant(&[0x53, 0x45, 0x43, 0x55])?);
+                let sign_prop = BSTR::from("Sign");
+                data_in_instance
+                    .Put(&sign_prop, 0, sign_var.as_ref(), 0)
+                    .map_err(BiosError::WmiQuery)?;
+            }
 
             // Set Command
-            let mut cmd_var = create_u32_variant(cmd);
-            let cmd_prop = BSTR::from("Command");
-            let _ = data_in_instance.Put(&cmd_prop, 0, &cmd_var, 0);
-            let _ = VariantClear(&mut cmd_var);
+            {
+                let cmd_var = VariantGuard::new(create_u32_variant(cmd));
+                let cmd_prop = BSTR::from("Command");
+                data_in_instance
+                    .Put(&cmd_prop, 0, cmd_var.as_ref(), 0)
+                    .map_err(BiosError::WmiQuery)?;
+            }
 
             // Set CommandType
-            let mut type_var = create_u32_variant(cmd_type);
-            let type_prop = BSTR::from("CommandType");
-            let _ = data_in_instance.Put(&type_prop, 0, &type_var, 0);
-            let _ = VariantClear(&mut type_var);
+            {
+                let type_var = VariantGuard::new(create_u32_variant(cmd_type));
+                let type_prop = BSTR::from("CommandType");
+                data_in_instance
+                    .Put(&type_prop, 0, type_var.as_ref(), 0)
+                    .map_err(BiosError::WmiQuery)?;
+            }
 
             // Set Size and hpqBData
             let size = in_data.map(|d| d.len()).unwrap_or(0) as u32;
-            let mut size_var = create_u32_variant(size);
-            let size_prop = BSTR::from("Size");
-            let _ = data_in_instance.Put(&size_prop, 0, &size_var, 0);
-            let _ = VariantClear(&mut size_var);
+            {
+                let size_var = VariantGuard::new(create_u32_variant(size));
+                let size_prop = BSTR::from("Size");
+                data_in_instance
+                    .Put(&size_prop, 0, size_var.as_ref(), 0)
+                    .map_err(BiosError::WmiQuery)?;
+            }
 
             if let Some(data) = in_data {
-                let mut data_var = create_byte_array_variant(data)?;
+                let data_var = VariantGuard::new(create_byte_array_variant(data)?);
                 let data_prop = BSTR::from("hpqBData");
-                let _ = data_in_instance.Put(&data_prop, 0, &data_var, 0);
-                let _ = VariantClear(&mut data_var);
+                data_in_instance
+                    .Put(&data_prop, 0, data_var.as_ref(), 0)
+                    .map_err(BiosError::WmiQuery)?;
             }
 
             // Put InData into in_params
-            let in_data_prop = BSTR::from("InData");
-            let mut in_data_var = create_object_variant(&data_in_instance);
-            let _ = in_params.Put(&in_data_prop, 0, &in_data_var, 0);
-            let _ = VariantClear(&mut in_data_var);
+            {
+                let in_data_prop = BSTR::from("InData");
+                let in_data_var = VariantGuard::new(create_object_variant(&data_in_instance)?);
+                in_params
+                    .Put(&in_data_prop, 0, in_data_var.as_ref(), 0)
+                    .map_err(BiosError::WmiQuery)?;
+            }
 
             // Invoke Method
             let mut out_params: Option<IWbemClassObject> = None;
@@ -242,40 +257,36 @@ impl BiosTransport for WmiBiosTransport {
             let out_params = out_params
                 .ok_or_else(|| BiosError::WmiNotFound(format!("{}:OutParams", method_name)))?;
 
-            // Retrieve OutData
+            // Retrieve OutData (RAII VariantGuard guarantees VariantClear on every exit path)
             let out_data_prop = BSTR::from("OutData");
-            let mut out_data_var = VariantInit();
+            let mut out_data_var = VariantGuard::init();
             out_params
-                .Get(&out_data_prop, 0, &mut out_data_var, None, None)
+                .Get(&out_data_prop, 0, out_data_var.as_mut(), None, None)
                 .map_err(BiosError::WmiQuery)?;
 
-            let out_instance = get_object_from_variant(&out_data_var)
+            let out_instance = get_object_from_variant(out_data_var.as_ref())
                 .ok_or_else(|| BiosError::WmiNotFound("OutData instance".into()))?;
 
             // Read return code
             let ret_code_prop = BSTR::from("rwReturnCode");
-            let mut ret_code_var = VariantInit();
+            let mut ret_code_var = VariantGuard::init();
             out_instance
-                .Get(&ret_code_prop, 0, &mut ret_code_var, None, None)
+                .Get(&ret_code_prop, 0, ret_code_var.as_mut(), None, None)
                 .map_err(BiosError::WmiQuery)?;
-            let code = get_i32_from_variant(&ret_code_var);
-            let _ = VariantClear(&mut ret_code_var);
+            let code = get_i32_from_variant(ret_code_var.as_ref());
 
             // Read output Data buffer if expected
             let mut out_buffer = Vec::new();
             if out_data_size > 0 {
                 let data_prop = BSTR::from("Data");
-                let mut data_var = VariantInit();
+                let mut data_var = VariantGuard::init();
                 if out_instance
-                    .Get(&data_prop, 0, &mut data_var, None, None)
+                    .Get(&data_prop, 0, data_var.as_mut(), None, None)
                     .is_ok()
                 {
-                    out_buffer = get_bytes_from_variant(&data_var);
+                    out_buffer = get_bytes_from_variant(data_var.as_ref());
                 }
-                let _ = VariantClear(&mut data_var);
             }
-
-            let _ = VariantClear(&mut out_data_var);
 
             Ok((code, out_buffer))
         }
@@ -446,6 +457,11 @@ impl BiosSession {
     // ---------------- High-Level BIOS Operations ----------------
 
     pub fn has_backlight(&self) -> BiosResult<bool> {
+        // Per-key RGB keyboards use USB/HID lighting instead of the ACPI backlight controller
+        // (matching C# Hardware/Settings.cs::GetKbdBacklightSupport).
+        if self.get_kbd_type()? == KbdType::PerKeyRgb {
+            return Ok(false);
+        }
         let (rc, data) = self.send(BiosCmd::Keyboard, 0x01, Some(&[0, 0, 0, 0]), 4)?;
         self.check(rc, false)?;
         if rc != 0 {
@@ -513,6 +529,9 @@ impl BiosSession {
         }
         let (rc, data) = self.send(BiosCmd::Keyboard, 0x06, Some(&[0, 0, 0, 0]), 128)?;
         self.check(rc, false)?;
+        if rc != 0 || data.is_empty() {
+            return Ok(AnimTable::default());
+        }
         Ok(AnimTable::from_bytes(&data))
     }
 
@@ -528,39 +547,46 @@ impl BiosSession {
     pub fn get_adapter(&self) -> BiosResult<AdapterStatus> {
         let (rc, data) = self.send(BiosCmd::Legacy, 0x0F, Some(&[0, 0, 0, 0]), 4)?;
         self.check(rc, false)?;
-        Ok(AdapterStatus::from_u8(data.first().copied().unwrap_or(0)))
+        if rc != 0 || data.is_empty() {
+            return Ok(AdapterStatus::NotSupported);
+        }
+        Ok(AdapterStatus::from_u8(data[0]))
     }
 
     pub fn get_born_date(&self) -> BiosResult<String> {
         let (rc, data) = self.send(BiosCmd::Legacy, 0x10, None, 128)?;
         self.check(rc, false)?;
-        if data.len() >= 8 {
-            Ok(String::from_utf8_lossy(&data[0..8]).to_string())
-        } else {
-            Ok(String::new())
+        if rc != 0 || data.len() < 8 {
+            return Ok(String::new());
         }
+        Ok(String::from_utf8_lossy(&data[0..8]).to_string())
     }
 
     pub fn get_fan_count(&self) -> BiosResult<u8> {
         let (rc, data) = self.send(BiosCmd::Default, 0x10, Some(&[0, 0, 0, 0]), 4)?;
         self.check(rc, false)?;
-        Ok(data.first().copied().unwrap_or(2))
+        if rc != 0 || data.is_empty() {
+            return Ok(2);
+        }
+        Ok(data[0])
     }
 
     pub fn get_fan_type(&self) -> BiosResult<u8> {
         let (rc, data) = self.send(BiosCmd::Default, 0x2C, Some(&[0, 0, 0, 0]), 128)?;
         self.check(rc, false)?;
-        Ok(data.first().copied().unwrap_or(0))
+        if rc != 0 || data.is_empty() {
+            return Ok(0);
+        }
+        Ok(data[0])
     }
 
     pub fn get_fan_level(&self) -> BiosResult<(u8, u8)> {
         let (rc, data) = self.send(BiosCmd::Default, 0x2D, Some(&[0, 0, 0, 0]), 128)?;
         self.check(rc, false)?;
-        if data.len() >= 2 {
-            Ok((data[0], data[1]))
-        } else {
-            Ok((0, 0))
+        if rc != 0 || data.len() < 2 {
+            return Ok((0, 0));
         }
+        Ok((data[0], data[1]))
     }
 
     pub fn set_fan_level(&self, fan1: u8, fan2: u8) -> BiosResult<()> {
@@ -673,6 +699,14 @@ impl BiosSession {
     }
 
     pub fn set_gpu_power(&self, power: &GpuPowerData) -> BiosResult<()> {
+        self.set_gpu_power_with_interval(power, Duration::from_millis(200))
+    }
+
+    pub fn set_gpu_power_with_interval(
+        &self,
+        power: &GpuPowerData,
+        interval: Duration,
+    ) -> BiosResult<()> {
         if self.is_transcend_14() {
             tracing::warn!("Skipping SetGpuPower on 8E41 (Transcend 14) to avoid firmware freeze");
             return Ok(());
@@ -695,8 +729,10 @@ impl BiosSession {
         let (rc, _) = self.send(BiosCmd::Default, 0x22, Some(&bytes), 0)?;
         self.check(rc, true)?;
 
-        // Double-write separated by 200ms required by HP firmware for PPAB/TGP transitions
-        self.clock.sleep(Duration::from_millis(200));
+        // Double-write separated by configured interval (default 200ms) required by HP firmware for PPAB/TGP transitions
+        if !interval.is_zero() {
+            self.clock.sleep(interval);
+        }
         let (rc2, _) = self.send(BiosCmd::Default, 0x22, Some(&bytes), 0)?;
         self.check(rc2, true)
     }
@@ -739,6 +775,9 @@ impl BiosSession {
     pub fn get_temperature(&self) -> BiosResult<u8> {
         let (rc, data) = self.send(BiosCmd::Default, 0x23, Some(&[1, 0, 0, 0]), 4)?;
         self.check(rc, false)?;
+        if rc != 0 {
+            return Ok(0);
+        }
         Ok(data.first().copied().unwrap_or(0))
     }
 
@@ -761,12 +800,18 @@ impl BiosSession {
     pub fn get_kbd_type(&self) -> BiosResult<KbdType> {
         let (rc, data) = self.send(BiosCmd::Default, 0x2B, Some(&[0, 0, 0, 0]), 4)?;
         self.check(rc, false)?;
+        if rc != 0 {
+            return Ok(KbdType::Standard);
+        }
         Ok(KbdType::from_u8(data.first().copied().unwrap_or(0)))
     }
 
     pub fn get_system_data(&self) -> BiosResult<SystemData> {
         let (rc, data) = self.send(BiosCmd::Default, 0x28, None, 128)?;
         self.check(rc, false)?;
+        if rc != 0 || data.len() < 9 {
+            return Ok(SystemData::default());
+        }
         Ok(SystemData::from_bytes(&data))
     }
 
@@ -780,6 +825,9 @@ impl BiosSession {
         }
         let (rc, data) = self.send(BiosCmd::Default, 0x35, Some(&[0, 0, 0, 0]), 128)?;
         self.check(rc, false)?;
+        if rc != 0 {
+            return Ok(0x00);
+        }
         Ok(data.get(2).copied().unwrap_or(0))
     }
 
@@ -789,6 +837,9 @@ impl BiosSession {
         }
         let (rc, data) = self.send(BiosCmd::Default, 0x18, Some(&[0, 0, 0, 0]), 128)?;
         self.check(rc, false)?;
+        if rc != 0 {
+            return Ok(0x00);
+        }
         Ok(data.get(2).copied().unwrap_or(0))
     }
 
@@ -798,6 +849,9 @@ impl BiosSession {
         }
         let (rc, data) = self.send(BiosCmd::Default, 0x35, Some(&[0, 0, 0, 0]), 128)?;
         self.check(rc, false)?;
+        if rc != 0 {
+            return Ok(0x00);
+        }
         Ok(data.get(2).copied().unwrap_or(0))
     }
 
@@ -882,6 +936,14 @@ impl BiosClient for BiosSession {
 
     fn set_gpu_power(&self, power: &GpuPowerData) -> BiosResult<()> {
         BiosSession::set_gpu_power(self, power)
+    }
+
+    fn set_gpu_power_with_interval(
+        &self,
+        power: &GpuPowerData,
+        interval: Duration,
+    ) -> BiosResult<()> {
+        BiosSession::set_gpu_power_with_interval(self, power, interval)
     }
 
     fn get_gpu_mode(&self) -> BiosResult<GpuMode> {
@@ -971,6 +1033,34 @@ impl BiosClient for BiosSession {
 
 // ---------------- COM Variant / SafeArray Helpers ----------------
 
+struct VariantGuard(VARIANT);
+
+impl VariantGuard {
+    fn new(var: VARIANT) -> Self {
+        Self(var)
+    }
+
+    fn init() -> Self {
+        Self(unsafe { VariantInit() })
+    }
+
+    fn as_ref(&self) -> &VARIANT {
+        &self.0
+    }
+
+    fn as_mut(&mut self) -> &mut VARIANT {
+        &mut self.0
+    }
+}
+
+impl Drop for VariantGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = VariantClear(&mut self.0);
+        }
+    }
+}
+
 unsafe fn create_u32_variant(val: u32) -> VARIANT {
     let mut var = unsafe { VariantInit() };
     unsafe {
@@ -981,15 +1071,15 @@ unsafe fn create_u32_variant(val: u32) -> VARIANT {
     var
 }
 
-unsafe fn create_object_variant(obj: &IWbemClassObject) -> VARIANT {
+unsafe fn create_object_variant(obj: &IWbemClassObject) -> BiosResult<VARIANT> {
+    let unk: windows::core::IUnknown = obj.cast().map_err(BiosError::WmiQuery)?;
     let mut var = unsafe { VariantInit() };
     unsafe {
         let anon = &mut *var.Anonymous.Anonymous;
         anon.vt = VT_UNKNOWN;
-        let unk: windows::core::IUnknown = obj.cast().unwrap();
         anon.Anonymous.punkVal = std::mem::ManuallyDrop::new(Some(unk));
     }
-    var
+    Ok(var)
 }
 
 unsafe fn create_byte_array_variant(bytes: &[u8]) -> BiosResult<VARIANT> {
@@ -1400,5 +1490,72 @@ mod tests {
         });
         let s_legacy = BiosSession::with_transport(Box::new(t_legacy), "8BA2", MockClock::new());
         assert!(matches!(s_legacy.get_gpu_mode(), Err(BiosError::ClientException)));
+    }
+
+    #[test]
+    fn test_per_key_rgb_excluded_from_backlight_and_color_support() {
+        let (transport, calls) = MockTransport::new(|call| match (call.cmd, call.cmd_type) {
+            (0x20008, 0x2B) => Ok((0, vec![KbdType::PerKeyRgb as u8, 0, 0, 0])),
+            (0x20009, 0x01) => Ok((0, vec![1, 0, 0, 0])),
+            (0x20009, 0x02) => {
+                let tbl = ColorTable {
+                    zone_count: 3,
+                    ..Default::default()
+                };
+                Ok((0, tbl.to_bytes().to_vec()))
+            }
+            _ => Ok((0, vec![])),
+        });
+        let session = BiosSession::with_transport(Box::new(transport), "8BCD", MockClock::new());
+        assert!(!session.has_backlight().unwrap());
+        assert!(!session.has_kbd_color_support().unwrap());
+        // Must never query ColorTable (0x02) on PerKeyRgb keyboards
+        assert!(!calls.lock().unwrap().iter().any(|c| c.cmd_type == 0x02));
+    }
+
+    #[test]
+    fn test_set_gpu_power_with_custom_interval_and_zero_interval() {
+        let (transport, calls) = MockTransport::new(|call| match call.cmd_type {
+            0x21 => Ok((0, vec![0, 0, 1, 85])),
+            0x22 => Ok((0, vec![])),
+            _ => Ok((0, vec![])),
+        });
+        let clock = MockClock::new();
+        let session = BiosSession::with_transport(Box::new(transport), "8BA2", clock.clone());
+
+        let power = GpuPowerData::from_level(GpuPowerLevel::Maximum);
+        session
+            .set_gpu_power_with_interval(&power, Duration::from_millis(350))
+            .unwrap();
+        assert_eq!(
+            clock.sleeps.lock().unwrap().as_slice(),
+            &[Duration::from_millis(350)]
+        );
+
+        // Zero interval skips sleep while still issuing the double-write
+        let calls_before = calls.lock().unwrap().len();
+        session
+            .set_gpu_power_with_interval(&power, Duration::ZERO)
+            .unwrap();
+        assert_eq!(clock.sleeps.lock().unwrap().len(), 1);
+        assert_eq!(calls.lock().unwrap().len(), calls_before + 3);
+    }
+
+    #[test]
+    fn test_soft_fail_rc_nonzero_guards_ignore_garbage_payloads() {
+        let (transport, _) = MockTransport::new(|_| Ok((4, vec![0xFF; 128])));
+        let session = BiosSession::with_transport(Box::new(transport), "8BCD", MockClock::new());
+
+        assert_eq!(session.get_adapter().unwrap(), AdapterStatus::NotSupported);
+        assert_eq!(session.get_born_date().unwrap(), "");
+        assert_eq!(session.get_fan_count().unwrap(), 2);
+        assert_eq!(session.get_fan_type().unwrap(), 0);
+        assert_eq!(session.get_fan_level().unwrap(), (0, 0));
+        assert_eq!(session.get_temperature().unwrap(), 0);
+        assert_eq!(session.get_kbd_type().unwrap(), KbdType::Standard);
+        assert_eq!(session.get_system_data().unwrap(), SystemData::default());
+        assert_eq!(session.has_overclock().unwrap(), 0);
+        assert_eq!(session.has_memory_overclock().unwrap(), 0);
+        assert_eq!(session.has_undervolt_bios().unwrap(), 0);
     }
 }

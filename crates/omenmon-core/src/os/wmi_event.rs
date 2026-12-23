@@ -17,11 +17,12 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Rpc::{RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE};
 use windows::Win32::System::Variant::{
-    VariantClear, VariantInit, VARIANT, VT_I4, VT_UI4,
+    VariantClear, VariantInit, VARIANT, VT_BSTR, VT_I4, VT_UI4,
 };
 use windows::Win32::System::Wmi::{
     IEnumWbemClassObject, IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator,
-    WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_S_TIMEDOUT,
+    WBEM_E_NOT_FOUND, WBEM_FLAG_CREATE_OR_UPDATE, WBEM_FLAG_FORWARD_ONLY,
+    WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_GENERIC_FLAG_TYPE, WBEM_INFINITE, WBEM_S_TIMEDOUT,
 };
 
 /// WMI namespace for HP Omen Key (`hpqBEvnt`) events.
@@ -134,11 +135,354 @@ impl PermanentSubscriptionSpec {
             ),
         })
     }
+
+    /// Extracts the executable path from `command_line_template` (the leading path before
+    /// `" /run /tn "`), matching `CommandLineEventConsumer.ExecutablePath`.
+    pub fn executable_path(&self) -> String {
+        if let Some((exe, _)) = self.command_line_template.split_once(" /run /tn ") {
+            exe.trim().trim_matches('"').to_string()
+        } else {
+            self.command_line_template
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_matches('"')
+                .to_string()
+        }
+    }
 }
 
 /// Doubles backslashes inside a WQL literal string (matching C# `Hw.TaskSet`).
 pub fn escape_wql_backslashes(raw: &str) -> String {
     raw.replace('\\', "\\\\")
+}
+
+/// Escapes backslashes and quotes for embedding inside WMI object path string literals.
+pub fn escape_wmi_path_string(raw: &str) -> String {
+    raw.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\'', "\\'")
+}
+
+/// Formats the canonical `__EventFilter` WMI relative path inside `root\subscription`.
+pub fn format_filter_relpath(filter_name: &str) -> String {
+    format!(
+        r#"__EventFilter.Name="{}""#,
+        escape_wmi_path_string(filter_name)
+    )
+}
+
+/// Formats the canonical `CommandLineEventConsumer` WMI relative path inside `root\subscription`.
+pub fn format_consumer_relpath(consumer_name: &str) -> String {
+    format!(
+        r#"CommandLineEventConsumer.Name="{}""#,
+        escape_wmi_path_string(consumer_name)
+    )
+}
+
+/// Formats the `REFERENCES OF` WQL query used to locate `__FilterToConsumerBinding` instances
+/// bound to `filter_name` (matching C# `Library/WmiEvent.cs::DeleteBinding`).
+pub fn format_binding_references_query(filter_name: &str) -> String {
+    format!(
+        "REFERENCES OF {{__EventFilter.Name='{}'}} WHERE ResultClass = __FilterToConsumerBinding",
+        escape_wmi_path_string(filter_name)
+    )
+}
+
+/// Mockable backend for managing permanent WMI event subscriptions in `root\subscription`
+/// (`__EventFilter`, `CommandLineEventConsumer`, and `__FilterToConsumerBinding`),
+/// matching C# `Library/WmiEvent.cs` and `Library/Hw.cs::TaskSet`.
+pub trait WmiSubscriptionBackend: Send + Sync {
+    /// Creates or updates the `__EventFilter`, `CommandLineEventConsumer`, and
+    /// `__FilterToConsumerBinding` for `spec` inside `root\subscription`.
+    fn install_subscription(&self, spec: &PermanentSubscriptionSpec) -> Result<()>;
+
+    /// Deletes the `__FilterToConsumerBinding`, `CommandLineEventConsumer`, and
+    /// `__EventFilter` for `spec` inside `root\subscription` (idempotent if absent).
+    fn remove_subscription(&self, spec: &PermanentSubscriptionSpec) -> Result<()>;
+
+    /// Returns `true` when filter, consumer, and binding all exist in `root\subscription`.
+    fn has_subscription(&self, spec: &PermanentSubscriptionSpec) -> Result<bool>;
+}
+
+/// Concrete Win32 WMI permanent subscription backend operating on `root\subscription`.
+///
+/// Connects on demand during each operation so constructing a `Win32TaskScheduler`
+/// does not fail on unprivileged startup when no subscription write is requested.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Win32WmiSubscriptionBackend;
+
+impl Win32WmiSubscriptionBackend {
+    pub const fn new() -> Self {
+        Self
+    }
+
+    fn connect_subscription_services() -> Result<IWbemServices> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+
+            let locator: IWbemLocator =
+                CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)
+                    .map_err(BiosError::ComInit)?;
+
+            let ns = BSTR::from(WMI_NS_SUBSCRIPTION);
+            let empty = BSTR::new();
+            let services = locator
+                .ConnectServer(&ns, &empty, &empty, &empty, 0, &empty, None)
+                .map_err(|e| BiosError::WmiConnect(WMI_NS_SUBSCRIPTION.to_string(), e))?;
+
+            let _ = CoSetProxyBlanket(
+                &services,
+                RPC_C_AUTHN_WINNT,
+                RPC_C_AUTHZ_NONE,
+                None,
+                RPC_C_AUTHN_LEVEL_CALL,
+                RPC_C_IMP_LEVEL_IMPERSONATE,
+                None,
+                EOLE_AUTHENTICATION_CAPABILITIES(0),
+            );
+
+            Ok(services)
+        }
+    }
+
+    fn remove_with_services(
+        services: &IWbemServices,
+        spec: &PermanentSubscriptionSpec,
+    ) -> Result<()> {
+        unsafe {
+            // 1. Delete bindings first (WMI requires removing binding before filter/consumer).
+            let refs_query = format_binding_references_query(&spec.filter_name);
+            let lang = BSTR::from("WQL");
+            let wql = BSTR::from(refs_query.as_str());
+            if let Ok(enumerator) = services.ExecQuery(
+                &lang,
+                &wql,
+                WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+                None,
+            ) {
+                loop {
+                    let mut objs = [None; 1];
+                    let mut count = 0u32;
+                    let hr = enumerator.Next(WBEM_INFINITE, &mut objs, &mut count);
+                    if hr.is_err() || count == 0 {
+                        break;
+                    }
+                    if let Some(obj) = objs[0].as_ref()
+                        && let Some(relpath) = get_bstr_property(obj, "__RELPATH")
+                    {
+                        delete_instance_ignore_not_found(services, &relpath)?;
+                    }
+                }
+            }
+
+            // 2. Delete consumer and filter (idempotent if already absent).
+            let consumer_path = format_consumer_relpath(&spec.consumer_name);
+            delete_instance_ignore_not_found(services, &consumer_path)?;
+
+            let filter_path = format_filter_relpath(&spec.filter_name);
+            delete_instance_ignore_not_found(services, &filter_path)?;
+
+            Ok(())
+        }
+    }
+}
+
+impl WmiSubscriptionBackend for Win32WmiSubscriptionBackend {
+    fn install_subscription(&self, spec: &PermanentSubscriptionSpec) -> Result<()> {
+        let services = Self::connect_subscription_services()?;
+        // Remove stale objects first for clean idempotent re-registration.
+        let _ = Self::remove_with_services(&services, spec);
+
+        unsafe {
+            // 1. Create __EventFilter
+            let filter_inst = spawn_wmi_instance(&services, "__EventFilter")?;
+            put_bstr_property(&filter_inst, "Name", &spec.filter_name)?;
+            put_bstr_property(&filter_inst, "EventNamespace", &spec.event_namespace)?;
+            put_bstr_property(&filter_inst, "QueryLanguage", "WQL")?;
+            put_bstr_property(&filter_inst, "Query", &spec.query)?;
+            services
+                .PutInstance(&filter_inst, WBEM_GENERIC_FLAG_TYPE(WBEM_FLAG_CREATE_OR_UPDATE.0), None, None)
+                .map_err(|e| {
+                    OmenError::Wmi(format!(
+                        "PutInstance(__EventFilter '{}') failed: {}",
+                        spec.filter_name, e
+                    ))
+                })?;
+
+            // 2. Create CommandLineEventConsumer
+            let consumer_inst = spawn_wmi_instance(&services, "CommandLineEventConsumer")?;
+            put_bstr_property(&consumer_inst, "Name", &spec.consumer_name)?;
+            let exe_path = spec.executable_path();
+            if !exe_path.is_empty() {
+                put_bstr_property(&consumer_inst, "ExecutablePath", &exe_path)?;
+            }
+            put_bstr_property(
+                &consumer_inst,
+                "CommandLineTemplate",
+                &spec.command_line_template,
+            )?;
+            services
+                .PutInstance(&consumer_inst, WBEM_GENERIC_FLAG_TYPE(WBEM_FLAG_CREATE_OR_UPDATE.0), None, None)
+                .map_err(|e| {
+                    OmenError::Wmi(format!(
+                        "PutInstance(CommandLineEventConsumer '{}') failed: {}",
+                        spec.consumer_name, e
+                    ))
+                })?;
+
+            // 3. Create __FilterToConsumerBinding
+            let binding_inst = spawn_wmi_instance(&services, "__FilterToConsumerBinding")?;
+            let filter_ref = format_filter_relpath(&spec.filter_name);
+            let consumer_ref = format_consumer_relpath(&spec.consumer_name);
+            put_bstr_property(&binding_inst, "Filter", &filter_ref)?;
+            put_bstr_property(&binding_inst, "Consumer", &consumer_ref)?;
+            services
+                .PutInstance(&binding_inst, WBEM_GENERIC_FLAG_TYPE(WBEM_FLAG_CREATE_OR_UPDATE.0), None, None)
+                .map_err(|e| {
+                    OmenError::Wmi(format!(
+                        "PutInstance(__FilterToConsumerBinding '{}') failed: {}",
+                        spec.filter_name, e
+                    ))
+                })?;
+        }
+
+        Ok(())
+    }
+
+    fn remove_subscription(&self, spec: &PermanentSubscriptionSpec) -> Result<()> {
+        let services = Self::connect_subscription_services()?;
+        Self::remove_with_services(&services, spec)
+    }
+
+    fn has_subscription(&self, spec: &PermanentSubscriptionSpec) -> Result<bool> {
+        let services = Self::connect_subscription_services()?;
+        unsafe {
+            let filter_path = format_filter_relpath(&spec.filter_name);
+            if !wmi_object_exists(&services, &filter_path) {
+                return Ok(false);
+            }
+            let consumer_path = format_consumer_relpath(&spec.consumer_name);
+            if !wmi_object_exists(&services, &consumer_path) {
+                return Ok(false);
+            }
+
+            let refs_query = format_binding_references_query(&spec.filter_name);
+            let lang = BSTR::from("WQL");
+            let wql = BSTR::from(refs_query.as_str());
+            let Ok(enumerator) = services.ExecQuery(
+                &lang,
+                &wql,
+                WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+                None,
+            ) else {
+                return Ok(false);
+            };
+            let mut objs = [None; 1];
+            let mut count = 0u32;
+            let hr = enumerator.Next(WBEM_INFINITE, &mut objs, &mut count);
+            Ok(hr.is_ok() && count > 0)
+        }
+    }
+}
+
+struct VariantGuard(VARIANT);
+
+impl VariantGuard {
+    fn init() -> Self {
+        Self(unsafe { VariantInit() })
+    }
+
+    fn from_bstr(val: &str) -> Self {
+        let mut var = unsafe { VariantInit() };
+        unsafe {
+            let anon = &mut *var.Anonymous.Anonymous;
+            anon.vt = VT_BSTR;
+            anon.Anonymous.bstrVal = std::mem::ManuallyDrop::new(BSTR::from(val));
+        }
+        Self(var)
+    }
+}
+
+impl Drop for VariantGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = VariantClear(&mut self.0);
+        }
+    }
+}
+
+unsafe fn spawn_wmi_instance(
+    services: &IWbemServices,
+    class_name: &str,
+) -> Result<IWbemClassObject> {
+    unsafe {
+        let bstr = BSTR::from(class_name);
+        let mut class_obj: Option<IWbemClassObject> = None;
+        services
+            .GetObject(
+                &bstr,
+                WBEM_GENERIC_FLAG_TYPE(0),
+                None,
+                Some(&mut class_obj),
+                None,
+            )
+            .map_err(|e| OmenError::Wmi(format!("GetObject({}) failed: {}", class_name, e)))?;
+        let class_obj =
+            class_obj.ok_or_else(|| OmenError::Wmi(format!("WMI class {} not found", class_name)))?;
+        class_obj
+            .SpawnInstance(0)
+            .map_err(|e| OmenError::Wmi(format!("SpawnInstance({}) failed: {}", class_name, e)))
+    }
+}
+
+unsafe fn put_bstr_property(obj: &IWbemClassObject, name: &str, value: &str) -> Result<()> {
+    unsafe {
+        let prop = BSTR::from(name);
+        let var = VariantGuard::from_bstr(value);
+        obj.Put(&prop, 0, &var.0, 0)
+            .map_err(|e| OmenError::Wmi(format!("Failed to set WMI property '{}': {}", name, e)))
+    }
+}
+
+unsafe fn get_bstr_property(obj: &IWbemClassObject, name: &str) -> Option<String> {
+    unsafe {
+        let prop = BSTR::from(name);
+        let mut var = VariantGuard::init();
+        let mut out = None;
+        if obj.Get(&prop, 0, &mut var.0, None, None).is_ok() {
+            let raw = &*var.0.Anonymous.Anonymous;
+            if raw.vt == VT_BSTR {
+                out = Some(raw.Anonymous.bstrVal.to_string());
+            }
+        }
+        out
+    }
+}
+
+unsafe fn wmi_object_exists(services: &IWbemServices, relpath: &str) -> bool {
+    unsafe {
+        let bstr = BSTR::from(relpath);
+        let mut obj: Option<IWbemClassObject> = None;
+        services
+            .GetObject(&bstr, WBEM_GENERIC_FLAG_TYPE(0), None, Some(&mut obj), None)
+            .is_ok()
+            && obj.is_some()
+    }
+}
+
+unsafe fn delete_instance_ignore_not_found(services: &IWbemServices, relpath: &str) -> Result<()> {
+    unsafe {
+        let bstr = BSTR::from(relpath);
+        match services.DeleteInstance(&bstr, WBEM_GENERIC_FLAG_TYPE(0), None, None) {
+            Ok(()) => Ok(()),
+            Err(err) if err.code().0 == WBEM_E_NOT_FOUND.0 => Ok(()),
+            Err(err) => Err(OmenError::Wmi(format!(
+                "DeleteInstance('{}') failed: {}",
+                relpath, err
+            ))),
+        }
+    }
 }
 
 /// Reads the current NVIDIA Advanced Optimus `InternalMuxState` from the Registry.
@@ -529,6 +873,22 @@ mod tests {
         assert_eq!(
             escape_wql_backslashes(r"SYSTEM\CurrentControlSet"),
             r"SYSTEM\\CurrentControlSet"
+        );
+        assert_eq!(
+            key_spec.executable_path(),
+            r"C:\Windows\System32\schtasks.exe"
+        );
+        assert_eq!(
+            format_filter_relpath("OmenMonKeyFilter"),
+            r#"__EventFilter.Name="OmenMonKeyFilter""#
+        );
+        assert_eq!(
+            format_consumer_relpath("OmenMonKeyConsumer"),
+            r#"CommandLineEventConsumer.Name="OmenMonKeyConsumer""#
+        );
+        assert_eq!(
+            format_binding_references_query("OmenMonKeyFilter"),
+            "REFERENCES OF {__EventFilter.Name='OmenMonKeyFilter'} WHERE ResultClass = __FilterToConsumerBinding"
         );
     }
 }

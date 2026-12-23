@@ -3,8 +3,11 @@ use crate::error::{OmenError, Result};
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, LPARAM, WPARAM};
+use windows::core::{s, w, PCWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, FreeLibrary, GetLastError, SetLastError, ERROR_NOT_ALL_ASSIGNED, HANDLE, HMODULE,
+    LPARAM, LUID, WIN32_ERROR, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
     ChangeDisplaySettingsExW, EnumDisplaySettingsW, CDS_TEST, CDS_UPDATEREGISTRY, DEVMODEW,
     DISP_CHANGE, DISP_CHANGE_BADDUALVIEW, DISP_CHANGE_BADFLAGS, DISP_CHANGE_BADMODE,
@@ -13,10 +16,17 @@ use windows::Win32::Graphics::Gdi::{
     ENUM_DISPLAY_SETTINGS_MODE,
 };
 use windows::Win32::Security::{
-    GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    AdjustTokenPrivileges, GetTokenInformation, LookupPrivilegeValueW, TokenElevation,
+    LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION,
+    TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Power::{
     SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
+};
+use windows::Win32::System::Shutdown::{
+    ExitWindowsEx, EWX_FORCEIFHUNG, EWX_REBOOT, SHTDN_REASON_FLAG_PLANNED,
+    SHTDN_REASON_MAJOR_HARDWARE, SHTDN_REASON_MINOR_RECONFIG,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
@@ -77,6 +87,20 @@ pub trait DisplayController: Send + Sync {
             .ok_or_else(|| OmenError::Platform("No valid target refresh rate available".into()))?;
         self.set_refresh_rate(target)?;
         Ok(target)
+    }
+
+    /// Re-applies Windows Color System (WCS) calibration management state (`mscms.dll`)
+    /// to restore ICC/color profiles after NVIDIA Advanced Optimus / MUX switches.
+    fn reload_color_settings(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Requests a planned Windows system reboot (`SeShutdownPrivilege` + `ExitWindowsEx`),
+    /// e.g. after switching GPU MUX mode in BIOS NVRAM.
+    fn restart_system(&self) -> Result<()> {
+        Err(OmenError::Platform(
+            "restart_system is not supported by this DisplayController".into(),
+        ))
     }
 }
 
@@ -270,6 +294,21 @@ impl DisplayController for Win32DisplayController {
         }
         Ok(())
     }
+
+    fn reload_color_settings(&self) -> Result<()> {
+        reload_color_settings()
+    }
+
+    fn restart_system(&self) -> Result<()> {
+        restart_system()
+    }
+}
+
+/// Evaluates whether a `SetThreadExecutionState` call succeeded per the Win32 contract:
+/// returning `0` is only a failure when `GetLastError()` (cleared immediately beforehand)
+/// is non-zero; otherwise `0` simply means the thread's previous execution state was `0`.
+pub(crate) const fn execution_state_call_succeeded(prev_flags: u32, last_error: u32) -> bool {
+    !(prev_flags == 0 && last_error != 0)
 }
 
 struct KeepAwakeResetGuard {
@@ -290,8 +329,12 @@ impl Drop for KeepAwakeResetGuard {
 fn run_display_off_keep_awake() {
     let mut guard = KeepAwakeResetGuard { held: false };
     unsafe {
+        // Clear last-error first so a legitimate previous state of 0 is never misclassified
+        // as failure (matching C# Library/Os.cs::SetDisplayOff and guards/mod.rs).
+        SetLastError(WIN32_ERROR(0));
         let prev = SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
-        if prev.0 != 0 {
+        let last_err = GetLastError().0;
+        if execution_state_call_succeeded(prev.0, last_err) {
             guard.held = true;
         }
     }
@@ -311,6 +354,122 @@ fn run_display_off_keep_awake() {
     while unsafe { GetLastInputInfo(&mut info) }.as_bool() && info.dwTime == baseline {
         std::thread::sleep(Duration::from_secs(1));
     }
+}
+
+struct LibraryGuard(HMODULE);
+
+impl Drop for LibraryGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = FreeLibrary(self.0);
+            }
+        }
+    }
+}
+
+struct HandleGuard(HANDLE);
+
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && !self.0.0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+type WcsSetCalibrationManagementStateFn = unsafe extern "system" fn(i32) -> i32;
+
+/// Re-applies Windows Color System (WCS) calibration management state via `mscms.dll`
+/// (`WcsSetCalibrationManagementState(false)` followed by `WcsSetCalibrationManagementState(true)`),
+/// matching C# `External/ColorMgmt.cs` + `Library/Os.cs::ReloadColorSettings`.
+pub fn reload_color_settings() -> Result<()> {
+    unsafe {
+        let module = LoadLibraryW(w!("mscms.dll")).map_err(|e| {
+            OmenError::Platform(format!("Failed to load mscms.dll for color reload: {}", e))
+        })?;
+        let _lib_guard = LibraryGuard(module);
+
+        let sym = GetProcAddress(module, s!("WcsSetCalibrationManagementState")).ok_or_else(
+            || {
+                OmenError::Platform(
+                    "WcsSetCalibrationManagementState export not found in mscms.dll".into(),
+                )
+            },
+        )?;
+        let wcs_set: WcsSetCalibrationManagementStateFn = std::mem::transmute(sym);
+
+        // Toggle calibration management off then back on to force Windows to reapply active ICC profile.
+        let _ = wcs_set(0);
+        let ok = wcs_set(1);
+        if ok == 0 {
+            return Err(OmenError::Platform(format!(
+                "WcsSetCalibrationManagementState(true) failed (win32=0x{:08X})",
+                GetLastError().0
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn enable_token_privilege(privilege_name: PCWSTR) -> Result<()> {
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        )
+        .map_err(|e| {
+            OmenError::Platform(format!("OpenProcessToken failed for privilege adjustment: {}", e))
+        })?;
+        let _token_guard = HandleGuard(token);
+
+        let mut luid = LUID::default();
+        LookupPrivilegeValueW(PCWSTR::null(), privilege_name, &mut luid).map_err(|e| {
+            OmenError::Platform(format!("LookupPrivilegeValueW failed: {}", e))
+        })?;
+
+        let tp = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+
+        SetLastError(WIN32_ERROR(0));
+        AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None).map_err(|e| {
+            OmenError::Platform(format!("AdjustTokenPrivileges failed: {}", e))
+        })?;
+
+        if GetLastError() == ERROR_NOT_ALL_ASSIGNED {
+            return Err(OmenError::Platform(
+                "Process token does not hold SeShutdownPrivilege".into(),
+            ));
+        }
+
+        Ok(())
+    }
+}
+
+/// Initiates a planned Windows system reboot (`SeShutdownPrivilege` +
+/// `ExitWindowsEx(EWX_REBOOT | EWX_FORCEIFHUNG, SHTDN_REASON_MAJOR_HARDWARE | SHTDN_REASON_MINOR_RECONFIG | SHTDN_REASON_FLAG_PLANNED)`),
+/// matching C# `Library/Os.cs::RestartSystem`.
+pub fn restart_system() -> Result<()> {
+    enable_token_privilege(w!("SeShutdownPrivilege"))?;
+    unsafe {
+        ExitWindowsEx(
+            EWX_REBOOT | EWX_FORCEIFHUNG,
+            SHTDN_REASON_MAJOR_HARDWARE
+                | SHTDN_REASON_MINOR_RECONFIG
+                | SHTDN_REASON_FLAG_PLANNED,
+        )
+        .map_err(|e| OmenError::Platform(format!("ExitWindowsEx(EWX_REBOOT) failed: {}", e)))?;
+    }
+    Ok(())
 }
 
 fn describe_disp_change(code: DISP_CHANGE) -> &'static str {
@@ -441,5 +600,27 @@ mod tests {
     fn test_is_process_elevated_executes_safely() {
         // Purely verifies Win32 token query does not panic or leak handles.
         let _elevated: bool = is_process_elevated();
+    }
+
+    #[test]
+    fn test_execution_state_call_succeeded_handles_zero_previous_state() {
+        // First-call success: previous state was 0 and GetLastError() == 0
+        assert!(execution_state_call_succeeded(0, 0));
+        // Normal success: non-zero previous state
+        assert!(execution_state_call_succeeded(0x8000_0000, 0));
+        assert!(execution_state_call_succeeded(0x8000_0001, 5));
+        // Real Win32 failure: previous state 0 AND non-zero GetLastError()
+        assert!(!execution_state_call_succeeded(0, 5));
+        assert!(!execution_state_call_succeeded(0, 87));
+    }
+
+    #[test]
+    fn test_display_controller_default_reload_color_and_restart_methods() {
+        let mock = Arc::new(MockDisplay::new(vec![60, 165], 60));
+        let ctrl: Arc<dyn DisplayController> = mock;
+        // Default reload_color_settings succeeds as safe no-op on mocks
+        assert!(ctrl.reload_color_settings().is_ok());
+        // Default restart_system returns explicit unsupported error on mocks (never silently pretends to reboot)
+        assert!(ctrl.restart_system().is_err());
     }
 }

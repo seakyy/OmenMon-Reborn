@@ -101,6 +101,9 @@ pub enum EcError {
     #[error("EC write failed on register 0x{0:02X}: {1}")]
     WriteFailed(u8, String),
 
+    #[error("Invalid EC register 0x{0:02X}: {1}")]
+    InvalidRegister(u8, String),
+
     #[error("Embedded Controller is not initialized")]
     NotInitialized,
 }

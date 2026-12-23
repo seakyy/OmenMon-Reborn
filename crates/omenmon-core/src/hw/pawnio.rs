@@ -164,6 +164,7 @@ impl PawnIoDriver {
             );
 
             if hr == 0 {
+                validate_execute_return_size(fn_name, out_array.len(), return_size)?;
                 Ok(())
             } else {
                 Err(EcError::ExecuteFailed(format!(
@@ -268,12 +269,31 @@ fn read_registry_install_dir() -> Option<String> {
 
             let _ = RegCloseKey(hkey);
 
-            if query_res.is_ok() && buf_size >= 2 {
+            if query_res.is_ok() && buf_size >= 2 && is_supported_reg_string_type(val_type.0) {
                 return decode_reg_sz_utf16(&buf, buf_size);
             }
         }
     }
     None
+}
+
+fn validate_execute_return_size(
+    fn_name: &str,
+    expected_out_len: usize,
+    return_size: usize,
+) -> EcResult<()> {
+    if expected_out_len > 0 && return_size < expected_out_len {
+        return Err(EcError::ExecuteFailed(format!(
+            "{} returned {} elements, expected at least {}",
+            fn_name, return_size, expected_out_len
+        )));
+    }
+    Ok(())
+}
+
+fn is_supported_reg_string_type(raw_type: u32) -> bool {
+    use windows::Win32::System::Registry::{REG_EXPAND_SZ, REG_SZ};
+    raw_type == REG_SZ.0 || raw_type == REG_EXPAND_SZ.0
 }
 
 fn decode_reg_sz_utf16(buf: &[u16], buf_size: u32) -> Option<String> {
@@ -333,5 +353,26 @@ mod tests {
 
         let only_nuls = [0u16, 0u16];
         assert_eq!(decode_reg_sz_utf16(&only_nuls, 4), None);
+    }
+
+    #[test]
+    fn test_validate_execute_return_size_and_reg_string_type() {
+        use windows::Win32::System::Registry::{REG_BINARY, REG_DWORD, REG_EXPAND_SZ, REG_SZ};
+
+        // Empty output buffer allows return_size == 0
+        assert!(validate_execute_return_size("ioctl_pio_write", 0, 0).is_ok());
+        // Sufficient return_size succeeds
+        assert!(validate_execute_return_size("ioctl_pio_read", 1, 1).is_ok());
+        assert!(validate_execute_return_size("ioctl_pio_read", 1, 2).is_ok());
+        // Short return_size fails cleanly
+        let err = validate_execute_return_size("ioctl_pio_read", 1, 0).unwrap_err();
+        assert!(matches!(err, EcError::ExecuteFailed(_)));
+        assert!(err.to_string().contains("expected at least 1"));
+
+        // Registry type validation allows REG_SZ and REG_EXPAND_SZ only
+        assert!(is_supported_reg_string_type(REG_SZ.0));
+        assert!(is_supported_reg_string_type(REG_EXPAND_SZ.0));
+        assert!(!is_supported_reg_string_type(REG_DWORD.0));
+        assert!(!is_supported_reg_string_type(REG_BINARY.0));
     }
 }

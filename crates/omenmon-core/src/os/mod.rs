@@ -3,7 +3,10 @@ pub mod single_instance;
 pub mod task_scheduler;
 pub mod wmi_event;
 
-pub use display::{is_process_elevated, DisplayController, Win32DisplayController};
+pub use display::{
+    is_process_elevated, reload_color_settings, restart_system, DisplayController,
+    Win32DisplayController,
+};
 pub use single_instance::{
     RebootOnceLock, SingleInstanceLock, LOCK_NAME_CLI, LOCK_NAME_GUI, LOCK_NAME_MUX,
 };
@@ -12,6 +15,8 @@ pub use task_scheduler::{
     CommandOutput, SchtasksRunner, TaskDefinitionSpec, Win32SchtasksRunner, Win32TaskScheduler,
 };
 pub use wmi_event::{
-    is_omen_key_event, read_nv_mux_state, NvMuxState, PermanentSubscriptionSpec,
-    Win32WmiEventWatcher, WmiEventKind, WmiEventMultiplexer, WmiEventSource,
+    escape_wmi_path_string, format_binding_references_query, format_consumer_relpath,
+    format_filter_relpath, is_omen_key_event, read_nv_mux_state, NvMuxState,
+    PermanentSubscriptionSpec, Win32WmiEventWatcher, Win32WmiSubscriptionBackend, WmiEventKind,
+    WmiEventMultiplexer, WmiEventSource, WmiSubscriptionBackend,
 };

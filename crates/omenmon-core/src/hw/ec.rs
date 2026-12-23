@@ -248,6 +248,13 @@ impl EmbeddedController {
     /// Read a 16-bit little-endian word from two consecutive registers (reg and reg+1)
     /// Features torn-read protection: requires two consecutive identical word reads before trusting the value.
     pub fn read_word(&self, register: u8) -> EcResult<u16> {
+        if register == u8::MAX {
+            return Err(EcError::InvalidRegister(
+                register,
+                "16-bit word read at 0xFF exceeds 256-byte EC address space".into(),
+            ));
+        }
+
         let _local_guard = EC_LOCAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _mutex_guard = self.acquire_lock(self.mutex_timeout_ms)?;
 
@@ -294,12 +301,19 @@ impl EmbeddedController {
 
     /// Write a 16-bit word to two consecutive registers (little-endian) under a single lock acquisition
     pub fn write_word(&self, register: u8, value: u16) -> EcResult<()> {
+        if register == u8::MAX {
+            return Err(EcError::InvalidRegister(
+                register,
+                "16-bit word write at 0xFF exceeds 256-byte EC address space".into(),
+            ));
+        }
+
         let _local_guard = EC_LOCAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _mutex_guard = self.acquire_lock(self.mutex_timeout_ms)?;
 
         let low = (value & 0xFF) as u8;
         let high = ((value >> 8) & 0xFF) as u8;
-        let reg_high = register.wrapping_add(1);
+        let reg_high = register + 1;
 
         self.write_byte_with_retry(register, low)?;
         self.write_byte_with_retry(reg_high, high)?;
@@ -411,8 +425,14 @@ impl EmbeddedController {
     }
 
     fn read_word_internal(&self, register: u8) -> EcResult<u16> {
+        let reg_high = register.checked_add(1).ok_or_else(|| {
+            EcError::InvalidRegister(
+                register,
+                "16-bit word read at 0xFF exceeds 256-byte EC address space".into(),
+            )
+        })?;
         let low = self.read_byte_internal(register)?;
-        let high = self.read_byte_internal(register.wrapping_add(1))?;
+        let high = self.read_byte_internal(reg_high)?;
         Ok((low as u16) | ((high as u16) << 8))
     }
 
@@ -987,5 +1007,39 @@ mod tests {
             ec_timeout.write_byte(0x2E, 0x10),
             Err(EcError::MutexTimeout(123))
         ));
+    }
+
+    #[test]
+    fn test_read_word_and_write_word_reject_0xff_without_wrapping_to_0x00() {
+        let mut init = [0u8; 256];
+        init[0x00] = 0xAA;
+        init[0xFF] = 0x55;
+        let locks = std::sync::Arc::new(AtomicU64::new(0));
+        let ec = EmbeddedController::with_backends(
+            Box::new(MockEcPortIo::new(init)),
+            Box::new(CountingLock {
+                locks: locks.clone(),
+            }),
+        );
+
+        assert!(matches!(
+            ec.read_word(0xFF),
+            Err(EcError::InvalidRegister(0xFF, _))
+        ));
+        assert!(matches!(
+            ec.write_word(0xFF, 0x1234),
+            Err(EcError::InvalidRegister(0xFF, _))
+        ));
+        // Must reject before acquiring any EC lock or writing any byte
+        assert_eq!(locks.load(Ordering::SeqCst), 0);
+        assert!(ec.trace_snapshot().is_empty());
+        // Register 0x00 and 0xFF remain completely untouched
+        assert_eq!(ec.read_byte(0x00).unwrap(), 0xAA);
+        assert_eq!(ec.read_byte(0xFF).unwrap(), 0x55);
+
+        // Boundary 0xFE is valid (reads/writes 0xFE and 0xFF)
+        ec.write_word(0xFE, 0xBEEF).unwrap();
+        assert_eq!(ec.read_word(0xFE).unwrap(), 0xBEEF);
+        assert_eq!(ec.read_byte(0x00).unwrap(), 0xAA);
     }
 }

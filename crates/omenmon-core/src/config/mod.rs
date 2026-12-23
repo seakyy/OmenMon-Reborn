@@ -7,7 +7,142 @@ use crate::hw::bios_types::{FanMode, GpuPowerLevel};
 use crate::hw::preset::PlatformPreset;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Atomically writes `data` to `path` by writing to a sibling temporary file,
+/// flushing to disk, and replacing `path` via `std::fs::rename`.
+pub(crate) fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let parent_dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("omenmon");
+    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent_dir.join(format!(".{}.{}.{}.tmp", file_name, std::process::id(), seq));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(data)?;
+        let _ = file.sync_all();
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+
+    Ok(())
+}
+
+/// Returns the default English localization string for a canonical OmenMon message key.
+pub fn default_message(key: &str) -> Option<&'static str> {
+    match key {
+        // CLI general
+        "CliHeader" => Some("Hardware Monitoring & Control Utility"),
+        "CliHeaderVersion" => Some("Version"),
+        "CliStateOn" => Some("Yes"),
+        "CliStateOff" => Some("No"),
+        "CliTranslated" => Some(""),
+
+        // CLI sections & fields
+        "CliBios" => Some("BIOS"),
+        "CliBiosAdapter" => Some("Smart Power Adapter Status"),
+        "CliBiosAnim" => Some("LED Animation Table"),
+        "CliBiosBacklight" => Some("Keyboard Backlight"),
+        "CliBiosBornDate" => Some("Born-On Date"),
+        "CliBiosColor" => Some("Keyboard Backlight Color Table"),
+        "CliBiosCpuPowerLimit1" => Some("CPU Power Limit 1"),
+        "CliBiosCpuPowerLimit4" => Some("CPU Power Limit 4"),
+        "CliBiosCpuPowerLimitWithGpu" => Some("CPU Power Limit Concurrent with GPU"),
+        "CliBiosFanCount" => Some("Fan Count"),
+        "CliBiosFanMax" => Some("Maximum Fan Speed"),
+        "CliBiosFanMode" => Some("Fan Mode"),
+        "CliBiosFanTable" => Some("Fan Speed Level Table"),
+        "CliBiosFanType" => Some("Fan Type"),
+        "CliBiosGpuMode" => Some("Graphics Mode (Legacy)"),
+        "CliBiosGpuPower" => Some("GPU Power Settings"),
+        "CliBiosHasBacklight" => Some("Keyboard Backlight Support"),
+        "CliBiosHasMemoryOverclock" => Some("Memory Overclocking Support"),
+        "CliBiosHasOverclock" => Some("Overclocking Support"),
+        "CliBiosHasUndervolt" => Some("BIOS Undervolt Support"),
+        "CliBiosIdle" => Some("Idle Mode"),
+        "CliBiosKbdType" => Some("Keyboard Type"),
+        "CliBiosSystem" => Some("System Design Data"),
+        "CliBiosTemp" => Some("Temperature"),
+        "CliBiosThrottling" => Some("Thermal Throttling Status"),
+        "CliBiosXmp" => Some("Memory XMP Profile"),
+        "CliEc" => Some("Embedded Controller"),
+        "CliEcMon" => Some("Embedded Controller Monitor"),
+
+        // GUI / Tray menu & features (including v1.2.0+ additions)
+        "GuiTranslated" => Some(""),
+        "TempUnit" => Some("Temperature Unit (°C / °F)"),
+        "FanImport" => Some("Import Fan Profile..."),
+        "FanExport" => Some("Export Fan Profile..."),
+        "ThermalPanicTitle" => Some("OmenMon: Thermal Panic"),
+        "ThermalPanicEngaged" => Some("Critical temperature reached; forcing maximum fan speed."),
+        "ThermalPanicCleared" => Some("Temperature normalized; releasing maximum fan override."),
+
+        // Error messages
+        "ErrArgUnknown" => Some("Unknown argument"),
+        "ErrBiosCall" => Some("BIOS call failed"),
+        "ErrBiosInit" => Some("Failed to initialize the BIOS controls. Please make sure you have a compatible HP system, and that the ACPI\\PNP0C14 driver is installed."),
+        "ErrBiosNull" => Some("Failed to instantiate the BIOS controls"),
+        "ErrBiosSend" => Some("Failed to make the BIOS call"),
+        "ErrBiosSendCommand" => Some("Command not available"),
+        "ErrBiosSendSize" => Some("Input or output size too small"),
+        "ErrConfigLoad" => Some("Failed to load configuration data"),
+        "ErrConfigSave" => Some("Failed to save configuration data"),
+        "ErrEcInit" => Some("Failed to initialize the embedded controller"),
+        "ErrEcLock" => Some("Failed to acquire embedded controller exclusive lock"),
+        "ErrEcNull" => Some("Failed to instantiate the embedded controller"),
+        "ErrFileSave" => Some("Failed to save the file"),
+        "ErrLocaleNull" => Some("Failed to instantiate the localizable message system"),
+        "ErrLocaleLoad" => Some("Failed to load localizable messages from the external file"),
+        "ErrNotImplemented" => Some("Not implemented"),
+        "ErrProgName" => Some("No such program"),
+        "ErrProgNone" => Some("No programs configured"),
+        "ErrUnexpected" => Some("Exception"),
+        "ErrUnexpectedReally" => Some("No details available"),
+
+        // Program & Units
+        "Prog" => Some("Program"),
+        "ProgAlt" => Some("[Alt]"),
+        "ProgEnd" => Some("Program Ended"),
+        "ProgFans" => Some("Fans"),
+        "ProgLvl" => Some("Lvl"),
+        "ProgT" => Some("T"),
+        "ProgSubMax" => Some("max"),
+        "UnitFrequency" => Some("Hz"),
+        "UnitPercent" => Some("%"),
+        "UnitPower" => Some("W"),
+        "UnitRotationRate" => Some("rpm"),
+        "UnitTemperature" => Some("°C"),
+        _ => None,
+    }
+}
 
 pub const TEMPERATURE_SENSOR_MAX: usize = 9;
 
@@ -52,7 +187,7 @@ pub fn default_temperature_sensors() -> Vec<TemperatureSensorConfig> {
             name: "BIOS".into(),
             source: SensorSource::Bios,
             reg: 0,
-            use_flag: false,
+            use_flag: true,
         },
         TemperatureSensorConfig {
             name: "RTMP".into(),
@@ -475,14 +610,8 @@ impl AppConfig {
     }
 
     pub fn save_to_path(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
         let xml = self.to_xml_string()?;
-        std::fs::write(path, xml)?;
-        Ok(())
+        atomic_write_bytes(path, xml.as_bytes())
     }
 
     pub fn save(&self) -> Result<()> {
@@ -490,6 +619,15 @@ impl AppConfig {
             self.save_to_path(&path)?;
         }
         Ok(())
+    }
+
+    /// Looks up a localized message override from `<Messages><String Key="...">`,
+    /// falling back to the built-in English string, or returning `key` itself if unknown.
+    pub fn message<'a>(&'a self, key: &'a str) -> &'a str {
+        if let Some(val) = self.messages.get(key) {
+            return val.as_str();
+        }
+        default_message(key).unwrap_or(key)
     }
 
     pub fn from_xml_str(xml: &str) -> Result<Self> {
@@ -510,13 +648,7 @@ impl AppConfig {
                 ConfigError::NotFound(format!("Fan program '{}' not found", name))
             })?;
         let xml = xml_schema::serialize_fan_profile_xml(prog)?;
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, xml)?;
-        Ok(())
+        atomic_write_bytes(path, xml.as_bytes())
     }
 
     pub fn import_fan_program(&mut self, path: &Path) -> Result<String> {
@@ -893,5 +1025,61 @@ mod tests {
         migrated.save_to_path(&xml_path).unwrap();
         let reloaded = AppConfig::load_from_path(&xml_path).unwrap();
         assert_eq!(reloaded.bios_heartbeat_interval_ms, 12345);
+    }
+
+    #[test]
+    fn test_atomic_save_replaces_existing_file_without_leaving_temp_files() {
+        let dir = TempDir::new().unwrap();
+        let xml_path = dir.path().join("OmenMon.xml");
+
+        let mut cfg = AppConfig {
+            ac_flicker_hold_ms: 4000,
+            ..Default::default()
+        };
+        cfg.save_to_path(&xml_path).unwrap();
+
+        cfg.ac_flicker_hold_ms = 9500;
+        cfg.save_to_path(&xml_path).unwrap();
+
+        let reloaded = AppConfig::load_from_path(&xml_path).unwrap();
+        assert_eq!(reloaded.ac_flicker_hold_ms, 9500);
+
+        let files: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(files, vec!["OmenMon.xml".to_string()]);
+    }
+
+    #[test]
+    fn test_message_lookup_xml_override_english_fallback_and_unknown_key() {
+        let mut cfg = AppConfig::default();
+        // Built-in English fallback
+        assert_eq!(
+            cfg.message("CliHeader"),
+            "Hardware Monitoring & Control Utility"
+        );
+        assert_eq!(cfg.message("TempUnit"), "Temperature Unit (°C / °F)");
+        assert_eq!(cfg.message("FanImport"), "Import Fan Profile...");
+        assert_eq!(cfg.message("FanExport"), "Export Fan Profile...");
+        assert_eq!(
+            cfg.message("ErrEcLock"),
+            "Failed to acquire embedded controller exclusive lock"
+        );
+
+        // XML <Messages> override wins
+        cfg.messages
+            .insert("TempUnit".into(), "Temperatureinheit (°C / °F)".into());
+        assert_eq!(cfg.message("TempUnit"), "Temperatureinheit (°C / °F)");
+
+        // Unknown key returns key itself
+        assert_eq!(cfg.message("CustomUnknownKey"), "CustomUnknownKey");
+
+        // Code default BIOS sensor matches shipped OmenMon.xml
+        let bios_sensor = default_temperature_sensors()
+            .into_iter()
+            .find(|s| s.name == "BIOS")
+            .expect("BIOS sensor");
+        assert!(bios_sensor.use_flag);
     }
 }

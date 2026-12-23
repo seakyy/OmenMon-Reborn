@@ -63,6 +63,10 @@ impl EcMutex {
             }
             if handle.is_err() || handle.as_ref().map(|h| h.is_invalid()).unwrap_or(true) {
                 // Fallback to local Access_EC if Global namespace is restricted
+                tracing::warn!(
+                    "Failed to open or create Global\\Access_EC mutex ({:?}); falling back to local Access_EC. Cross-process EC synchronization with OMEN Gaming Hub / PawnIO / HWiNFO is unavailable.",
+                    handle.as_ref().err()
+                );
                 handle = CreateMutexW(None, false, w!("Access_EC"));
             }
 

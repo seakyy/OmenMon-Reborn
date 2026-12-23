@@ -323,13 +323,7 @@ impl AutoCalStore {
             gpu: self.gpu,
         };
         let xml = serialize_autocal_xml(&data)?;
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, xml)?;
-        Ok(())
+        crate::config::atomic_write_bytes(path, xml.as_bytes())
     }
 }
 
@@ -785,5 +779,29 @@ mod tests {
         let ok2 = parse_autocal_xml(r#"<?xml version="1.0"?><AutoCalibration ProductId="8BCD" />"#).unwrap();
         assert_eq!(ok2.product_id, "8BCD");
         assert_eq!(ok2.cpu, None);
+    }
+
+    #[test]
+    fn test_autocal_atomic_save_overwrites_without_temp_residue() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(AUTOCAL_FILENAME);
+        let models = load_builtin_models();
+
+        let mut store = AutoCalStore::new();
+        store.cpu = Some(FanOverride::new(0xB0, RpmEncoding::LittleEndian16, 0));
+        store.save_to_path(&path, "8BCD").unwrap();
+
+        store.gpu = Some(FanOverride::new(0xB2, RpmEncoding::LittleEndian16, 0));
+        store.save_to_path(&path, "8BCD").unwrap();
+
+        let mut reloaded = AutoCalStore::new();
+        assert!(reloaded.load_from_path(&path, "8BCD", &models).unwrap());
+        assert_eq!(reloaded, store);
+
+        let files: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(files, vec![AUTOCAL_FILENAME.to_string()]);
     }
 }

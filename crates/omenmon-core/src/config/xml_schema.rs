@@ -1399,7 +1399,12 @@ pub fn serialize_omenmon_xml(cfg: &AppConfig) -> Result<String> {
         el.push_attribute(("Source", sensor.source.as_str()));
         if !sensor.use_flag {
             el.push_attribute(("Use", "false"));
-        } else if sensor.source == SensorSource::Bios {
+        } else if sensor.source == SensorSource::Bios
+            || matches!(
+                sensor.name.to_ascii_uppercase().as_str(),
+                "TNT2" | "TNT3" | "TNT4" | "TNT5"
+            )
+        {
             el.push_attribute(("Use", "true"));
         }
         writer.write_event(Event::Empty(el)).map_err(xml_io_err)?;
@@ -1793,5 +1798,47 @@ mod tests {
 
         let reparsed = parse_omenmon_xml(&serialized).expect("reparse serialized XML");
         assert_eq!(reparsed.bios_heartbeat_interval_ms, 120_000);
+    }
+
+    #[test]
+    fn test_tnt2_through_tnt5_opt_in_and_bios_survive_save_load_roundtrip() {
+        let mut cfg = AppConfig::default();
+        for name in ["TNT2", "TNT3", "TNT4", "TNT5"] {
+            let sensor = cfg
+                .temperature_sensors
+                .iter_mut()
+                .find(|s| s.name == name)
+                .expect(name);
+            assert!(!sensor.use_flag, "{} must start disabled by default", name);
+            sensor.use_flag = true;
+        }
+
+        let serialized = serialize_omenmon_xml(&cfg).expect("serialize XML");
+        for name in ["TNT2", "TNT3", "TNT4", "TNT5"] {
+            assert!(
+                serialized.contains(&format!(
+                    "<Sensor Name=\"{}\" Source=\"EC\" Use=\"true\"/>",
+                    name
+                )),
+                "serialized XML must explicitly emit Use=\"true\" for opted-in {}: {}",
+                name,
+                serialized
+            );
+        }
+        assert!(serialized.contains("<Sensor Name=\"BIOS\" Source=\"BIOS\" Use=\"true\"/>"));
+
+        let reloaded = parse_omenmon_xml(&serialized).expect("reparse XML");
+        for name in ["TNT2", "TNT3", "TNT4", "TNT5", "BIOS"] {
+            let sensor = reloaded
+                .temperature_sensors
+                .iter()
+                .find(|s| s.name == name)
+                .expect(name);
+            assert!(
+                sensor.use_flag,
+                "Opted-in sensor {} must remain enabled after save/load roundtrip",
+                name
+            );
+        }
     }
 }

@@ -1,5 +1,8 @@
 use crate::error::{OmenError, Result};
 use crate::hw::traits::{TaskKind, TaskSchedulerBackend, TaskStatus};
+use crate::os::wmi_event::{
+    PermanentSubscriptionSpec, Win32WmiSubscriptionBackend, WmiSubscriptionBackend,
+};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use std::os::windows::process::CommandExt;
@@ -280,16 +283,20 @@ impl Drop for TempXmlGuard {
 
 /// Concrete Windows Task Scheduler backend implementing `hw::traits::TaskSchedulerBackend`.
 ///
-/// Uses `schtasks.exe` with `CREATE_NO_WINDOW` and a full Task Scheduler 1.2 XML definition.
+/// Uses `schtasks.exe` with `CREATE_NO_WINDOW` and a full Task Scheduler 1.2 XML definition,
+/// and optionally coordinates permanent WMI event subscriptions in `root\subscription` for
+/// `TaskKind::Key` and `TaskKind::Mux` (matching C# `Library/Hw.cs::TaskSet`).
 pub struct Win32TaskScheduler {
     runner: Box<dyn SchtasksRunner>,
     executable_path: PathBuf,
     folder: String,
     temp_dir: Option<PathBuf>,
+    subscription_backend: Option<Box<dyn WmiSubscriptionBackend>>,
 }
 
 impl Win32TaskScheduler {
-    /// Creates a `Win32TaskScheduler` targeting the current executable and root `\` task folder.
+    /// Creates a `Win32TaskScheduler` targeting the current executable, root `\` task folder,
+    /// and live `root\subscription` permanent WMI subscriptions for `Key`/`Mux` tasks.
     pub fn new() -> Result<Self> {
         let exe = std::env::current_exe().map_err(|e| {
             OmenError::Task(format!("Failed to resolve current executable path: {}", e))
@@ -298,7 +305,8 @@ impl Win32TaskScheduler {
             exe,
             DEFAULT_TASK_FOLDER,
             Box::new(Win32SchtasksRunner),
-        ))
+        )
+        .with_subscription_backend(Box::new(Win32WmiSubscriptionBackend::new())))
     }
 
     /// Creates a `Win32TaskScheduler` with explicit executable path, task folder, and command runner.
@@ -312,13 +320,40 @@ impl Win32TaskScheduler {
             executable_path,
             folder: normalize_task_folder(&folder.into()),
             temp_dir: None,
+            subscription_backend: None,
         }
+    }
+
+    /// Attaches a `WmiSubscriptionBackend` used to install/remove permanent `root\subscription`
+    /// bindings for `TaskKind::Key` and `TaskKind::Mux`.
+    pub fn with_subscription_backend(mut self, backend: Box<dyn WmiSubscriptionBackend>) -> Self {
+        self.subscription_backend = Some(backend);
+        self
     }
 
     /// Overrides the temporary directory used to stage Task Scheduler XML files (useful in tests).
     pub fn with_temp_dir(mut self, dir: PathBuf) -> Self {
         self.temp_dir = Some(dir);
         self
+    }
+
+    /// Returns the permanent WMI subscription spec for `TaskKind::Key` / `TaskKind::Mux`
+    /// (`None` for `TaskKind::Gui`, which uses a `<LogonTrigger>` instead).
+    pub fn subscription_spec_for(&self, kind: TaskKind) -> Option<PermanentSubscriptionSpec> {
+        let schtasks = schtasks_executable_path().to_string_lossy().into_owned();
+        PermanentSubscriptionSpec::for_task(kind, &schtasks)
+    }
+
+    /// Queries whether the permanent WMI event subscription for `kind` is installed
+    /// (returns `Ok(false)` for `TaskKind::Gui` or when no subscription backend is configured).
+    pub fn has_wmi_subscription(&self, kind: TaskKind) -> Result<bool> {
+        let (Some(sub), Some(spec)) = (
+            self.subscription_backend.as_deref(),
+            self.subscription_spec_for(kind),
+        ) else {
+            return Ok(false);
+        };
+        sub.has_subscription(&spec)
     }
 
     /// Returns the fully qualified task path (e.g., `\OmenMon`, `\OmenMon Key`, `\OmenMon Mux`).
@@ -377,10 +412,20 @@ impl Win32TaskScheduler {
                 summarize_command_error(&out)
             )));
         }
+
+        if let (Some(sub), Some(spec)) = (
+            self.subscription_backend.as_deref(),
+            self.subscription_spec_for(kind),
+        ) {
+            let _ = sub.remove_subscription(&spec);
+            sub.install_subscription(&spec)?;
+        }
+
         Ok(())
     }
 
-    /// Deletes (`schtasks /Delete /F`) the Windows Scheduled Task for `kind`.
+    /// Deletes (`schtasks /Delete /F`) the Windows Scheduled Task for `kind` and removes any
+    /// associated permanent `root\subscription` WMI binding (`Key` / `Mux`).
     ///
     /// Returns `Ok(())` if the task was deleted or already absent.
     pub fn delete_task(&self, kind: TaskKind) -> Result<()> {
@@ -392,14 +437,22 @@ impl Win32TaskScheduler {
             "/F".to_string(),
         ];
         let out = self.runner.run(&args)?;
-        if out.success || is_task_not_found(&out) {
-            return Ok(());
+        if !out.success && !is_task_not_found(&out) {
+            return Err(OmenError::Task(format!(
+                "Failed to delete scheduled task '{}': {}",
+                tn,
+                summarize_command_error(&out)
+            )));
         }
-        Err(OmenError::Task(format!(
-            "Failed to delete scheduled task '{}': {}",
-            tn,
-            summarize_command_error(&out)
-        )))
+
+        if let (Some(sub), Some(spec)) = (
+            self.subscription_backend.as_deref(),
+            self.subscription_spec_for(kind),
+        ) {
+            sub.remove_subscription(&spec)?;
+        }
+
+        Ok(())
     }
 
     /// Queries (`schtasks /Query /XML`) whether the task exists and whether it is enabled.
@@ -742,5 +795,93 @@ mod tests {
             utf16_bom.extend_from_slice(&u.to_le_bytes());
         }
         assert_eq!(decode_windows_output(&utf16_bom), "<Task />");
+    }
+
+    #[test]
+    fn test_task_scheduler_coordinates_permanent_wmi_subscriptions_for_key_and_mux_only() {
+        struct MockSubBackend {
+            installed: Mutex<HashMap<String, PermanentSubscriptionSpec>>,
+            ops: Mutex<Vec<(&'static str, String)>>,
+        }
+        impl MockSubBackend {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    installed: Mutex::new(HashMap::new()),
+                    ops: Mutex::new(Vec::new()),
+                })
+            }
+        }
+        struct SharedSub(Arc<MockSubBackend>);
+        impl WmiSubscriptionBackend for SharedSub {
+            fn install_subscription(&self, spec: &PermanentSubscriptionSpec) -> Result<()> {
+                self.0
+                    .ops
+                    .lock()
+                    .unwrap()
+                    .push(("install", spec.filter_name.clone()));
+                self.0
+                    .installed
+                    .lock()
+                    .unwrap()
+                    .insert(spec.filter_name.clone(), spec.clone());
+                Ok(())
+            }
+            fn remove_subscription(&self, spec: &PermanentSubscriptionSpec) -> Result<()> {
+                self.0
+                    .ops
+                    .lock()
+                    .unwrap()
+                    .push(("remove", spec.filter_name.clone()));
+                self.0.installed.lock().unwrap().remove(&spec.filter_name);
+                Ok(())
+            }
+            fn has_subscription(&self, spec: &PermanentSubscriptionSpec) -> Result<bool> {
+                Ok(self
+                    .0
+                    .installed
+                    .lock()
+                    .unwrap()
+                    .contains_key(&spec.filter_name))
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let runner = MockSchtasksRunner::new();
+        let sub = MockSubBackend::new();
+        let scheduler = Win32TaskScheduler::with_runner(
+            PathBuf::from(r"C:\OmenMon\OmenMon.exe"),
+            DEFAULT_TASK_FOLDER,
+            Box::new(SharedRunner(runner)),
+        )
+        .with_temp_dir(dir.path().to_path_buf())
+        .with_subscription_backend(Box::new(SharedSub(sub.clone())));
+
+        // Gui uses <LogonTrigger> only — must NEVER touch WMI subscriptions
+        scheduler.set_enabled(TaskKind::Gui, true).unwrap();
+        assert!(!scheduler.has_wmi_subscription(TaskKind::Gui).unwrap());
+        assert!(sub.ops.lock().unwrap().is_empty());
+
+        // Key and Mux register permanent WMI subscriptions in root\subscription
+        scheduler.set_enabled(TaskKind::Key, true).unwrap();
+        scheduler.set_enabled(TaskKind::Mux, true).unwrap();
+        assert!(scheduler.has_wmi_subscription(TaskKind::Key).unwrap());
+        assert!(scheduler.has_wmi_subscription(TaskKind::Mux).unwrap());
+
+        // Disabling Key removes its permanent WMI subscription while keeping Mux intact
+        scheduler.set_enabled(TaskKind::Key, false).unwrap();
+        assert!(!scheduler.has_wmi_subscription(TaskKind::Key).unwrap());
+        assert!(scheduler.has_wmi_subscription(TaskKind::Mux).unwrap());
+
+        let ops = sub.ops.lock().unwrap().clone();
+        assert_eq!(
+            ops,
+            vec![
+                ("remove", "OmenMonKeyFilter".to_string()),
+                ("install", "OmenMonKeyFilter".to_string()),
+                ("remove", "OmenMonMuxFilter".to_string()),
+                ("install", "OmenMonMuxFilter".to_string()),
+                ("remove", "OmenMonKeyFilter".to_string()),
+            ]
+        );
     }
 }
