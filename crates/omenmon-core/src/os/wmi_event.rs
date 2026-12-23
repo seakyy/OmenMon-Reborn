@@ -1,0 +1,534 @@
+use crate::error::{BiosError, OmenError, Result};
+use crate::hw::traits::TaskKind;
+use crate::os::task_scheduler::task_name;
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+use windows::core::{BSTR, PCWSTR};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoSetProxyBlanket, CLSCTX_INPROC_SERVER,
+    COINIT_MULTITHREADED, EOLE_AUTHENTICATION_CAPABILITIES, RPC_C_AUTHN_LEVEL_CALL,
+    RPC_C_IMP_LEVEL_IMPERSONATE,
+};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD,
+};
+use windows::Win32::System::Rpc::{RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE};
+use windows::Win32::System::Variant::{
+    VariantClear, VariantInit, VARIANT, VT_I4, VT_UI4,
+};
+use windows::Win32::System::Wmi::{
+    IEnumWbemClassObject, IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator,
+    WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_S_TIMEDOUT,
+};
+
+/// WMI namespace for HP Omen Key (`hpqBEvnt`) events.
+pub const WMI_NS_OMEN_KEY: &str = r"root\wmi";
+
+/// WMI `hpqBEvnt` event ID for the Omen Key (matching C# `ConfigData.cs`).
+pub const OMEN_KEY_EVENT_ID: u32 = 29;
+
+/// WMI `hpqBEvnt` event data for the Omen Key (matching C# `ConfigData.cs`).
+pub const OMEN_KEY_EVENT_DATA: u32 = 8613;
+
+/// WQL query for Omen Key presses (`hpqBEvnt`).
+pub const WMI_QUERY_OMEN_KEY: &str =
+    "SELECT * FROM hpqBEvnt WHERE eventData = 8613 AND eventId = 29";
+
+/// WMI namespace for Windows Registry value change events.
+pub const WMI_NS_REGISTRY: &str = r"root\default";
+
+/// WMI permanent event subscription namespace (matching C# `Library/WmiEvent.cs`).
+pub const WMI_NS_SUBSCRIPTION: &str = r"root\subscription";
+
+/// Registry path for NVIDIA Advanced Optimus `InternalMuxState` (matching C# `Config.RegMuxKey`).
+pub const REG_MUX_KEY: &str =
+    r"SYSTEM\CurrentControlSet\Services\nvlddmkm\Global\NvHybrid\Persistence\ACE";
+
+/// Registry value name for NVIDIA Advanced Optimus `InternalMuxState`.
+pub const REG_MUX_VALUE: &str = "InternalMuxState";
+
+/// WQL query for `InternalMuxState` registry changes.
+pub const WMI_QUERY_MUX_CHANGE: &str = r#"SELECT * FROM RegistryValueChangeEvent WHERE Hive = 'HKEY_LOCAL_MACHINE' AND KeyPath = 'SYSTEM\\CurrentControlSet\\Services\\nvlddmkm\\Global\\NvHybrid\\Persistence\\ACE' AND ValueName = 'InternalMuxState'"#;
+
+/// NVIDIA Advanced Optimus multiplexer state (matching C# `Hw.NvMuxState`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u32)]
+pub enum NvMuxState {
+    Optimus = 1,
+    Discrete = 2,
+}
+
+impl NvMuxState {
+    pub const fn from_u32(val: u32) -> Option<Self> {
+        match val {
+            1 => Some(Self::Optimus),
+            2 => Some(Self::Discrete),
+            _ => None,
+        }
+    }
+}
+
+/// High-level WMI event emitted by `WmiEventSource`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WmiEventKind {
+    /// HP WMI `hpqBEvnt` (Omen Key press).
+    OmenKey { event_id: u32, event_data: u32 },
+    /// NVIDIA Advanced Optimus `InternalMuxState` registry value change.
+    InternalMuxStateChanged { state: Option<NvMuxState> },
+}
+
+/// Returns `true` if `(event_id, event_data)` matches the HP Omen Key (`29`, `8613`).
+pub const fn is_omen_key_event(event_id: u32, event_data: u32) -> bool {
+    event_id == OMEN_KEY_EVENT_ID && event_data == OMEN_KEY_EVENT_DATA
+}
+
+/// Mockable source of asynchronous Windows WMI events (`hpqBEvnt`, `InternalMuxState`).
+pub trait WmiEventSource: Send + Sync {
+    /// Polls for the next event up to `timeout`. Returns `Ok(None)` on timeout or after `close()`.
+    fn poll_event(&self, timeout: Duration) -> Result<Option<WmiEventKind>>;
+
+    /// Signals the source to stop producing events cleanly.
+    fn close(&self);
+}
+
+/// Permanent WMI subscription specification matching C# `Library/WmiEvent.cs` + `Library/Hw.cs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermanentSubscriptionSpec {
+    pub filter_name: String,
+    pub consumer_name: String,
+    pub event_namespace: String,
+    pub query: String,
+    pub command_line_template: String,
+}
+
+impl PermanentSubscriptionSpec {
+    /// Builds the permanent WMI subscription spec for `TaskKind::Key` or `TaskKind::Mux`.
+    /// Returns `None` for `TaskKind::Gui` (which uses a logon trigger instead of WMI).
+    pub fn for_task(kind: TaskKind, schtasks_path: &str) -> Option<Self> {
+        let suffix = match kind {
+            TaskKind::Gui => return None,
+            TaskKind::Key => "Key",
+            TaskKind::Mux => "Mux",
+        };
+        let (event_namespace, query) = match kind {
+            TaskKind::Key => (WMI_NS_OMEN_KEY.to_string(), WMI_QUERY_OMEN_KEY.to_string()),
+            TaskKind::Mux => (
+                WMI_NS_REGISTRY.to_string(),
+                WMI_QUERY_MUX_CHANGE.to_string(),
+            ),
+            TaskKind::Gui => unreachable!(),
+        };
+
+        Some(Self {
+            filter_name: format!("OmenMon{}Filter", suffix),
+            consumer_name: format!("OmenMon{}Consumer", suffix),
+            event_namespace,
+            query,
+            command_line_template: format!(
+                "{} /run /tn \"{}\"",
+                schtasks_path,
+                task_name(kind)
+            ),
+        })
+    }
+}
+
+/// Doubles backslashes inside a WQL literal string (matching C# `Hw.TaskSet`).
+pub fn escape_wql_backslashes(raw: &str) -> String {
+    raw.replace('\\', "\\\\")
+}
+
+/// Reads the current NVIDIA Advanced Optimus `InternalMuxState` from the Registry.
+///
+/// Returns `None` gracefully on systems without the NVIDIA mux registry key
+/// (matching C# `Hw.NvMuxGetState()`).
+pub fn read_nv_mux_state() -> Option<NvMuxState> {
+    let subkey: Vec<u16> = REG_MUX_KEY
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let value_name: Vec<u16> = REG_MUX_VALUE
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return None;
+        }
+
+        let mut val: u32 = 0;
+        let mut val_size = std::mem::size_of::<u32>() as u32;
+        let mut val_type = REG_DWORD;
+        let res = RegQueryValueExW(
+            hkey,
+            PCWSTR(value_name.as_ptr()),
+            None,
+            Some(&mut val_type),
+            Some(&mut val as *mut u32 as *mut u8),
+            Some(&mut val_size),
+        );
+        let _ = RegCloseKey(hkey);
+
+        if res.is_ok() && val_type == REG_DWORD && val_size == 4 {
+            NvMuxState::from_u32(val)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatcherMode {
+    OmenKey,
+    InternalMuxState,
+}
+
+/// Concrete Win32 WMI notification query watcher using `IWbemServices::ExecNotificationQuery`.
+pub struct Win32WmiEventWatcher {
+    mode: WatcherMode,
+    // Kept alive so the WMI COM proxy backing `enumerator` remains valid.
+    _services: IWbemServices,
+    enumerator: Mutex<IEnumWbemClassObject>,
+    closed: AtomicBool,
+}
+
+unsafe impl Send for Win32WmiEventWatcher {}
+unsafe impl Sync for Win32WmiEventWatcher {}
+
+impl Win32WmiEventWatcher {
+    /// Opens a live WMI notification watcher for the HP Omen Key (`root\wmi`, `hpqBEvnt`).
+    pub fn watch_omen_key() -> Result<Self> {
+        Self::connect(WatcherMode::OmenKey, WMI_NS_OMEN_KEY, WMI_QUERY_OMEN_KEY)
+    }
+
+    /// Opens a live WMI notification watcher for NVIDIA `InternalMuxState` changes (`root\default`).
+    pub fn watch_mux_state() -> Result<Self> {
+        Self::connect(
+            WatcherMode::InternalMuxState,
+            WMI_NS_REGISTRY,
+            WMI_QUERY_MUX_CHANGE,
+        )
+    }
+
+    fn connect(mode: WatcherMode, namespace: &str, wql: &str) -> Result<Self> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+
+            let locator: IWbemLocator =
+                CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)
+                    .map_err(BiosError::ComInit)?;
+
+            let ns = BSTR::from(namespace);
+            let empty = BSTR::new();
+            let services = locator
+                .ConnectServer(&ns, &empty, &empty, &empty, 0, &empty, None)
+                .map_err(|e| BiosError::WmiConnect(namespace.to_string(), e))?;
+
+            let _ = CoSetProxyBlanket(
+                &services,
+                RPC_C_AUTHN_WINNT,
+                RPC_C_AUTHZ_NONE,
+                None,
+                RPC_C_AUTHN_LEVEL_CALL,
+                RPC_C_IMP_LEVEL_IMPERSONATE,
+                None,
+                EOLE_AUTHENTICATION_CAPABILITIES(0),
+            );
+
+            let query_lang = BSTR::from("WQL");
+            let query = BSTR::from(wql);
+            let enumerator = services
+                .ExecNotificationQuery(
+                    &query_lang,
+                    &query,
+                    WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+                    None,
+                )
+                .map_err(|e| {
+                    OmenError::Wmi(format!(
+                        "ExecNotificationQuery failed on '{}': {}",
+                        namespace, e
+                    ))
+                })?;
+
+            Ok(Self {
+                mode,
+                _services: services,
+                enumerator: Mutex::new(enumerator),
+                closed: AtomicBool::new(false),
+            })
+        }
+    }
+}
+
+impl WmiEventSource for Win32WmiEventWatcher {
+    fn poll_event(&self, timeout: Duration) -> Result<Option<WmiEventKind>> {
+        if self.closed.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+
+        let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+        let enum_guard = self.enumerator.lock().unwrap_or_else(|e| e.into_inner());
+        let mut objs = [None; 1];
+        let mut count = 0u32;
+
+        let hr = unsafe { enum_guard.Next(timeout_ms, &mut objs, &mut count) };
+        if hr.0 == WBEM_S_TIMEDOUT.0 || (hr.is_ok() && count == 0) {
+            return Ok(None);
+        }
+        if hr.is_err() {
+            return Err(OmenError::Wmi(format!(
+                "WMI event Next() failed: 0x{:08X}",
+                hr.0 as u32
+            )));
+        }
+
+        let Some(obj) = objs[0].as_ref() else {
+            return Ok(None);
+        };
+
+        match self.mode {
+            WatcherMode::OmenKey => {
+                let event_id = unsafe { get_u32_property(obj, "eventId") }
+                    .unwrap_or(OMEN_KEY_EVENT_ID);
+                let event_data = unsafe { get_u32_property(obj, "eventData") }
+                    .unwrap_or(OMEN_KEY_EVENT_DATA);
+                Ok(Some(WmiEventKind::OmenKey {
+                    event_id,
+                    event_data,
+                }))
+            }
+            WatcherMode::InternalMuxState => {
+                let state = read_nv_mux_state();
+                Ok(Some(WmiEventKind::InternalMuxStateChanged { state }))
+            }
+        }
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+}
+
+unsafe fn get_u32_property(obj: &IWbemClassObject, name: &str) -> Option<u32> {
+    unsafe {
+        let prop = BSTR::from(name);
+        let mut var: VARIANT = VariantInit();
+        let mut out = None;
+        if obj.Get(&prop, 0, &mut var, None, None).is_ok() {
+            let raw = &*var.Anonymous.Anonymous;
+            if raw.vt == VT_UI4 {
+                out = Some(raw.Anonymous.ulVal);
+            } else if raw.vt == VT_I4 {
+                out = Some(raw.Anonymous.lVal as u32);
+            }
+        }
+        let _ = VariantClear(&mut var);
+        out
+    }
+}
+
+/// Spawns one polling worker per `WmiEventSource` and merges events onto a single channel.
+pub struct WmiEventMultiplexer {
+    stop: Arc<AtomicBool>,
+    sources: Vec<Arc<dyn WmiEventSource>>,
+    rx: mpsc::Receiver<WmiEventKind>,
+    handles: Vec<JoinHandle<()>>,
+}
+
+impl WmiEventMultiplexer {
+    /// Starts background polling threads for each supplied `WmiEventSource`.
+    pub fn start(sources: Vec<Arc<dyn WmiEventSource>>, poll_interval: Duration) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let mut handles = Vec::with_capacity(sources.len());
+
+        for (idx, source) in sources.iter().enumerate() {
+            let stop_flag = stop.clone();
+            let src = source.clone();
+            let sender = tx.clone();
+            let handle = std::thread::Builder::new()
+                .name(format!("omenmon-wmi-event-{}", idx))
+                .spawn(move || {
+                    while !stop_flag.load(Ordering::Acquire) {
+                        match src.poll_event(poll_interval) {
+                            Ok(Some(ev)) => {
+                                if sender.send(ev).is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                tracing::warn!("WMI event watcher error: {}", err);
+                                break;
+                            }
+                        }
+                    }
+                })
+                .expect("failed to spawn WMI event watcher thread");
+            handles.push(handle);
+        }
+
+        Self {
+            stop,
+            sources,
+            rx,
+            handles,
+        }
+    }
+
+    /// Waits up to `timeout` for the next event from any registered source.
+    pub fn recv_timeout(&self, timeout: Duration) -> Option<WmiEventKind> {
+        self.rx.recv_timeout(timeout).ok()
+    }
+
+    /// Non-blocking poll for any queued event.
+    pub fn try_recv(&self) -> Option<WmiEventKind> {
+        self.rx.try_recv().ok()
+    }
+
+    /// Stops all watcher threads and waits for them to exit.
+    pub fn stop(mut self) {
+        self.stop_inner();
+    }
+
+    fn stop_inner(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        for src in &self.sources {
+            src.close();
+        }
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for WmiEventMultiplexer {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    struct MockWmiEventSource {
+        queue: Mutex<VecDeque<WmiEventKind>>,
+        closed: AtomicBool,
+    }
+
+    impl MockWmiEventSource {
+        fn with_events(events: Vec<WmiEventKind>) -> Arc<Self> {
+            Arc::new(Self {
+                queue: Mutex::new(events.into()),
+                closed: AtomicBool::new(false),
+            })
+        }
+    }
+
+    impl WmiEventSource for MockWmiEventSource {
+        fn poll_event(&self, timeout: Duration) -> Result<Option<WmiEventKind>> {
+            if self.closed.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            if let Some(ev) = self.queue.lock().unwrap().pop_front() {
+                return Ok(Some(ev));
+            }
+            std::thread::sleep(timeout.min(Duration::from_millis(5)));
+            Ok(None)
+        }
+
+        fn close(&self) {
+            self.closed.store(true, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn test_wmi_event_multiplexer_receives_omen_key_and_mux_events() {
+        let key_src: Arc<dyn WmiEventSource> = MockWmiEventSource::with_events(vec![
+            WmiEventKind::OmenKey {
+                event_id: OMEN_KEY_EVENT_ID,
+                event_data: OMEN_KEY_EVENT_DATA,
+            },
+        ]);
+        let mux_src: Arc<dyn WmiEventSource> = MockWmiEventSource::with_events(vec![
+            WmiEventKind::InternalMuxStateChanged {
+                state: Some(NvMuxState::Discrete),
+            },
+        ]);
+
+        let mux = WmiEventMultiplexer::start(vec![key_src, mux_src], Duration::from_millis(5));
+        let mut received = Vec::new();
+        for _ in 0..2 {
+            if let Some(ev) = mux.recv_timeout(Duration::from_secs(2)) {
+                received.push(ev);
+            }
+        }
+        mux.stop();
+
+        assert_eq!(received.len(), 2);
+        assert!(received.contains(&WmiEventKind::OmenKey {
+            event_id: 29,
+            event_data: 8613,
+        }));
+        assert!(received.contains(&WmiEventKind::InternalMuxStateChanged {
+            state: Some(NvMuxState::Discrete),
+        }));
+    }
+
+    #[test]
+    fn test_omen_key_and_mux_helpers_and_subscription_specs() {
+        assert!(is_omen_key_event(29, 8613));
+        assert!(!is_omen_key_event(29, 0));
+        assert!(!is_omen_key_event(1, 8613));
+
+        assert_eq!(NvMuxState::from_u32(1), Some(NvMuxState::Optimus));
+        assert_eq!(NvMuxState::from_u32(2), Some(NvMuxState::Discrete));
+        assert_eq!(NvMuxState::from_u32(0), None);
+        assert_eq!(NvMuxState::from_u32(99), None);
+
+        assert!(PermanentSubscriptionSpec::for_task(TaskKind::Gui, "schtasks.exe").is_none());
+
+        let key_spec = PermanentSubscriptionSpec::for_task(
+            TaskKind::Key,
+            r"C:\Windows\System32\schtasks.exe",
+        )
+        .expect("Key spec");
+        assert_eq!(key_spec.filter_name, "OmenMonKeyFilter");
+        assert_eq!(key_spec.consumer_name, "OmenMonKeyConsumer");
+        assert_eq!(key_spec.event_namespace, r"root\wmi");
+        assert!(key_spec.query.contains("hpqBEvnt"));
+        assert!(key_spec.command_line_template.contains("\"OmenMon Key\""));
+
+        let mux_spec = PermanentSubscriptionSpec::for_task(
+            TaskKind::Mux,
+            r"C:\Windows\System32\schtasks.exe",
+        )
+        .expect("Mux spec");
+        assert_eq!(mux_spec.filter_name, "OmenMonMuxFilter");
+        assert_eq!(mux_spec.consumer_name, "OmenMonMuxConsumer");
+        assert_eq!(mux_spec.event_namespace, r"root\default");
+        assert!(mux_spec.query.contains("InternalMuxState"));
+        assert!(mux_spec.command_line_template.contains("\"OmenMon Mux\""));
+
+        assert_eq!(
+            escape_wql_backslashes(r"SYSTEM\CurrentControlSet"),
+            r"SYSTEM\\CurrentControlSet"
+        );
+    }
+}

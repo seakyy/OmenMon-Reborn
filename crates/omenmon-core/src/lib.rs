@@ -1,8 +1,10 @@
 pub mod config;
+pub mod diag;
 pub mod error;
 pub mod guards;
 pub mod hw;
 pub mod ipc;
+pub mod os;
 
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -16,13 +18,13 @@ mod tests {
     #[ignore = "requires live HP hardware / WMI / PawnIO"]
     fn test_wmi_baseboard() {
         println!("Testing WmiInfo...");
-        if let Ok(wmi) = hw::wmi_info::WmiInfo::connect() {
-            if let Ok(bb) = wmi.get_baseboard() {
-                println!(
-                    "Baseboard: Product={}, Manufacturer={}",
-                    bb.product, bb.manufacturer
-                );
-            }
+        if let Ok(wmi) = hw::wmi_info::WmiInfo::connect()
+            && let Ok(bb) = wmi.get_baseboard()
+        {
+            println!(
+                "Baseboard: Product={}, Manufacturer={}",
+                bb.product, bb.manufacturer
+            );
         }
     }
 
@@ -69,7 +71,7 @@ mod tests {
                                     if raw.vt == windows::Win32::System::Variant::VT_BSTR {
                                         println!(
                                             "Found hpqBIntM InstanceName: {}",
-                                            raw.Anonymous.bstrVal.to_string()
+                                            *raw.Anonymous.bstrVal
                                         );
                                     }
                                 }

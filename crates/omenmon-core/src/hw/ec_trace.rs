@@ -170,7 +170,7 @@ mod tests {
         assert_eq!(snap.len(), EC_TRACE_CAPACITY);
         // Oldest retained entry should be i = 1100 - 1024 = 76
         assert_eq!(snap[0].timestamp_ms, 1076);
-        assert_eq!(snap[0].register, (76 % 256) as u8);
+        assert_eq!(snap[0].register, 76);
         assert_eq!(snap[0].op, EcTraceOp::Read);
 
         // Newest entry should be i = 1099

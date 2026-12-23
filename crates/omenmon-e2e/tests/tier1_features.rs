@@ -33,9 +33,10 @@ use omenmon_e2e::mocks::{
     MockPowerStatusSource, MockTaskSchedulerBackend, MockWmiSysInfo,
 };
 use omenmon_e2e::pipe::{
-    send_gui_ipc_message, unique_fan_data_pipe_name, unique_gui_ipc_pipe_name, FanDataFrame,
-    FanDataTestClient, FanDataTestServer, GuiIpcTestServer,
+    send_gui_ipc_message, unique_fan_data_pipe_name, unique_gui_ipc_pipe_name,
+    wait_for_fandata_clients, FanDataFrame, FanDataTestClient,
 };
+use omenmon_gui::ipc::{IpcCommand, IpcServer};
 use omenmon_e2e::process::ProcessRunner;
 use omenmon_e2e::safety::{
     assert_max_fan_freeze_23_boards, assert_tnt_sensors_disabled, assert_zero_bios_calls,
@@ -45,7 +46,7 @@ use omenmon_e2e::validators::{
     roundtrip_app_config_json, validate_autocal_xml, validate_fan_profile_xml, validate_manifest,
     validate_omenmon_xml,
 };
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 // ============================================================================
@@ -140,9 +141,11 @@ fn t1_004_fa01_no_bom_and_app_config_roundtrip() {
     let ws = TempWorkspace::new().expect("TempWorkspace");
     let out_path = ws.file_path("OmenMon.xml");
 
-    let mut cfg = AppConfig::default();
-    cfg.battery_glitch_drop_percent = 25;
-    cfg.ac_flicker_hold_ms = 8000;
+    let cfg = AppConfig {
+        battery_glitch_drop_percent: 25,
+        ac_flicker_hold_ms: 8000,
+        ..Default::default()
+    };
     cfg.save_to_path(&out_path).expect("Save AppConfig XML");
 
     let saved_bytes = ws.read_bytes("OmenMon.xml").expect("Read saved XML bytes");
@@ -870,16 +873,19 @@ fn t1_045_fa09_set_fan_level_ping_sequence_and_wmi_sys_info() {
 // FA-10: Named-Pipe Fan Telemetry Server (\\.\pipe\OmenMon_FanData) (5 tests)
 // ============================================================================
 
-/// E2E-T1-046 [FA-10]: OmenMon_FanData pipe constant & wire format {"cpu":4022,"gpu":3623}\n over real Win32 pipe.
+/// E2E-T1-046 [FA-10]: Production FanDataPipeServer constant & wire format {"cpu":4022,"gpu":3623}\n over real Win32 pipe.
 #[test]
 fn t1_046_fa10_fandata_pipe_constant_and_wire_format() {
     assert_eq!(PIPE_NAME, r"\\.\pipe\OmenMon_FanData");
-    assert_eq!(FanDataFrame::format_line(4022, 3623), "{\"cpu\":4022,\"gpu\":3623}\n");
+    assert_eq!(
+        FanDataPipeServer::format_json(4022, 3623),
+        "{\"cpu\":4022,\"gpu\":3623}\n"
+    );
 
     let pipe_name = unique_fan_data_pipe_name();
-    let mut server = FanDataTestServer::start(&pipe_name).expect("Start pipe server");
+    let server = FanDataPipeServer::start_with_pipe_name(&pipe_name).expect("Start pipe server");
     let mut client = FanDataTestClient::connect(&pipe_name).expect("Connect client");
-    std::thread::sleep(Duration::from_millis(20));
+    assert!(wait_for_fandata_clients(&server, 1, Duration::from_secs(2)));
 
     server.publish(4022, 3623);
     let frame = client.read_line_json().expect("Read frame");
@@ -887,12 +893,13 @@ fn t1_046_fa10_fandata_pipe_constant_and_wire_format() {
     server.stop();
 }
 
-/// E2E-T1-047 [FA-10]: Newly connected OmenMon_FanData client receives cached snapshot immediately.
+/// E2E-T1-047 [FA-10]: Newly connected OmenMon_FanData client receives cached snapshot immediately from production FanDataPipeServer.
 #[test]
 fn t1_047_fa10_fandata_cached_snapshot_on_connect() {
     let pipe_name = unique_fan_data_pipe_name();
-    let mut server = FanDataTestServer::start(&pipe_name).expect("Start pipe server");
+    let server = FanDataPipeServer::with_pipe_name(&pipe_name);
     server.publish(3100, 2900);
+    assert!(server.is_running());
 
     let mut client = FanDataTestClient::connect(&pipe_name).expect("Connect late client");
     let frame = client.read_line_json().expect("Read cached frame");
@@ -900,15 +907,15 @@ fn t1_047_fa10_fandata_cached_snapshot_on_connect() {
     server.stop();
 }
 
-/// E2E-T1-048 [FA-10]: Multi-client OmenMon_FanData fanout delivers identical ticks to 3 concurrent clients.
+/// E2E-T1-048 [FA-10]: Multi-client production FanDataPipeServer fanout delivers identical ticks to 3 concurrent clients.
 #[test]
 fn t1_048_fa10_fandata_multi_client_fanout() {
     let pipe_name = unique_fan_data_pipe_name();
-    let mut server = FanDataTestServer::start(&pipe_name).expect("Start pipe server");
+    let server = FanDataPipeServer::start_with_pipe_name(&pipe_name).expect("Start pipe server");
     let mut c1 = FanDataTestClient::connect(&pipe_name).expect("Client 1");
     let mut c2 = FanDataTestClient::connect(&pipe_name).expect("Client 2");
     let mut c3 = FanDataTestClient::connect(&pipe_name).expect("Client 3");
-    std::thread::sleep(Duration::from_millis(30));
+    assert!(wait_for_fandata_clients(&server, 3, Duration::from_secs(2)));
 
     server.publish(2500, 2700);
     assert_eq!(c1.read_line_json().unwrap(), FanDataFrame { cpu: 2500, gpu: 2700 });
@@ -917,7 +924,7 @@ fn t1_048_fa10_fandata_multi_client_fanout() {
     server.stop();
 }
 
-/// E2E-T1-049 [FA-10]: FanTelemetry struct serializes cleanly to JSON and OmenMon.xml enables FanDataPipeServer by default.
+/// E2E-T1-049 [FA-10]: FanTelemetry struct serializes cleanly, publishes via FanDataPipeServer, and OmenMon.xml enables it by default.
 #[test]
 fn t1_049_fa10_fan_telemetry_struct_and_default_config() {
     let t = FanTelemetry {
@@ -932,18 +939,35 @@ fn t1_049_fa10_fan_telemetry_struct_and_default_config() {
     assert!(json.contains("\"cpu_rpm\":3200"));
     assert!(json.contains("\"gpu_rpm\":2800"));
 
+    let pipe_name = unique_fan_data_pipe_name();
+    let server = FanDataPipeServer::start_with_pipe_name(&pipe_name).expect("Start pipe server");
+    let mut client = FanDataTestClient::connect(&pipe_name).expect("Connect client");
+    assert!(wait_for_fandata_clients(&server, 1, Duration::from_secs(2)));
+    server.publish_telemetry(&t);
+    assert_eq!(
+        client.read_line_json().expect("Read telemetry frame"),
+        FanDataFrame { cpu: 3200, gpu: 2800 }
+    );
+    server.stop();
+
     let cfg = AppConfig::default();
     assert!(cfg.fan_data_pipe_server);
 }
 
-/// E2E-T1-050 [FA-10]: FanDataPipeServer::start/stop and FanDataTestServer stop clean up cleanly.
+/// E2E-T1-050 [FA-10]: Production FanDataPipeServer start/stop/restart lifecycle cleans up promptly.
 #[test]
 fn t1_050_fa10_pipe_server_start_stop_lifecycle() {
-    let core_srv = FanDataPipeServer::start();
-    core_srv.stop();
-
     let pipe_name = unique_fan_data_pipe_name();
-    let mut server = FanDataTestServer::start(&pipe_name).expect("Start");
+    let server = FanDataPipeServer::start_with_pipe_name(&pipe_name).expect("Start");
+    assert!(server.is_running());
+
+    let t0 = Instant::now();
+    server.stop();
+    assert!(!server.is_running());
+    assert!(t0.elapsed() < Duration::from_secs(1));
+
+    // Restart after stop works cleanly
+    server.start_listening().expect("Restart listening");
     assert!(server.is_running());
     server.stop();
     assert!(!server.is_running());
@@ -1078,11 +1102,17 @@ fn t1_060_fa12_cli_probe_json_output_m4_parity() {
 // FA-13: GUI IPC (\\.\pipe\OmenMon_GUI_IPC), HardwareActor & Tray (5 tests)
 // ============================================================================
 
-/// E2E-T1-061 [FA-13]: OmenMon_GUI_IPC duplex message pipe accepts all 7 verbs and replies OK\n.
+/// E2E-T1-061 [FA-13]: Production IpcServer duplex message pipe accepts all 7 verbs, dispatches typed IpcCommand, and replies OK\n.
 #[test]
 fn t1_061_fa13_gui_ipc_all_verbs_over_win32_pipe() {
     let pipe_name = unique_gui_ipc_pipe_name();
-    let mut server = GuiIpcTestServer::start(&pipe_name).expect("Start IPC server");
+    let received = Arc::new(Mutex::new(Vec::<IpcCommand>::new()));
+    let rx = Arc::clone(&received);
+    let server = IpcServer::with_pipe_name(&pipe_name, move |cmd| {
+        rx.lock().unwrap().push(cmd);
+    });
+    assert!(server.is_running());
+
     let verbs = [
         "show\n",
         "hide\n",
@@ -1096,8 +1126,21 @@ fn t1_061_fa13_gui_ipc_all_verbs_over_win32_pipe() {
         let reply = send_gui_ipc_message(&pipe_name, v).expect("Send IPC verb");
         assert_eq!(reply, "OK\n");
     }
-    assert_eq!(server.received().len(), verbs.len());
+    let cmds = received.lock().unwrap().clone();
+    assert_eq!(
+        cmds,
+        vec![
+            IpcCommand::Show,
+            IpcCommand::Hide,
+            IpcCommand::Toggle,
+            IpcCommand::Minimize,
+            IpcCommand::SetFanMode("performance".into()),
+            IpcCommand::SetFanMax(true),
+            IpcCommand::Quit,
+        ]
+    );
     server.stop();
+    assert!(!server.is_running());
 }
 
 /// E2E-T1-062 [FA-13]: MockEcIo + MockBiosClient produce consistent snapshot metrics across threads.
@@ -1151,14 +1194,14 @@ fn t1_063_fa13_set_zone_color_preserves_other_zones() {
 #[test]
 fn t1_064_fa13_dynamic_tray_font_and_icon_assets() {
     let root = repo_root();
-    let font = std::fs::read(root.join("resources/IoMon.ttf")).expect("Read IoMon.ttf");
+    let font = std::fs::read(root.join("Resources/IoMon.ttf")).expect("Read IoMon.ttf");
     assert!(font.len() > 1024, "IoMon.ttf unexpectedly small");
     // TrueType / OpenType SFNT header check (0x00010000 or OTTO)
     assert!(
         font.starts_with(&[0x00, 0x01, 0x00, 0x00]) || font.starts_with(b"OTTO"),
         "IoMon.ttf does not start with valid SFNT font signature"
     );
-    let ico = std::fs::read(root.join("resources/IconTray.ico")).expect("Read IconTray.ico");
+    let ico = std::fs::read(root.join("Resources/IconTray.ico")).expect("Read IconTray.ico");
     assert!(ico.starts_with(&[0x00, 0x00, 0x01, 0x00]), "Invalid ICO header");
 }
 

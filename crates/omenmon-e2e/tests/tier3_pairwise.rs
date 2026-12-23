@@ -14,6 +14,7 @@ use omenmon_core::hw::ec_mutex::{is_ec_lock_quiet, EcQuietGuard};
 use omenmon_core::hw::platform::Platform;
 use omenmon_core::hw::preset::RpmEncoding;
 use omenmon_core::hw::traits::{PowerStatusSource, TaskKind, TaskSchedulerBackend, WmiSysInfo};
+use omenmon_core::ipc::pipe::FanDataPipeServer;
 use omenmon_e2e::fixtures::{
     ec_dump_2023_layout, read_shipped_omenmon_xml, sample_fan_profile_xml,
     sample_legacy_omenmon_toml, TempWorkspace,
@@ -23,13 +24,14 @@ use omenmon_e2e::mocks::{
     MockPowerStatusSource, MockTaskSchedulerBackend, MockWmiSysInfo,
 };
 use omenmon_e2e::pipe::{
-    send_gui_ipc_message, unique_fan_data_pipe_name, unique_gui_ipc_pipe_name, FanDataFrame,
-    FanDataTestClient, FanDataTestServer, GuiIpcTestServer,
+    send_gui_ipc_message, unique_fan_data_pipe_name, unique_gui_ipc_pipe_name,
+    wait_for_fandata_clients, FanDataFrame, FanDataTestClient,
 };
 use omenmon_e2e::process::ProcessRunner;
 use omenmon_e2e::safety::{assert_zero_bios_calls, run_readonly_autodetect};
 use omenmon_e2e::validators::{validate_fan_profile_xml, validate_omenmon_xml};
-use std::sync::Arc;
+use omenmon_gui::ipc::{IpcCommand, IpcServer};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 struct SharedTransport(Arc<MockBiosTransport>);
@@ -108,9 +110,11 @@ fn t3_002_autocal_sidecar_platform_restart_rpm() {
 /// E2E-T3-003 [FA-01, FA-05, FA-08, FA-09]: FanProgram full lifecycle (Performance + Manual + EC levels + XFCD extend + Restore).
 #[test]
 fn t3_003_fan_program_manual_xfcd_lifecycle() {
-    let mut cfg = AppConfig::default();
-    cfg.fan_level_use_ec = true;
-    cfg.fan_level_need_manual = true;
+    let cfg = AppConfig {
+        fan_level_use_ec: true,
+        fan_level_need_manual: true,
+        ..Default::default()
+    };
 
     let power = cfg.fan_programs.get("Power").expect("Power program").clone();
     assert_eq!(power.fan_mode, FanMode::Performance);
@@ -311,9 +315,9 @@ fn t3_007_platform_rpm_to_win32_fandata_pipe_end_to_end() {
     assert_eq!((cpu2, gpu2), (4200, 4700));
 
     let pipe_name = unique_fan_data_pipe_name();
-    let mut server = FanDataTestServer::start(&pipe_name).expect("Start FanData server");
+    let server = FanDataPipeServer::start_with_pipe_name(&pipe_name).expect("Start FanData server");
     let mut client = FanDataTestClient::connect(&pipe_name).expect("Connect client");
-    assert!(server.wait_for_clients(1, Duration::from_secs(2)));
+    assert!(wait_for_fandata_clients(&server, 1, Duration::from_secs(2)));
 
     server.publish(cpu1 as i32, gpu1 as i32);
     server.publish(cpu2 as i32, gpu2 as i32);
@@ -328,7 +332,7 @@ fn t3_007_platform_rpm_to_win32_fandata_pipe_end_to_end() {
     server.stop();
 }
 
-/// E2E-T3-008 [FA-12, FA-13]: CLI gui --help & Win32 OmenMon_GUI_IPC duplex pipe verb dispatch.
+/// E2E-T3-008 [FA-12, FA-13]: CLI gui --help & production Win32 IpcServer duplex pipe verb dispatch.
 #[test]
 fn t3_008_cli_gui_help_and_ipc_control_dispatch() {
     let runner = ProcessRunner::locate_omenmon_cli().expect("Locate omenmon.exe");
@@ -337,15 +341,25 @@ fn t3_008_cli_gui_help_and_ipc_control_dispatch() {
     assert!(out.stdout.contains("--toggle") && out.stdout.contains("--minimize"));
 
     let pipe_name = unique_gui_ipc_pipe_name();
-    let mut server = GuiIpcTestServer::start(&pipe_name).expect("Start IPC server");
+    let received = Arc::new(Mutex::new(Vec::<IpcCommand>::new()));
+    let rx_cb = Arc::clone(&received);
+    let server = IpcServer::with_pipe_name(&pipe_name, move |cmd| {
+        rx_cb.lock().unwrap().push(cmd);
+    });
     for msg in ["toggle\n", "fanmode=performance\n", "fanmax=1\n", "minimize\n", "quit\n"] {
         assert_eq!(send_gui_ipc_message(&pipe_name, msg).unwrap(), "OK\n");
     }
-    let rx = server.received();
-    assert_eq!(rx.len(), 5);
-    assert_eq!(rx[0].trim(), "toggle");
-    assert_eq!(rx[1].trim(), "fanmode=performance");
-    assert_eq!(rx[2].trim(), "fanmax=1");
+    let rx = received.lock().unwrap().clone();
+    assert_eq!(
+        rx,
+        vec![
+            IpcCommand::Toggle,
+            IpcCommand::SetFanMode("performance".into()),
+            IpcCommand::SetFanMax(true),
+            IpcCommand::Minimize,
+            IpcCommand::Quit,
+        ]
+    );
     server.stop();
 }
 
@@ -506,7 +520,7 @@ fn t3_014_four_zone_rgb_preserve_and_preset_cycling() {
     );
 
     // Cycle all 6 shipped presets
-    for (_name, hex_quad) in &summary.color_presets {
+    for hex_quad in summary.color_presets.values() {
         let mut ct = ColorTable::default();
         for (i, part) in hex_quad.split(':').enumerate() {
             ct.zones[i] = RgbColor::from_hex(part).expect("Valid preset hex");

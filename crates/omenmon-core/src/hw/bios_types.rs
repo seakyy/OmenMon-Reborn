@@ -295,10 +295,10 @@ impl ColorTable {
         }
         let zone_count = data[0].min(3);
         let mut zones = [RgbColor::default(); 4];
-        for i in 0..=(zone_count as usize) {
+        for (i, zone) in zones.iter_mut().enumerate().take(zone_count as usize + 1) {
             let offset = COLOR_TABLE_PAD + 3 * i + 1;
             if offset + 2 < data.len() {
-                zones[i] = RgbColor::new(data[offset], data[offset + 1], data[offset + 2]);
+                *zone = RgbColor::new(data[offset], data[offset + 1], data[offset + 2]);
             }
         }
         Self { zone_count, zones }
@@ -307,11 +307,16 @@ impl ColorTable {
     pub fn to_bytes(&self) -> [u8; 128] {
         let mut buf = [0u8; 128];
         buf[0] = self.zone_count;
-        for i in 0..=(self.zone_count as usize).min(3) {
+        for (i, zone) in self
+            .zones
+            .iter()
+            .enumerate()
+            .take((self.zone_count as usize).min(3) + 1)
+        {
             let offset = COLOR_TABLE_PAD + 3 * i + 1;
-            buf[offset] = self.zones[i].red;
-            buf[offset + 1] = self.zones[i].green;
-            buf[offset + 2] = self.zones[i].blue;
+            buf[offset] = zone.red;
+            buf[offset + 1] = zone.green;
+            buf[offset + 2] = zone.blue;
         }
         buf
     }
@@ -559,7 +564,7 @@ impl SysGpuModeSwitch {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SystemData {
     pub status_flags: u16,
     pub unknown2: u8,
@@ -569,21 +574,6 @@ pub struct SystemData {
     pub bios_oc: u8,
     pub gpu_mode_switch: u8,
     pub default_cpu_power_limit_with_gpu: u8,
-}
-
-impl Default for SystemData {
-    fn default() -> Self {
-        Self {
-            status_flags: 0,
-            unknown2: 0,
-            thermal_policy: 0,
-            support_flags: 0,
-            default_cpu_power_limit4: 0,
-            bios_oc: 0,
-            gpu_mode_switch: 0,
-            default_cpu_power_limit_with_gpu: 0,
-        }
-    }
 }
 
 impl SystemData {
@@ -674,12 +664,15 @@ mod tests {
 
     #[test]
     fn test_color_table_serialization() {
-        let mut table = ColorTable::default();
-        table.zone_count = 3;
-        table.zones[0] = RgbColor::new(255, 0, 0);
-        table.zones[1] = RgbColor::new(0, 255, 0);
-        table.zones[2] = RgbColor::new(0, 0, 255);
-        table.zones[3] = RgbColor::new(255, 255, 255);
+        let table = ColorTable {
+            zone_count: 3,
+            zones: [
+                RgbColor::new(255, 0, 0),
+                RgbColor::new(0, 255, 0),
+                RgbColor::new(0, 0, 255),
+                RgbColor::new(255, 255, 255),
+            ],
+        };
 
         let bytes = table.to_bytes();
         assert_eq!(bytes[0], 3);

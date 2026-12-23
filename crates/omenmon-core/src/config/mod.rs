@@ -119,23 +119,12 @@ impl Default for FanProgramConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyCustomActionConfig {
     pub enabled: bool,
     pub exec_cmd: String,
     pub exec_args: String,
     pub minimized: bool,
-}
-
-impl Default for KeyCustomActionConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            exec_cmd: String::new(),
-            exec_args: String::new(),
-            minimized: false,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -385,17 +374,17 @@ impl AppConfig {
     }
 
     pub fn load_from_paths(xml_path: Option<&Path>, legacy_toml_path: Option<&Path>) -> Self {
-        if let Some(xp) = xml_path {
-            if xp.exists() {
-                match Self::load_from_path(xp) {
-                    Ok(cfg) => return cfg,
-                    Err(e) => {
-                        tracing::warn!(
-                            "Failed to parse side-by-side OmenMon.xml at {}: {}; falling back to embedded DB",
-                            xp.display(),
-                            e
-                        );
-                    }
+        if let Some(xp) = xml_path
+            && xp.exists()
+        {
+            match Self::load_from_path(xp) {
+                Ok(cfg) => return cfg,
+                Err(e) => {
+                    tracing::warn!(
+                        "Failed to parse side-by-side OmenMon.xml at {}: {}; falling back to embedded DB",
+                        xp.display(),
+                        e
+                    );
                 }
             }
         }
@@ -404,24 +393,22 @@ impl AppConfig {
 
         // Optional legacy <exe_dir>/omenmon.toml migration when OmenMon.xml is absent on disk
         let xml_absent = xml_path.map(|p| !p.exists()).unwrap_or(true);
-        if xml_absent {
-            if let Some(tp) = legacy_toml_path {
-                if tp.exists() {
-                    if let Ok(content) = std::fs::read_to_string(tp) {
-                        if let Err(e) = cfg.apply_legacy_toml_str(&content) {
-                            tracing::warn!(
-                                "Failed to migrate legacy omenmon.toml at {}: {}",
-                                tp.display(),
-                                e
-                            );
-                        } else {
-                            tracing::info!(
-                                "Migrated legacy settings from {} into OmenMon XML configuration",
-                                tp.display()
-                            );
-                        }
-                    }
-                }
+        if xml_absent
+            && let Some(tp) = legacy_toml_path
+            && tp.exists()
+            && let Ok(content) = std::fs::read_to_string(tp)
+        {
+            if let Err(e) = cfg.apply_legacy_toml_str(&content) {
+                tracing::warn!(
+                    "Failed to migrate legacy omenmon.toml at {}: {}",
+                    tp.display(),
+                    e
+                );
+            } else {
+                tracing::info!(
+                    "Migrated legacy settings from {} into OmenMon XML configuration",
+                    tp.display()
+                );
             }
         }
 
@@ -488,10 +475,10 @@ impl AppConfig {
     }
 
     pub fn save_to_path(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
         }
         let xml = self.to_xml_string()?;
         std::fs::write(path, xml)?;
@@ -523,10 +510,10 @@ impl AppConfig {
                 ConfigError::NotFound(format!("Fan program '{}' not found", name))
             })?;
         let xml = xml_schema::serialize_fan_profile_xml(prog)?;
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
         }
         std::fs::write(path, xml)?;
         Ok(())
@@ -652,12 +639,14 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let xml_path = dir.path().join("OmenMon.xml");
 
-        let mut cfg = AppConfig::default();
-        cfg.battery_glitch_drop_percent = 25;
-        cfg.ac_flicker_hold_ms = 8000;
-        cfg.thermal_panic_enabled = true;
-        cfg.thermal_panic_temperature = 92;
-        cfg.thermal_panic_hysteresis = 4;
+        let mut cfg = AppConfig {
+            battery_glitch_drop_percent: 25,
+            ac_flicker_hold_ms: 8000,
+            thermal_panic_enabled: true,
+            thermal_panic_temperature: 92,
+            thermal_panic_hysteresis: 4,
+            ..Default::default()
+        };
 
         let mut custom_model = PlatformPreset::default_2023();
         custom_model.product_id = "99ZZ".into();
@@ -765,8 +754,10 @@ mod tests {
         assert_eq!(cfg.models.len(), 69);
 
         // When OmenMon.xml IS present on disk, it takes precedence over omenmon.toml
-        let mut disk_xml_cfg = AppConfig::default();
-        disk_xml_cfg.ac_flicker_hold_ms = 7777;
+        let disk_xml_cfg = AppConfig {
+            ac_flicker_hold_ms: 7777,
+            ..Default::default()
+        };
         disk_xml_cfg.save_to_path(&xml_path).unwrap();
         let loaded_disk = AppConfig::load_from_paths(Some(&xml_path), Some(&toml_path));
         assert_eq!(loaded_disk.ac_flicker_hold_ms, 7777);

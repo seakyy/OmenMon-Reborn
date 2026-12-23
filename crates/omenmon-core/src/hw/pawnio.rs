@@ -6,7 +6,7 @@ use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 const EMBEDDED_LPC_BLOB: &[u8] =
-    include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../resources/LpcACPIEC.bin"));
+    include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Resources/LpcACPIEC.bin"));
 const FN_READ_IO_PORT: &str = "ioctl_pio_read";
 const FN_WRITE_IO_PORT: &str = "ioctl_pio_write";
 
@@ -201,12 +201,12 @@ impl Drop for PawnIoDriver {
 
 fn locate_pawnio_dll() -> Option<PathBuf> {
     // 1. Check side-by-side with current executable
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(parent) = exe_path.parent() {
-            let candidate = parent.join("PawnIOLib.dll");
-            if candidate.exists() {
-                return Some(candidate);
-            }
+    if let Ok(exe_path) = std::env::current_exe()
+        && let Some(parent) = exe_path.parent()
+    {
+        let candidate = parent.join("PawnIOLib.dll");
+        if candidate.exists() {
+            return Some(candidate);
         }
     }
 
@@ -292,12 +292,12 @@ fn decode_reg_sz_utf16(buf: &[u16], buf_size: u32) -> Option<String> {
 
 fn load_module_blob() -> (Vec<u8>, &'static str) {
     // 1. Check side-by-side LpcACPIEC.bin
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(parent) = exe_path.parent() {
-            let side_path = parent.join("LpcACPIEC.bin");
-            if let Ok(data) = std::fs::read(&side_path) {
-                return (data, "sidecar");
-            }
+    if let Ok(exe_path) = std::env::current_exe()
+        && let Some(parent) = exe_path.parent()
+    {
+        let side_path = parent.join("LpcACPIEC.bin");
+        if let Ok(data) = std::fs::read(&side_path) {
+            return (data, "sidecar");
         }
     }
 

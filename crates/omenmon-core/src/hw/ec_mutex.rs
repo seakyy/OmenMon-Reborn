@@ -52,14 +52,14 @@ impl EcMutex {
         unsafe {
             // Try Global\Access_EC first (cross-session mutex across elevated processes)
             let mut handle = CreateMutexW(None, false, global_name);
-            if let Err(ref err) = handle {
-                if err.code() == ERROR_ACCESS_DENIED.to_hresult() {
-                    handle = OpenMutexW(
-                        SYNCHRONIZATION_ACCESS_RIGHTS(SYNCHRONIZE.0),
-                        false,
-                        global_name,
-                    );
-                }
+            if let Err(ref err) = handle
+                && err.code() == ERROR_ACCESS_DENIED.to_hresult()
+            {
+                handle = OpenMutexW(
+                    SYNCHRONIZATION_ACCESS_RIGHTS(SYNCHRONIZE.0),
+                    false,
+                    global_name,
+                );
             }
             if handle.is_err() || handle.as_ref().map(|h| h.is_invalid()).unwrap_or(true) {
                 // Fallback to local Access_EC if Global namespace is restricted

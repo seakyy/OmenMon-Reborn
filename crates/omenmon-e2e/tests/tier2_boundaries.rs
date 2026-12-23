@@ -18,21 +18,23 @@ use omenmon_core::hw::preset::{
     has_max_fan_freeze, FanRpmSource, PlatformPreset, RpmEncoding, TempPolicy,
 };
 use omenmon_core::hw::traits::{EcIo, TaskKind, TaskSchedulerBackend};
+use omenmon_core::ipc::pipe::FanDataPipeServer;
 use omenmon_e2e::fixtures::{ec_dump_garbage, sample_fan_profile_xml, sample_xxe_xml, TempWorkspace};
 use omenmon_e2e::mocks::{
     MockBiosClient, MockBiosTransport, MockClock, MockEcIo, MockEcLockBackend, MockEcPortIo,
     MockTaskSchedulerBackend,
 };
 use omenmon_e2e::pipe::{
-    send_gui_ipc_message, unique_fan_data_pipe_name, unique_gui_ipc_pipe_name, FanDataFrame,
-    FanDataTestClient, FanDataTestServer, GuiIpcTestServer,
+    send_gui_ipc_message, unique_fan_data_pipe_name, unique_gui_ipc_pipe_name,
+    wait_for_fandata_clients, FanDataFrame, FanDataTestClient,
 };
 use omenmon_e2e::process::ProcessRunner;
 use omenmon_e2e::safety::assert_zero_bios_calls;
 use omenmon_e2e::validators::{
     validate_autocal_xml, validate_fan_profile_xml, validate_manifest, validate_omenmon_xml,
 };
-use std::sync::Arc;
+use omenmon_gui::ipc::{IpcCommand, IpcServer};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 struct SharedTransport(Arc<MockBiosTransport>);
@@ -553,9 +555,11 @@ fn t2_034_fa07_ac_flicker_guard_suppresses_brief_flicker() {
 #[test]
 fn t2_035_fa07_app_config_boundary_values_and_json_errors() {
     assert!(serde_json::from_str::<AppConfig>("{bad json").is_err());
-    let mut cfg = AppConfig::default();
-    cfg.battery_glitch_drop_percent = 100;
-    cfg.ac_flicker_hold_ms = 0;
+    let cfg = AppConfig {
+        battery_glitch_drop_percent: 100,
+        ac_flicker_hold_ms: 0,
+        ..Default::default()
+    };
     let json = serde_json::to_string(&cfg).unwrap();
     let back: AppConfig = serde_json::from_str(&json).unwrap();
     assert_eq!(back.battery_glitch_drop_percent, 100);
@@ -714,19 +718,29 @@ fn t2_045_fa09_get_gpu_mode_legacy_fallback() {
 // FA-10: Named-Pipe Fan Telemetry Boundaries (5 tests)
 // ============================================================================
 
-/// E2E-T2-046 [FA-10]: Negative RPM inputs clamp cleanly to 0 in OmenMon_FanData JSON frame.
+/// E2E-T2-046 [FA-10]: Negative RPM inputs clamp cleanly to 0 in production FanDataPipeServer JSON frames.
 #[test]
 fn t2_046_fa10_negative_rpm_clamped_to_zero() {
-    assert_eq!(FanDataFrame::format_line(-1, -500), "{\"cpu\":0,\"gpu\":0}\n");
-    let frame = FanDataFrame::parse_line(&FanDataFrame::format_line(-42, 1850)).unwrap();
+    assert_eq!(
+        FanDataPipeServer::format_json(-1, -500),
+        "{\"cpu\":0,\"gpu\":0}\n"
+    );
+
+    let pipe_name = unique_fan_data_pipe_name();
+    let server = FanDataPipeServer::start_with_pipe_name(&pipe_name).expect("Start");
+    let mut client = FanDataTestClient::connect(&pipe_name).expect("Connect");
+    assert!(wait_for_fandata_clients(&server, 1, Duration::from_secs(2)));
+    server.publish(-42, 1850);
+    let frame = client.read_line_json().expect("Read clamped frame");
     assert_eq!(frame, FanDataFrame { cpu: 0, gpu: 1850 });
+    server.stop();
 }
 
-/// E2E-T2-047 [FA-10]: Publishing with 0 connected clients completes non-blockingly (< 100ms).
+/// E2E-T2-047 [FA-10]: Publishing with 0 connected clients completes non-blockingly (< 200ms) on production FanDataPipeServer.
 #[test]
 fn t2_047_fa10_zero_clients_publish_nonblocking() {
     let pipe_name = unique_fan_data_pipe_name();
-    let mut server = FanDataTestServer::start(&pipe_name).expect("Start");
+    let server = FanDataPipeServer::start_with_pipe_name(&pipe_name).expect("Start");
     let start = Instant::now();
     for i in 0..20 {
         server.publish(2000 + i, 2100 + i);
@@ -735,20 +749,22 @@ fn t2_047_fa10_zero_clients_publish_nonblocking() {
     server.stop();
 }
 
-/// E2E-T2-048 [FA-10]: Abrupt client disconnect prunes dead pipe client without blocking healthy client.
+/// E2E-T2-048 [FA-10]: Abrupt client disconnect prunes dead pipe client without blocking healthy client on production FanDataPipeServer.
 #[test]
 fn t2_048_fa10_abrupt_client_disconnect_pruned() {
     let pipe_name = unique_fan_data_pipe_name();
-    let mut server = FanDataTestServer::start(&pipe_name).expect("Start");
+    let server = FanDataPipeServer::start_with_pipe_name(&pipe_name).expect("Start");
     let c1 = FanDataTestClient::connect(&pipe_name).expect("C1");
     let mut c2 = FanDataTestClient::connect(&pipe_name).expect("C2");
-    std::thread::sleep(Duration::from_millis(30));
+    assert!(wait_for_fandata_clients(&server, 2, Duration::from_secs(2)));
 
     drop(c1);
+    std::thread::sleep(Duration::from_millis(20));
     server.publish(3300, 3400);
     server.publish(3350, 3450);
     let f = c2.read_line_json().expect("Healthy client still receives");
     assert!(f.cpu == 3300 || f.cpu == 3350);
+    assert_eq!(server.client_count(), 1);
     server.stop();
 }
 
@@ -760,22 +776,28 @@ fn t2_049_fa10_reject_malformed_telemetry_json() {
     assert!(FanDataFrame::parse_line("{\"cpu\":-1,\"gpu\":0}\n").is_err());
 }
 
-/// E2E-T2-050 [FA-10]: Rapid 100-tick telemetry burst delivers 100 intact newline-delimited JSON frames.
+/// E2E-T2-050 [FA-10]: Rapid 100-tick telemetry burst delivers 100 intact newline-delimited JSON frames on production FanDataPipeServer.
 #[test]
 fn t2_050_fa10_rapid_100_tick_burst_integrity() {
     let pipe_name = unique_fan_data_pipe_name();
-    let mut server = FanDataTestServer::start(&pipe_name).expect("Start");
+    let server = FanDataPipeServer::with_pipe_name(&pipe_name)
+        .with_write_timeout(Duration::from_millis(500));
+    server.start_listening().expect("Start");
     let mut client = FanDataTestClient::connect(&pipe_name).expect("Connect");
-    std::thread::sleep(Duration::from_millis(25));
+    assert!(wait_for_fandata_clients(&server, 1, Duration::from_secs(2)));
+
+    let reader = std::thread::spawn(move || {
+        for i in 0..100 {
+            let f = client.read_line_json().expect("Read burst frame");
+            assert_eq!(f.cpu, (1000 + i) as u32);
+            assert_eq!(f.gpu, (2000 + i) as u32);
+        }
+    });
 
     for i in 0..100 {
         server.publish(1000 + i, 2000 + i);
     }
-    for i in 0..100 {
-        let f = client.read_line_json().expect("Read burst frame");
-        assert_eq!(f.cpu, (1000 + i) as u32);
-        assert_eq!(f.gpu, (2000 + i) as u32);
-    }
+    reader.join().expect("Reader completed 100 frames");
     server.stop();
 }
 
@@ -909,27 +931,61 @@ fn t2_060_fa12_cli_diag_safe_unprivileged_execution() {
 // FA-13: GUI IPC & Actor Boundaries (5 tests)
 // ============================================================================
 
-/// E2E-T2-061 [FA-13]: GUI IPC pipe handles mixed case, extra whitespace, and unknown commands cleanly.
+/// E2E-T2-061 [FA-13]: Production IpcServer handles mixed case, extra whitespace, and unknown commands cleanly.
 #[test]
 fn t2_061_fa13_gui_ipc_whitespace_case_and_unknown_resilience() {
     let pipe_name = unique_gui_ipc_pipe_name();
-    let mut server = GuiIpcTestServer::start(&pipe_name).expect("Start IPC server");
-    for payload in ["  TOGGLE \r\n", "  FANMODE=Performance \n", "bogus_cmd\n"] {
-        let reply = send_gui_ipc_message(&pipe_name, payload).expect("Send IPC");
-        assert_eq!(reply, "OK\n");
-    }
-    assert_eq!(server.received().len(), 3);
+    let received = Arc::new(Mutex::new(Vec::<IpcCommand>::new()));
+    let rx = Arc::clone(&received);
+    let server = IpcServer::with_pipe_name(&pipe_name, move |cmd| {
+        rx.lock().unwrap().push(cmd);
+    });
+
+    assert_eq!(
+        send_gui_ipc_message(&pipe_name, "  TOGGLE \r\n").expect("Send toggle"),
+        "OK\n"
+    );
+    assert_eq!(
+        send_gui_ipc_message(&pipe_name, "  FANMODE=Performance \n").expect("Send fanmode"),
+        "OK\n"
+    );
+    let err_reply = send_gui_ipc_message(&pipe_name, "bogus_cmd\n").expect("Send unknown");
+    assert!(
+        err_reply.starts_with("ERR:"),
+        "Expected ERR reply for unknown command, got {:?}",
+        err_reply
+    );
+
+    let cmds = received.lock().unwrap().clone();
+    assert_eq!(
+        cmds,
+        vec![
+            IpcCommand::Toggle,
+            IpcCommand::SetFanMode("Performance".into()),
+        ]
+    );
     server.stop();
 }
 
-/// E2E-T2-062 [FA-13]: GUI IPC server survives empty / single-newline message and processes next valid verb.
+/// E2E-T2-062 [FA-13]: Production IpcServer survives empty / single-newline message and processes next valid verb.
 #[test]
 fn t2_062_fa13_gui_ipc_empty_payload_recovery() {
     let pipe_name = unique_gui_ipc_pipe_name();
-    let mut server = GuiIpcTestServer::start(&pipe_name).expect("Start IPC");
-    let _ = send_gui_ipc_message(&pipe_name, "\n");
+    let received = Arc::new(Mutex::new(Vec::<IpcCommand>::new()));
+    let rx = Arc::clone(&received);
+    let server = IpcServer::with_pipe_name(&pipe_name, move |cmd| {
+        rx.lock().unwrap().push(cmd);
+    });
+
+    let empty_reply = send_gui_ipc_message(&pipe_name, "\n").expect("Send newline");
+    assert!(
+        empty_reply.starts_with("ERR:"),
+        "Expected ERR reply for empty command, got {:?}",
+        empty_reply
+    );
     let reply = send_gui_ipc_message(&pipe_name, "show\n").expect("Follow-up show");
     assert_eq!(reply, "OK\n");
+    assert_eq!(*received.lock().unwrap(), vec![IpcCommand::Show]);
     server.stop();
 }
 
@@ -955,7 +1011,7 @@ fn t2_063_fa13_hal_error_propagation_non_fatal() {
 #[test]
 fn t2_064_fa13_tray_and_app_icon_headers_valid() {
     let root = omenmon_e2e::fixtures::repo_root();
-    for icon in ["resources/Icon.ico", "resources/IconTray.ico", "resources/IconTrayOutline.ico"] {
+    for icon in ["Resources/Icon.ico", "Resources/IconTray.ico", "Resources/IconTrayOutline.ico"] {
         let data = std::fs::read(root.join(icon)).expect("Read icon");
         assert!(data.starts_with(&[0x00, 0x00, 0x01, 0x00]), "Invalid ICO signature in {}", icon);
     }
@@ -1085,7 +1141,7 @@ fn t2_074_fa15_cold_start_embedded_models_without_sidecar() {
 #[test]
 fn t2_075_fa15_shipped_png_signatures_valid() {
     let root = omenmon_e2e::fixtures::repo_root();
-    for png in ["resources/Keyboard.png", "resources/KeyboardOff.png", "resources/Logo.png"] {
+    for png in ["Resources/Keyboard.png", "Resources/KeyboardOff.png", "Resources/Logo.png"] {
         let bytes = std::fs::read(root.join(png)).expect("Read PNG");
         assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]), "Bad PNG header in {}", png);
     }

@@ -45,6 +45,7 @@ pub struct KnownBoardEntry {
     pub single_fan: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 const fn kb(
     product_id: &'static str,
     cpu_reg: u8,
@@ -209,13 +210,12 @@ impl AutoCalStore {
         let native_preset = find_model_case_insensitive(models, cur_pid);
 
         // (b) >16B offset collision on native boards -> auto-delete
-        if native_preset.is_some() {
-            if let (Some(c), Some(g)) = (parsed.cpu, parsed.gpu) {
-                if (c.reg as i32 - g.reg as i32).abs() > 16 {
-                    let _ = std::fs::remove_file(path);
-                    return Ok(false);
-                }
-            }
+        if native_preset.is_some()
+            && let (Some(c), Some(g)) = (parsed.cpu, parsed.gpu)
+            && (c.reg as i32 - g.reg as i32).abs() > 16
+        {
+            let _ = std::fs::remove_file(path);
+            return Ok(false);
         }
 
         // (c) KnownBoards disagreement -> auto-delete
@@ -292,10 +292,11 @@ impl AutoCalStore {
                 known.gpu_mul,
             ));
         }
-        if known.single_fan && self.gpu.is_none() {
-            if let Some(cpu) = self.cpu {
-                self.gpu = Some(cpu);
-            }
+        if known.single_fan
+            && self.gpu.is_none()
+            && let Some(cpu) = self.cpu
+        {
+            self.gpu = Some(cpu);
         }
     }
 
@@ -322,10 +323,10 @@ impl AutoCalStore {
             gpu: self.gpu,
         };
         let xml = serialize_autocal_xml(&data)?;
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
         }
         std::fs::write(path, xml)?;
         Ok(())

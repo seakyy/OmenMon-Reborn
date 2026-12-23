@@ -196,7 +196,7 @@ pub fn verify_shipped_resources(repo_root: &Path) -> Result<()> {
         "KeyboardOff.png",
         "Logo.png",
     ];
-    let res_dir = repo_root.join("resources");
+    let res_dir = repo_root.join("Resources");
     for file in required {
         let path = res_dir.join(file);
         if !path.is_file() {

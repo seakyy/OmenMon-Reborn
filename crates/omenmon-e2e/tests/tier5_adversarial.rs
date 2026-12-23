@@ -1,0 +1,1033 @@
+use omenmon_core::config::models::parse_models_from_xml;
+use omenmon_core::config::{AppConfig, FanProgramConfig, FanProgramLevelConfig};
+use omenmon_core::error::Result as CoreResult;
+use omenmon_core::guards::{
+    AcTransition, BatteryGlitchEvent, ExecutionStateBackend, PowerPolicy, ThermalPanicAction,
+    ThermalPanicGuard, ES_CONTINUOUS_FLAG, ES_SYSTEM_REQUIRED_FLAG,
+};
+use omenmon_core::hw::autocal::parse_autocal_xml;
+use omenmon_core::hw::battery_care::{
+    legacy_get_battery_care, legacy_set_battery_care, BatteryCareClient, BatteryCareLimit,
+    BatteryCareTransport, WmiBatteryCareClient, BATTERY_CARE_SETTING_NAME,
+};
+use omenmon_core::hw::bios_types::{
+    Backlight, BiosCmd, ColorTable, FanMode, GpuPowerLevel, RgbColor,
+};
+use omenmon_core::hw::ec::EmbeddedController;
+use omenmon_core::hw::ec_diff_scanner::{
+    EcDiffScanner, ScanSample, SweepConfig, FREEZE_SAFE_TOP_PERCENT, WRITE_REGISTERS,
+};
+use omenmon_core::hw::fan_curve::{
+    resolve_writable_ceiling, FanCurve, FanCurveError, FanCurvePoint, LEVEL_MAX_DEFAULT,
+    LEVEL_MAX_FREEZE_SAFE,
+};
+use omenmon_core::hw::fan_program::FanProgramRunner;
+use omenmon_core::hw::platform::Platform;
+use omenmon_core::hw::preset::{PlatformPreset, RpmEncoding, MAX_FAN_FREEZE_BOARDS};
+use omenmon_core::hw::traits::{EcIo, TaskKind};
+use omenmon_core::ipc::pipe::FanDataPipeServer;
+use omenmon_core::os::display::DisplayController;
+use omenmon_core::os::task_scheduler::{
+    build_task_xml, parse_task_enabled_from_xml, TaskDefinitionSpec,
+};
+use omenmon_e2e::mocks::{
+    MockBiosClient, MockClock, MockEcIo, MockEcLockBackend, MockEcPortIo, MockPowerStatusSource,
+    MockTaskSchedulerBackend, MockWmiSysInfo,
+};
+use omenmon_e2e::pipe::{
+    send_gui_ipc_message, unique_fan_data_pipe_name, unique_gui_ipc_pipe_name,
+    wait_for_fandata_clients, FanDataTestClient,
+};
+use omenmon_gui::actor::{ActorCommand, ActorDeps, HardwareActor};
+use omenmon_gui::ipc::{IpcCommand, IpcServer};
+use omenmon_gui::state::{MonitorSnapshot, PowerEvent};
+use omenmon_gui::tray_icon_gen::{
+    celsius_to_fahrenheit, format_badge_text, render_temperature_badge, DEFAULT_ICON_SIZE,
+};
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+// ============================================================================
+// Local lightweight mock backends for Tier 5 production engine tests
+// ============================================================================
+
+struct RecordingExecBackend {
+    calls: Mutex<Vec<u32>>,
+}
+
+impl RecordingExecBackend {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            calls: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn last_flags(&self) -> Option<u32> {
+        self.calls.lock().unwrap().last().copied()
+    }
+}
+
+impl ExecutionStateBackend for RecordingExecBackend {
+    fn set_thread_execution_state(&self, flags: u32) -> bool {
+        self.calls.lock().unwrap().push(flags);
+        true
+    }
+}
+
+struct MockBatteryTransport {
+    settings: Mutex<Vec<(String, String)>>,
+    calls: Mutex<Vec<(String, String, String)>>,
+    return_code: Mutex<u32>,
+}
+
+impl MockBatteryTransport {
+    fn new(settings: Vec<(&str, &str)>) -> Self {
+        Self {
+            settings: Mutex::new(
+                settings
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            ),
+            calls: Mutex::new(Vec::new()),
+            return_code: Mutex::new(0),
+        }
+    }
+}
+
+struct SharedBatteryTransport(Arc<MockBatteryTransport>);
+
+impl BatteryCareTransport for SharedBatteryTransport {
+    fn query_all_bios_settings(&self) -> CoreResult<Vec<(String, String)>> {
+        Ok(self.0.settings.lock().unwrap().clone())
+    }
+
+    fn invoke_set_bios_setting(
+        &self,
+        setting_name: &str,
+        value: &str,
+        password: &str,
+    ) -> CoreResult<u32> {
+        self.0.calls.lock().unwrap().push((
+            setting_name.to_string(),
+            value.to_string(),
+            password.to_string(),
+        ));
+        Ok(*self.0.return_code.lock().unwrap())
+    }
+}
+
+struct MockDisplayController {
+    hz: Mutex<u32>,
+}
+
+impl MockDisplayController {
+    fn new(hz: u32) -> Arc<Self> {
+        Arc::new(Self { hz: Mutex::new(hz) })
+    }
+}
+
+impl DisplayController for MockDisplayController {
+    fn available_refresh_rates(&self) -> CoreResult<Vec<u32>> {
+        Ok(vec![60, 165])
+    }
+
+    fn current_refresh_rate(&self) -> CoreResult<u32> {
+        Ok(*self.hz.lock().unwrap())
+    }
+
+    fn set_refresh_rate(&self, hz: u32) -> CoreResult<()> {
+        *self.hz.lock().unwrap() = hz;
+        Ok(())
+    }
+
+    fn set_display_off(&self, _keep_awake: bool) -> CoreResult<()> {
+        Ok(())
+    }
+}
+
+fn wait_snapshot(rx: &Receiver<MonitorSnapshot>) -> MonitorSnapshot {
+    rx.recv_timeout(Duration::from_secs(3))
+        .expect("Timed out waiting for HardwareActor snapshot")
+}
+
+// ============================================================================
+// Tier 5A: Production M3 Engines (5 tests)
+// ============================================================================
+
+/// E2E-T5-001 [M3 FanCurve & FanProgramRunner]: 54 ceiling across all 23 freeze boards,
+/// XFCD countdown extension, and AC <-> Battery alternate profile switching.
+#[test]
+fn t5_001_m3_fan_curve_and_runner_54_ceiling_xfcd_and_ac_switch() {
+    assert_eq!(MAX_FAN_FREEZE_BOARDS.len(), 23);
+    for board in MAX_FAN_FREEZE_BOARDS {
+        let mut preset = PlatformPreset::default_2022();
+        preset.product_id = (*board).to_string();
+        assert_eq!(
+            resolve_writable_ceiling(&preset, LEVEL_MAX_DEFAULT),
+            LEVEL_MAX_FREEZE_SAFE,
+            "Freeze board {} must clamp ceiling to 54",
+            board
+        );
+    }
+
+    let mut normal_preset = PlatformPreset::default_2022();
+    normal_preset.product_id = "8BCD".to_string();
+    assert_eq!(
+        resolve_writable_ceiling(&normal_preset, LEVEL_MAX_DEFAULT),
+        LEVEL_MAX_DEFAULT
+    );
+
+    // Build config with aggressive AC curve (55/55) and quiet Battery alternate curve (20/20)
+    let mut cfg = AppConfig {
+        auto_config: true,
+        fan_program_default: "Aggressive".to_string(),
+        fan_program_default_alt: "BatteryQuiet".to_string(),
+        fan_program_mode_check_first: true,
+        fan_level_max: 55,
+        ..Default::default()
+    };
+    cfg.fan_programs.insert(
+        "Aggressive".to_string(),
+        FanProgramConfig {
+            name: "Aggressive".to_string(),
+            fan_mode: FanMode::Performance,
+            gpu_power: GpuPowerLevel::Maximum,
+            levels: vec![
+                FanProgramLevelConfig {
+                    temperature: 40,
+                    cpu_level: 25,
+                    gpu_level: 25,
+                },
+                FanProgramLevelConfig {
+                    temperature: 80,
+                    cpu_level: 55,
+                    gpu_level: 55,
+                },
+            ],
+        },
+    );
+    cfg.fan_programs.insert(
+        "BatteryQuiet".to_string(),
+        FanProgramConfig {
+            name: "BatteryQuiet".to_string(),
+            fan_mode: FanMode::Default,
+            gpu_power: GpuPowerLevel::Minimum,
+            levels: vec![FanProgramLevelConfig {
+                temperature: 0,
+                cpu_level: 18,
+                gpu_level: 16,
+            }],
+        },
+    );
+
+    // Freeze board 8C30 at 85 C CPU, 82 C GPU, low XFCD countdown (0x63 = 2)
+    let mut regs = [0u8; 256];
+    regs[0x57] = 85;
+    regs[0xB7] = 82;
+    regs[0x63] = 2; // XFCD low -> must be extended
+    let ec = Arc::new(MockEcIo::new(regs));
+    let bios = Arc::new(MockBiosClient::new("8C30"));
+    *bios.temperature.lock().unwrap() = 85;
+
+    let platform = Platform::from_config_and_interfaces(
+        "8C30",
+        &cfg,
+        Some(bios.clone()),
+        Some(ec.clone()),
+        None,
+    );
+    let clock = Arc::new(MockClock::new());
+    let mut runner = FanProgramRunner::new(cfg, clock);
+
+    // Run AC profile -> levels MUST clamp to 54 (never 55) and extend XFCD
+    assert!(runner.apply_power_profile(&platform, true).unwrap());
+    assert!(runner.is_enabled());
+    assert!(!runner.is_alternate());
+    assert_eq!(runner.name(), "Aggressive");
+    assert_eq!(*bios.fan_levels.lock().unwrap(), (54, 54));
+    assert!(
+        ec.get_reg(platform.preset.countdown_reg) > 2,
+        "XFCD countdown register must be extended when low"
+    );
+
+    // Switch to battery -> switches to BatteryQuiet alternate profile
+    assert!(runner.on_power_state_change(&platform, false).unwrap());
+    assert!(runner.is_alternate());
+    assert_eq!(runner.name(), "BatteryQuiet");
+    assert_eq!(*bios.fan_levels.lock().unwrap(), (18, 16));
+
+    // Switch back to AC -> returns to Aggressive (clamped to 54)
+    assert!(runner.on_power_state_change(&platform, true).unwrap());
+    assert!(!runner.is_alternate());
+    assert_eq!(runner.name(), "Aggressive");
+    assert_eq!(*bios.fan_levels.lock().unwrap(), (54, 54));
+
+    assert!(runner.terminate(&platform).unwrap());
+    assert!(!runner.is_enabled());
+}
+
+/// E2E-T5-002 [M3 EcDiffScanner]: Freeze-safe <100% sweep on all 23 boards, WRITE_REGISTERS exclusion,
+/// return-to-idle verification, and unconditional RAII teardown on completion and cancellation.
+#[test]
+fn t5_002_m3_ec_diff_scanner_freeze_safe_exclusion_and_teardown() {
+    // 1. Freeze-safe sweep profile never schedules 100% on any of the 23 freeze boards
+    for board in MAX_FAN_FREEZE_BOARDS {
+        let mut preset = PlatformPreset::default_2022();
+        preset.product_id = (*board).to_string();
+        let scanner = EcDiffScanner::new(
+            Arc::new(MockEcIo::new([0u8; 256])),
+            Arc::new(MockBiosClient::new(board)),
+            Arc::new(MockClock::new()),
+            &preset,
+        );
+        let (steps, skipped) = scanner.effective_sweep_profile();
+        assert!(skipped, "Board {} must mark max step skipped", board);
+        assert!(
+            steps.iter().all(|&p| p <= FREEZE_SAFE_TOP_PERCENT),
+            "Board {} must never sweep > {}%, got {:?}",
+            board,
+            FREEZE_SAFE_TOP_PERCENT,
+            steps
+        );
+    }
+
+    // 2. Run actual sweep on freeze board 8C30 -> set_max_fan(true) NEVER called & state restored
+    let mut init_regs = [0u8; 256];
+    init_regs[0x2C] = 22; // prior rate 0
+    init_regs[0x2D] = 24; // prior rate 1
+    init_regs[0x2E] = 22; // rate read 0
+    init_regs[0x2F] = 24; // rate read 1
+    init_regs[0x62] = 0x00; // prior manual OFF
+    init_regs[0x63] = 42; // prior countdown
+    let ec = Arc::new(MockEcIo::new(init_regs));
+    let bios = Arc::new(MockBiosClient::new("8C30"));
+    *bios.fan_levels.lock().unwrap() = (15, 17);
+
+    let mut freeze_preset = PlatformPreset::default_2022();
+    freeze_preset.product_id = "8C30".to_string();
+
+    let sweep_cfg = SweepConfig {
+        profile: vec![0, 50, 100],
+        settle_duration: Duration::ZERO,
+        tick_interval: Duration::ZERO,
+        ..Default::default()
+    };
+    let scanner = EcDiffScanner::new(
+        ec.clone(),
+        bios.clone(),
+        Arc::new(MockClock::new()),
+        &freeze_preset,
+    )
+    .with_config(sweep_cfg.clone());
+
+    let outcome = scanner.run_sweep(None, None).expect("Freeze-safe sweep");
+    assert!(outcome.max_step_skipped_for_freeze);
+    assert!(
+        !bios.ops().iter().any(|op| op == "set_max_fan(true)"),
+        "Freeze board must NEVER invoke set_max_fan(true): {:?}",
+        bios.ops()
+    );
+    // Verify RAII FanStateGuard restored prior EC & BIOS state (prior_manual=false -> auto 255/255)
+    assert_eq!(ec.get_reg(freeze_preset.manual_reg), freeze_preset.manual_value_off);
+    assert_eq!(ec.get_reg(freeze_preset.countdown_reg), 42);
+    assert_eq!(ec.get_reg(freeze_preset.fan_rate_write_reg0), 22);
+    assert_eq!(ec.get_reg(freeze_preset.fan_rate_write_reg1), 24);
+    assert_eq!(*bios.fan_levels.lock().unwrap(), (u8::MAX, u8::MAX));
+
+    // 3. Cancellation with prior_manual=true restores prior manual levels (15, 17) and manual_on
+    ec.set_reg(freeze_preset.manual_reg, freeze_preset.manual_value_on);
+    *bios.fan_levels.lock().unwrap() = (15, 17);
+    let cancel = AtomicBool::new(true);
+    let cancelled = scanner.run_sweep(Some(&cancel), None);
+    assert!(cancelled.is_err());
+    assert_eq!(ec.get_reg(freeze_preset.manual_reg), freeze_preset.manual_value_on);
+    assert_eq!(ec.get_reg(freeze_preset.countdown_reg), 42);
+    assert_eq!(*bios.fan_levels.lock().unwrap(), (15, 17));
+
+    // 4. Heuristic scan excludes all 10 WRITE_REGISTERS, detects LE16 0xB0/0xB2, and rejects
+    //    a fake monotonic counter at 0x90 that fails to return to idle in verification dump.
+    let make_dump = |cpu_rpm: u16, gpu_rpm: u16, counter_rpm: u16, write_val: u8| -> [u8; 256] {
+        let mut d = [0u8; 256];
+        for &wreg in &WRITE_REGISTERS {
+            d[wreg as usize] = write_val;
+        }
+        d[0xB0] = (cpu_rpm & 0xFF) as u8;
+        d[0xB1] = (cpu_rpm >> 8) as u8;
+        d[0xB2] = (gpu_rpm & 0xFF) as u8;
+        d[0xB3] = (gpu_rpm >> 8) as u8;
+        d[0x90] = (counter_rpm & 0xFF) as u8;
+        d[0x91] = (counter_rpm >> 8) as u8;
+        d
+    };
+    let samples = vec![
+        ScanSample::new(0, make_dump(1200, 1000, 1100, 10)),
+        ScanSample::new(30, make_dump(2400, 2200, 2500, 25)),
+        ScanSample::new(70, make_dump(3900, 3600, 4000, 40)),
+        ScanSample::new(95, make_dump(5200, 4900, 5500, 54)),
+    ];
+    // Verification dump returns fans to idle, while fake counter keeps climbing to 6200!
+    let verify = make_dump(1300, 1100, 6200, 10);
+    let scan = EcDiffScanner::scan_samples(&samples, Some(&verify)).expect("Scan samples");
+    assert!(scan.verification_used);
+    assert!(scan.is_plausible());
+    assert_eq!(scan.cpu_fan.as_ref().unwrap().offset, 0xB0);
+    assert_eq!(scan.cpu_fan.as_ref().unwrap().mode, RpmEncoding::LittleEndian16);
+    assert_eq!(scan.gpu_fan.as_ref().unwrap().offset, 0xB2);
+    assert!(
+        scan.all.iter().all(|c| !WRITE_REGISTERS.contains(&c.offset)),
+        "WRITE_REGISTERS must never appear in ScanResult::all"
+    );
+    assert!(
+        scan.rejected_by_verification.iter().any(|c| c.offset == 0x90),
+        "Non-returning monotonic counter at 0x90 must be rejected by verification"
+    );
+}
+
+/// E2E-T5-003 [M3 PowerPolicy]: ThermalPanic hysteresis, coordinated ExecutionStateBackend
+/// between BatteryGlitchGuard and DisplayOffKeepAwakeGuard, resume grace, and heartbeat pause on battery.
+#[test]
+fn t5_003_m3_power_policy_thermal_panic_and_coordinated_guards() {
+    let cfg = AppConfig {
+        thermal_panic_enabled: true,
+        thermal_panic_temperature: 95,
+        thermal_panic_hysteresis: 5,
+        battery_glitch_guard: true,
+        battery_glitch_drop_percent: 20,
+        battery_glitch_window_ms: 5000,
+        battery_glitch_hold_ms: 10000,
+        ac_flicker_guard: true,
+        ac_flicker_hold_ms: 1000,
+        ac_flicker_confirm_samples: 1,
+        display_off_keep_awake: true,
+        bios_heartbeat_interval_ms: 5000,
+        bios_heartbeat_pause_on_battery: true,
+        ..Default::default()
+    };
+
+    let power = Arc::new(MockPowerStatusSource::new(true, Some(90)));
+    let clock = Arc::new(MockClock::new());
+    let exec = RecordingExecBackend::new();
+
+    let mut policy = PowerPolicy::with_backends(&cfg, power.clone(), clock.clone(), exec.clone());
+
+    // Initial tick on AC at 70 C
+    let d0 = policy.tick(Some(70));
+    assert!(d0.is_on_ac);
+    assert_eq!(d0.thermal_panic, ThermalPanicAction::None);
+    assert!(!d0.thermal_panic_active);
+
+    // ThermalPanic engages at >= 95 C, holds at 91 C, releases at <= 90 C
+    let d_hot = policy.tick(Some(96));
+    assert_eq!(d_hot.thermal_panic, ThermalPanicAction::EngageMaxFan);
+    assert!(d_hot.thermal_panic_active);
+    let d_hold = policy.tick(Some(91));
+    assert_eq!(d_hold.thermal_panic, ThermalPanicAction::None);
+    assert!(d_hold.thermal_panic_active);
+    let d_cool = policy.tick(Some(90));
+    assert_eq!(d_cool.thermal_panic, ThermalPanicAction::Release);
+    assert!(!d_cool.thermal_panic_active);
+
+    // Coordinated wake-lock: DisplayOff asserts ES_SYSTEM_REQUIRED
+    assert!(policy.on_display_off());
+    assert_eq!(
+        exec.last_flags(),
+        Some(ES_CONTINUOUS_FLAG | ES_SYSTEM_REQUIRED_FLAG)
+    );
+
+    // Battery glitch drop 90% -> 5% triggers BatteryGlitchGuard hold too
+    power.set_status(true, Some(5), 8);
+    clock.advance(Duration::from_millis(500));
+    let d_glitch = policy.tick(Some(60));
+    assert_eq!(
+        d_glitch.battery_glitch_event,
+        BatteryGlitchEvent::GlitchAsserted {
+            prior_percent: 90,
+            current_percent: 5,
+        }
+    );
+    assert!(d_glitch.battery_guard_held);
+
+    // Releasing DisplayOff while BatteryGlitchGuard still holds MUST keep ES_SYSTEM_REQUIRED active
+    assert!(policy.on_display_wake());
+    assert_eq!(
+        exec.last_flags(),
+        Some(ES_CONTINUOUS_FLAG | ES_SYSTEM_REQUIRED_FLAG),
+        "Releasing DisplayOff must not drop BatteryGlitchGuard wake-lock"
+    );
+
+    // After battery reading recovers to 90% and hold expires (10s), wake-lock releases to ES_CONTINUOUS
+    power.set_status(true, Some(90), 8);
+    clock.advance(Duration::from_secs(11));
+    let d_rel = policy.tick(Some(60));
+    assert_eq!(d_rel.battery_glitch_event, BatteryGlitchEvent::Released);
+    assert!(!d_rel.battery_guard_held);
+    assert_eq!(exec.last_flags(), Some(ES_CONTINUOUS_FLAG));
+
+    // BIOS heartbeat fires on AC after interval
+    assert!(d_rel.bios_heartbeat_due);
+
+    // Resume grace pauses BIOS heartbeat until grace expires
+    let ec = MockEcIo::new([0u8; 256]);
+    policy.notify_resume_with_ec(Duration::from_secs(15), Some(&ec));
+    assert!(policy.is_in_resume_grace());
+    assert!(!policy.should_allow_bios_heartbeat());
+    assert!(ec.is_in_resume_grace());
+
+    clock.advance(Duration::from_secs(16));
+    let d_after_grace = policy.tick(Some(55));
+    assert!(!d_after_grace.in_resume_grace);
+    assert!(d_after_grace.bios_heartbeat_due);
+
+    // Transition to Battery pauses BIOS heartbeat when bios_heartbeat_pause_on_battery == true
+    power.set_status(false, Some(85), 1);
+    let _ = policy.tick(Some(55));
+    clock.advance(Duration::from_secs(2));
+    let d_batt = policy.tick(Some(55));
+    assert_eq!(d_batt.ac_transition, AcTransition::ToBattery);
+    assert!(!d_batt.is_on_ac);
+    clock.advance(Duration::from_secs(10));
+    let d_batt_hb = policy.tick(Some(55));
+    assert!(
+        !d_batt_hb.bios_heartbeat_due,
+        "BIOS heartbeat must pause on battery"
+    );
+}
+
+/// E2E-T5-004 [M3 BatteryCareClient]: Mock WMI InstrumentedBIOS query/set + error codes + legacy 0x24 fallback.
+#[test]
+fn t5_004_m3_battery_care_mock_wmi_and_legacy_0x24() {
+    let transport = Arc::new(MockBatteryTransport::new(vec![
+        (BATTERY_CARE_SETTING_NAME, "50%,*80%,100%"),
+        ("Adaptive Battery Optimizer", "*Enabled,Disabled"),
+        ("Fast Boot", "*Enabled,Disabled"),
+    ]));
+    let client = WmiBatteryCareClient::with_transport(Box::new(SharedBatteryTransport(
+        transport.clone(),
+    )));
+
+    // Lists only battery settings (2 of 3)
+    let battery_settings = client.list_battery_settings().expect("List battery settings");
+    assert_eq!(battery_settings.len(), 2);
+    assert_eq!(battery_settings[0].active_value, "80%");
+
+    // Current limit parses starred 80%
+    assert_eq!(
+        client.get_battery_care_limit().expect("Get limit"),
+        Some(BatteryCareLimit::Percent80)
+    );
+
+    // Set limit 50% with optional BIOS password -> return code 0 succeeds
+    client
+        .set_battery_care_limit(BatteryCareLimit::Percent50, Some("biospass"))
+        .expect("Set 50%");
+    assert_eq!(
+        transport.calls.lock().unwrap().as_slice(),
+        &[(
+            BATTERY_CARE_SETTING_NAME.to_string(),
+            "50%".to_string(),
+            "biospass".to_string(),
+        )]
+    );
+
+    // Non-zero return code (6 = Access Denied) returns structured error
+    *transport.return_code.lock().unwrap() = 6;
+    let err = client
+        .set_battery_care_limit(BatteryCareLimit::Percent100, None)
+        .unwrap_err();
+    assert!(err.to_string().contains("Access denied"));
+
+    // Legacy hpqBIntM BIOS 0x24 fallback routes through BiosCmd::Default (0x20008), cmd_type 0x24
+    let bios = MockBiosClient::new("8746");
+    legacy_set_battery_care(&bios, true).expect("Legacy set");
+    let _ = legacy_get_battery_care(&bios).expect("Legacy get");
+    let expected_op = format!("send_raw(0x{:X},0x24)", BiosCmd::Default as u32);
+    assert_eq!(
+        bios.ops()
+            .iter()
+            .filter(|op| *op == &expected_op)
+            .count(),
+        2
+    );
+}
+
+/// E2E-T5-005 [M3 Win32TaskScheduler]: Task Scheduler v1.2 XML structure, XML escaping, and enabled parsing.
+#[test]
+fn t5_005_m3_win32_task_scheduler_xml_and_escaping() {
+    let gui_spec = TaskDefinitionSpec::for_kind(TaskKind::Gui, r"C:\Apps & Tools\<Omen>\omenmon.exe");
+    let gui_xml = build_task_xml(&gui_spec);
+    assert!(gui_xml.contains("<LogonTrigger>"));
+    assert!(gui_xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
+    assert!(gui_xml.contains("<LogonType>InteractiveToken</LogonType>"));
+    assert!(gui_xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+    assert!(gui_xml.contains("C:\\Apps &amp; Tools\\&lt;Omen&gt;\\omenmon.exe"));
+    assert!(gui_xml.contains("<Arguments>-Run Gui</Arguments>"));
+    assert!(parse_task_enabled_from_xml(&gui_xml));
+
+    for kind in [TaskKind::Key, TaskKind::Mux] {
+        let mut spec = TaskDefinitionSpec::for_kind(kind, r"C:\OmenMon\omenmon.exe");
+        spec.enabled = false;
+        let xml = build_task_xml(&spec);
+        assert!(!xml.contains("<LogonTrigger>"));
+        assert!(xml.contains("<Triggers />"));
+        assert!(!parse_task_enabled_from_xml(&xml));
+    }
+
+    // Omitted <Settings><Enabled> defaults to true per Windows Task Scheduler schema
+    assert!(parse_task_enabled_from_xml(
+        "<Task><Settings><Priority>7</Priority></Settings></Task>"
+    ));
+}
+
+// ============================================================================
+// Tier 5B: Production M5 Headless HardwareActor & IoMon.ttf Rasterizer (2 tests)
+// ============================================================================
+
+/// E2E-T5-006 [M5 HardwareActor]: 0..100 -> 0..54/55 slider scaling, 4-zone RGB HP order preservation,
+/// read-then-toggle backlight, and Resume/AC power events.
+#[test]
+fn t5_006_m5_hardware_actor_scaling_4zone_rgb_and_power_events() {
+    // Helper to build headless ActorDeps with deterministic mocks
+    let make_deps = |board_id: &str, ec: Arc<MockEcIo>, bios: Arc<MockBiosClient>| -> ActorDeps {
+        let cfg = AppConfig {
+            fan_data_pipe_server: false,
+            ..Default::default()
+        };
+        let platform = Platform::from_config_and_interfaces(
+            board_id,
+            &cfg,
+            Some(bios),
+            Some(ec),
+            None,
+        );
+        ActorDeps {
+            platform,
+            config: cfg,
+            config_path: None,
+            autocal_path: None,
+            battery_care: None,
+            display: MockDisplayController::new(165),
+            task_scheduler: Some(Arc::new(MockTaskSchedulerBackend::new())),
+            wmi: Some(Arc::new(MockWmiSysInfo::with_product(board_id, "SN-SECRET-999"))),
+            power_source: Arc::new(MockPowerStatusSource::new(true, Some(92))),
+            exec_state: RecordingExecBackend::new(),
+            clock: Arc::new(MockClock::new()),
+            fan_data_pipe_name: Some(unique_fan_data_pipe_name()),
+            poll_interval: Duration::from_secs(60),
+            autocal_sweep_config: None,
+        }
+    };
+
+    // 1. Freeze board 8C30: 100% -> 54, 50% -> 27
+    let ec_freeze = Arc::new(MockEcIo::new([0u8; 256]));
+    let bios_freeze = Arc::new(MockBiosClient::new("8C30"));
+    let (tx_f, rx_f) = mpsc::channel();
+    let actor_f = HardwareActor::spawn_with_deps(
+        make_deps("8C30", ec_freeze, bios_freeze.clone()),
+        move |s| {
+            let _ = tx_f.send(s);
+        },
+    );
+    let init_f = wait_snapshot(&rx_f);
+    assert!(init_f.has_max_fan_freeze);
+    assert_eq!(init_f.fan_writable_ceiling, 54);
+
+    actor_f.send(ActorCommand::SetManualFanPercent(100));
+    let snap_100 = wait_snapshot(&rx_f);
+    assert_eq!(snap_100.fan_levels, (54, 54));
+    assert_eq!(*bios_freeze.fan_levels.lock().unwrap(), (54, 54));
+
+    actor_f.send(ActorCommand::SetManualFanPercent(50));
+    let snap_50 = wait_snapshot(&rx_f);
+    assert_eq!(snap_50.fan_levels, (27, 27));
+    actor_f.shutdown();
+
+    // 2. Normal board 8BCD: 100% -> 55, 4-zone RGB order preservation, Resume & AC events
+    let mut regs = [0u8; 256];
+    regs[0x57] = 58;
+    let ec_norm = Arc::new(MockEcIo::new(regs));
+    let bios_norm = Arc::new(MockBiosClient::new("8BCD"));
+    *bios_norm.color_table.lock().unwrap() = ColorTable {
+        zone_count: 3,
+        zones: [
+            RgbColor::new(11, 22, 33),   // Zone 0: Right
+            RgbColor::new(44, 55, 66),   // Zone 1: Mid
+            RgbColor::new(77, 88, 99),   // Zone 2: Left
+            RgbColor::new(100, 110, 120), // Zone 3: WASD
+        ],
+    };
+    *bios_norm.backlight.lock().unwrap() = Backlight::On;
+
+    let (tx_n, rx_n) = mpsc::channel();
+    let actor_n = HardwareActor::spawn_with_deps(
+        make_deps("8BCD", ec_norm.clone(), bios_norm.clone()),
+        move |s| {
+            let _ = tx_n.send(s);
+        },
+    );
+    let init_n = wait_snapshot(&rx_n);
+    assert!(!init_n.has_max_fan_freeze);
+    assert_eq!(init_n.fan_writable_ceiling, 55);
+
+    // 100% slider -> 55
+    actor_n.send(ActorCommand::SetManualFanPercent(100));
+    let snap_n100 = wait_snapshot(&rx_n);
+    assert_eq!(snap_n100.fan_levels, (55, 55));
+
+    // Update Zone 1 (Mid) only -> Zones 0, 2, 3 preserved in HP canonical order
+    actor_n.send(ActorCommand::SetZoneColor {
+        zone: 1,
+        color: RgbColor::new(200, 10, 250),
+    });
+    let snap_rgb = wait_snapshot(&rx_n);
+    assert_eq!(snap_rgb.color_table.zones[0], RgbColor::new(11, 22, 33));
+    assert_eq!(snap_rgb.color_table.zones[1], RgbColor::new(200, 10, 250));
+    assert_eq!(snap_rgb.color_table.zones[2], RgbColor::new(77, 88, 99));
+    assert_eq!(snap_rgb.color_table.zones[3], RgbColor::new(100, 110, 120));
+
+    // Backlight toggle reads BIOS (On) then writes Off
+    actor_n.send(ActorCommand::ToggleBacklight);
+    let snap_bl = wait_snapshot(&rx_n);
+    assert!(!snap_bl.backlight_enabled);
+    assert_eq!(*bios_norm.backlight.lock().unwrap(), Backlight::Off);
+
+    // Resume event arms 15s EC & policy grace; AC event succeeds cleanly
+    actor_n.send(ActorCommand::PowerEvent(PowerEvent::Resume));
+    let snap_res = wait_snapshot(&rx_n);
+    assert!(snap_res.guards.in_resume_grace);
+    assert!(ec_norm.is_in_resume_grace());
+
+    actor_n.send(ActorCommand::PowerEvent(PowerEvent::AcChange));
+    let _snap_ac = wait_snapshot(&rx_n);
+
+    actor_n.shutdown();
+}
+
+/// E2E-T5-007 [M5 IoMon.ttf Rasterization]: Dynamic RGBA tray badge generation across
+/// temperature ranges, °C/°F formatting, background modes, and tiny size clamping.
+#[test]
+fn t5_007_m5_iomon_ttf_badge_rasterization_and_extremes() {
+    assert_eq!(celsius_to_fahrenheit(0), 32);
+    assert_eq!(celsius_to_fahrenheit(100), 212);
+    assert_eq!(format_badge_text(0, false), "--");
+    assert_eq!(format_badge_text(99, false), "99");
+    assert_eq!(format_badge_text(120, false), "99");
+    assert_eq!(format_badge_text(99, true), "210");
+
+    for &(temp, fahrenheit, has_bg) in &[
+        (0u8, false, false),
+        (42u8, false, false),
+        (68u8, false, true),
+        (95u8, false, true),
+        (95u8, true, false),
+        (99u8, true, true),
+    ] {
+        let icon = render_temperature_badge(temp, fahrenheit, has_bg, DEFAULT_ICON_SIZE)
+            .expect("Rasterize IoMon.ttf badge");
+        assert_eq!(icon.width, DEFAULT_ICON_SIZE);
+        assert_eq!(icon.height, DEFAULT_ICON_SIZE);
+        assert_eq!(
+            icon.rgba.len(),
+            (DEFAULT_ICON_SIZE * DEFAULT_ICON_SIZE * 4) as usize
+        );
+        assert!(
+            icon.non_transparent_pixels() > 10,
+            "Badge for ({}, F={}, bg={}) rendered blank",
+            temp,
+            fahrenheit,
+            has_bg
+        );
+    }
+
+    // Extreme tiny size (0 or 4) clamps cleanly to >= 16 without panic
+    let clamped = render_temperature_badge(55, false, true, 0).expect("Clamped size");
+    assert_eq!(clamped.width, 16);
+    assert_eq!(clamped.height, 16);
+    assert_eq!(clamped.rgba.len(), 16 * 16 * 4);
+}
+
+// ============================================================================
+// Tier 5C: Adversarial Fuzz & Stress Tests (4 tests)
+// ============================================================================
+
+/// E2E-T5-008 [Adversarial XML]: XXE, billion-laughs, truncated XML, deep nesting,
+/// and numeric overflows are safely rejected without panics across all XML parsers.
+#[test]
+fn t5_008_adversarial_xml_xxe_truncated_and_malformed_fuzz() {
+    let deep_nested = format!(
+        "{}<OmenMon/>{}",
+        "<a>".repeat(200),
+        "</a>".repeat(200)
+    );
+    let adversarial_payloads: &[&str] = &[
+        "",
+        "   \r\n\t  ",
+        "not xml at all <<<>>>",
+        "<?xml version=\"1.0\"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM \"file:///C:/Windows/win.ini\">]><OmenMon><Config><FanProgramDefault>&xxe;</FanProgramDefault></Config></OmenMon>",
+        "<!DOCTYPE lolz [<!ENTITY lol \"lol\"><!ENTITY lol2 \"&lol;&lol;&lol;&lol;\">]><OmenMon>&lol2;</OmenMon>",
+        "<OmenMon><Config><AutoConfig>true</AutoConfig>", // truncated unclosed
+        "<OmenMon><Models><Model><ProductId>8BCD</ProductId><TempCpuReg>999999999999999999999</TempCpuReg></Model></Models></OmenMon>",
+        "<OmenMon><Models><Model><ProductId>8BCD</ProductId><TempCpuReg>-50</TempCpuReg></Model></Models></OmenMon>",
+        "<OmenMonAutoCal><ProductId>8BCD</ProductId><CpuReg>0xB0</CpuReg>", // truncated autocal
+        "<!DOCTYPE x><OmenMonAutoCal><ProductId>8BCD</ProductId></OmenMonAutoCal>",
+        "<OmenMonFanProfile><Name>Broken</Name><Levels><Level><Temperature>70</Temperature>", // truncated profile
+        "<!DOCTYPE x><OmenMonFanProfile><Name>XXE</Name></OmenMonFanProfile>",
+        &deep_nested,
+    ];
+
+    for payload in adversarial_payloads {
+        // Must NEVER panic; malformed/XXE/truncated payloads return Err cleanly
+        let cfg_res = AppConfig::from_xml_str(payload);
+        if payload.contains("<!DOCTYPE") || payload.trim().is_empty() || !payload.contains("</OmenMon>") {
+            assert!(
+                cfg_res.is_err(),
+                "AppConfig::from_xml_str should reject adversarial payload: {}",
+                &payload[..payload.len().min(80)]
+            );
+        }
+
+        let models_res = parse_models_from_xml(payload);
+        if payload.contains("<!DOCTYPE") || payload.trim().is_empty() || !payload.contains("</OmenMon>") {
+            assert!(
+                models_res.is_empty(),
+                "parse_models_from_xml should return empty map on adversarial payload"
+            );
+        }
+
+        let ac_res = parse_autocal_xml(payload);
+        assert!(
+            ac_res.is_err(),
+            "parse_autocal_xml should reject non-valid payload: {}",
+            &payload[..payload.len().min(80)]
+        );
+
+        let mut cfg = AppConfig::default();
+        let prof_res = cfg.import_fan_program_from_str(payload);
+        assert!(
+            prof_res.is_err(),
+            "import_fan_program_from_str should reject adversarial payload"
+        );
+
+        // Task Scheduler enabled parser must never panic on any malformed input
+        let _ = parse_task_enabled_from_xml(payload);
+    }
+}
+
+/// E2E-T5-009 [Adversarial Bounds]: Extreme temperatures (0..=255), durations (u64::MAX),
+/// invalid curves, and degenerate ThermalPanic thresholds never panic or overflow.
+#[test]
+fn t5_009_adversarial_extreme_temps_durations_and_curve_bounds() {
+    // 1. FanCurve error rejections
+    assert_eq!(FanCurve::from_points(&[], 55), Err(FanCurveError::Empty));
+    assert_eq!(
+        FanCurve::from_points(&[FanCurvePoint::new(100, 30, 30)], 55),
+        Err(FanCurveError::TemperatureOutOfRange(100))
+    );
+    assert_eq!(
+        FanCurve::from_points(&[FanCurvePoint::new(u8::MAX, 30, 30)], 55),
+        Err(FanCurveError::TemperatureOutOfRange(u8::MAX))
+    );
+    assert_eq!(
+        FanCurve::from_points(&[FanCurvePoint::new(50, 56, 30)], 55),
+        Err(FanCurveError::CpuLevelOutOfRange { level: 56, max: 55 })
+    );
+    assert_eq!(
+        FanCurve::from_points(&[FanCurvePoint::new(50, 30, 55)], 54),
+        Err(FanCurveError::GpuLevelOutOfRange { level: 55, max: 54 })
+    );
+    assert_eq!(
+        FanCurve::from_points(
+            &[
+                FanCurvePoint::new(60, 20, 20),
+                FanCurvePoint::new(60, 35, 35)
+            ],
+            55
+        ),
+        Err(FanCurveError::DuplicateTemperature(60))
+    );
+
+    // Valid curve evaluated across full 0..=255 u8 temperature space without panic
+    let curve = FanCurve::from_points(
+        &[
+            FanCurvePoint::new(0, 0, 0),
+            FanCurvePoint::new(55, 25, 22),
+            FanCurvePoint::new(99, 54, 54),
+        ],
+        54,
+    )
+    .expect("Valid curve")
+    .with_hysteresis(u8::MAX);
+    for t in 0..=u8::MAX {
+        let [c, g] = curve.evaluate_levels(t);
+        assert!(c <= 54 && g <= 54);
+        let ([ch, gh], _) = curve.evaluate_levels_with_hysteresis(t, Some(99));
+        assert!(ch <= 54 && gh <= 54);
+    }
+
+    // 2. Degenerate ThermalPanicGuard configs are safely disabled (no panic / stuck panic)
+    for (trigger, hyst) in [(0u8, 0u8), (0, 5), (90, 90), (90, 95), (u8::MAX, u8::MAX)] {
+        let mut guard = ThermalPanicGuard::new(true, trigger, hyst);
+        assert!(!guard.is_effectively_enabled());
+        assert_eq!(guard.evaluate(u8::MAX), ThermalPanicAction::None);
+        assert_eq!(guard.evaluate(0), ThermalPanicAction::None);
+        assert!(!guard.is_active());
+    }
+
+    // 3. EmbeddedController::notify_resume(u64::MAX) does not overflow Instant::now() + dur
+    let ec = EmbeddedController::with_backends(
+        Box::new(MockEcPortIo::new([0u8; 256])),
+        Box::new(MockEcLockBackend::new()),
+    );
+    ec.notify_resume(u64::MAX);
+    assert!(ec.is_in_resume_grace());
+    ec.notify_resume(0);
+    assert!(!ec.is_in_resume_grace());
+
+    // 4. PowerPolicy::notify_resume(Duration::MAX) does not overflow Instant
+    let mut policy = PowerPolicy::with_backends(
+        &AppConfig::default(),
+        Arc::new(MockPowerStatusSource::new(true, Some(100))),
+        Arc::new(MockClock::new()),
+        RecordingExecBackend::new(),
+    );
+    policy.notify_resume(Duration::MAX);
+    let _ = policy.tick(Some(u8::MAX));
+}
+
+/// E2E-T5-010 [Adversarial Pipe Storm]: 8-thread concurrent connect/disconnect storm + stalled client
+/// against production FanDataPipeServer under continuous publishing, followed by prompt stop().
+#[test]
+fn t5_010_adversarial_concurrent_fandata_pipe_connect_disconnect_storm() {
+    let pipe_name = unique_fan_data_pipe_name();
+    let server = Arc::new(
+        FanDataPipeServer::with_pipe_name(&pipe_name)
+            .with_write_timeout(Duration::from_millis(25)),
+    );
+    server.start_listening().expect("Start FanDataPipeServer");
+    server.publish(2000, 1800);
+
+    // Keep one stalled client that NEVER reads to verify overlapped timeout pruning under load
+    let _stalled = FanDataTestClient::connect(&pipe_name).expect("Connect stalled client");
+    assert!(wait_for_fandata_clients(&server, 1, Duration::from_secs(2)));
+
+    // Spawn 6 churn threads connecting, reading 1 cached frame, and abruptly dropping
+    let mut workers = Vec::new();
+    for tid in 0..6usize {
+        let p = pipe_name.clone();
+        workers.push(thread::spawn(move || {
+            let mut frames_ok = 0usize;
+            for _ in 0..15 {
+                if let Ok(mut client) = FanDataTestClient::connect(&p) {
+                    if let Ok(frame) = client.read_line_json() {
+                        assert!(frame.cpu >= 1500 && frame.gpu >= 1500);
+                        frames_ok += 1;
+                    }
+                    drop(client);
+                }
+            }
+            assert!(
+                frames_ok > 0,
+                "Churn thread {} should receive at least one valid frame",
+                tid
+            );
+        }));
+    }
+
+    // Continuously publish 250 ticks while clients churn and stalled client overflows its 4KB buffer
+    let pub_start = Instant::now();
+    for i in 0..250i32 {
+        server.publish(2000 + i, 1800 + i);
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        pub_start.elapsed() < Duration::from_secs(10),
+        "Publisher blocked excessively during pipe storm"
+    );
+
+    for w in workers {
+        w.join().expect("Churn worker panicked");
+    }
+
+    let stop_start = Instant::now();
+    server.stop();
+    assert!(!server.is_running());
+    assert_eq!(server.client_count(), 0);
+    assert!(
+        stop_start.elapsed() < Duration::from_secs(1),
+        "FanDataPipeServer::stop() took too long after storm"
+    );
+}
+
+/// E2E-T5-011 [Adversarial IPC Storm]: Concurrent invalid, oversized, control-char, and valid
+/// commands hammered against production IpcServer without panics, hangs, or server death.
+#[test]
+fn t5_011_adversarial_gui_ipc_invalid_oversized_and_concurrent_storm() {
+    let pipe_name = unique_gui_ipc_pipe_name();
+    let received = Arc::new(Mutex::new(Vec::<IpcCommand>::new()));
+    let rx = Arc::clone(&received);
+    let server = IpcServer::with_pipe_name(&pipe_name, move |cmd| {
+        rx.lock().unwrap().push(cmd);
+    });
+    assert!(server.is_running());
+
+    let mut workers = Vec::new();
+    for tid in 0..4usize {
+        let p = pipe_name.clone();
+        workers.push(thread::spawn(move || {
+            let payloads = [
+                ("show\n", true),
+                ("fanmax=maybe\n", false),
+                ("fanmode=\n", false),
+                ("\0\0\r\n", false),
+                ("DROP TABLE fans;\n", false),
+                ("  FANMAX=off  \r\n", true),
+                ("fanmode=Performance\n", true),
+                ("toggle\n", true),
+            ];
+            for round in 0..4 {
+                for &(payload, expect_ok) in &payloads {
+                    let reply = send_gui_ipc_message(&p, payload).unwrap_or_else(|e| {
+                        panic!("Worker {} round {} send failed: {}", tid, round, e)
+                    });
+                    if expect_ok {
+                        assert_eq!(reply, "OK\n", "Expected OK for valid payload");
+                    } else {
+                        assert!(
+                            reply.starts_with("ERR:"),
+                            "Expected ERR for invalid payload {:?}, got {:?}",
+                            payload,
+                            reply
+                        );
+                    }
+                }
+            }
+        }));
+    }
+
+    for w in workers {
+        w.join().expect("IPC storm worker panicked");
+    }
+
+    // Oversized >512B message triggers ERROR_MORE_DATA on 512B message-mode buffer:
+    // server must safely reject/drop it without crashing and immediately handle follow-up commands.
+    let oversized = format!("fanmode={}\n", "X".repeat(900));
+    let _ = send_gui_ipc_message(&pipe_name, &oversized);
+    assert_eq!(
+        send_gui_ipc_message(&pipe_name, "quit\n").expect("Follow-up after oversized"),
+        "OK\n"
+    );
+
+    // 4 workers * 4 rounds * 4 valid commands + 1 follow-up quit = 65 valid commands dispatched
+    assert_eq!(received.lock().unwrap().len(), 65);
+
+    let stop_start = Instant::now();
+    server.stop();
+    assert!(!server.is_running());
+    assert!(
+        stop_start.elapsed() < Duration::from_secs(1),
+        "IpcServer::stop() must complete promptly after concurrent storm"
+    );
+}

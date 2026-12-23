@@ -57,6 +57,49 @@ impl EcLockBackend for EcMutex {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EcTimingConfig {
+    pub retry_limit: u32,
+    pub wait_limit: u32,
+    pub wait_spin_count: u32,
+    pub wait_yield_count: u32,
+    pub mutex_timeout_ms: u32,
+}
+
+impl Default for EcTimingConfig {
+    fn default() -> Self {
+        Self {
+            retry_limit: 3,
+            wait_limit: 30,
+            wait_spin_count: 5,
+            wait_yield_count: 10,
+            mutex_timeout_ms: 200,
+        }
+    }
+}
+
+impl EcTimingConfig {
+    pub fn from_app_config(cfg: &crate::config::AppConfig) -> Self {
+        Self {
+            retry_limit: u32::from(cfg.ec_retry_limit).max(1),
+            wait_limit: u32::from(cfg.ec_wait_limit).max(1),
+            wait_spin_count: u32::from(cfg.ec_wait_spin_count),
+            wait_yield_count: u32::from(cfg.ec_wait_yield_count),
+            mutex_timeout_ms: u32::from(cfg.ec_mutex_timeout),
+        }
+    }
+
+    fn sanitized(self) -> Self {
+        Self {
+            retry_limit: self.retry_limit.max(1),
+            wait_limit: self.wait_limit.max(1),
+            wait_spin_count: self.wait_spin_count,
+            wait_yield_count: self.wait_yield_count,
+            mutex_timeout_ms: self.mutex_timeout_ms,
+        }
+    }
+}
+
 pub struct EmbeddedController {
     driver: Box<dyn EcPortIo>,
     mutex: Box<dyn EcLockBackend>,
@@ -68,6 +111,7 @@ pub struct EmbeddedController {
     wait_limit: u32,
     wait_spin_count: u32,
     wait_yield_count: u32,
+    mutex_timeout_ms: u32,
 }
 
 // In-process lock to prevent multiple threads from calling EC concurrently
@@ -75,13 +119,30 @@ static EC_LOCAL_LOCK: Mutex<()> = Mutex::new(());
 
 impl EmbeddedController {
     pub fn open() -> EcResult<Self> {
+        Self::open_with_timing(EcTimingConfig::default())
+    }
+
+    pub fn open_with_timing(timing: EcTimingConfig) -> EcResult<Self> {
         let driver = PawnIoDriver::open()?;
         let mutex = EcMutex::open()?;
 
-        Ok(Self::with_backends(Box::new(driver), Box::new(mutex)))
+        Ok(Self::with_backends_and_timing(
+            Box::new(driver),
+            Box::new(mutex),
+            timing,
+        ))
     }
 
     pub fn with_backends(driver: Box<dyn EcPortIo>, mutex: Box<dyn EcLockBackend>) -> Self {
+        Self::with_backends_and_timing(driver, mutex, EcTimingConfig::default())
+    }
+
+    pub fn with_backends_and_timing(
+        driver: Box<dyn EcPortIo>,
+        mutex: Box<dyn EcLockBackend>,
+        timing: EcTimingConfig,
+    ) -> Self {
+        let timing = timing.sanitized();
         Self {
             driver,
             mutex,
@@ -89,10 +150,30 @@ impl EmbeddedController {
             resume_grace_until: Mutex::new(None),
             lock_timeout_count: AtomicU64::new(0),
             wait_read_fail_count: AtomicU64::new(0),
-            retry_limit: 3,
-            wait_limit: 30,
-            wait_spin_count: 5,
-            wait_yield_count: 10,
+            retry_limit: timing.retry_limit,
+            wait_limit: timing.wait_limit,
+            wait_spin_count: timing.wait_spin_count,
+            wait_yield_count: timing.wait_yield_count,
+            mutex_timeout_ms: timing.mutex_timeout_ms,
+        }
+    }
+
+    pub fn set_timing_config(&mut self, timing: EcTimingConfig) {
+        let timing = timing.sanitized();
+        self.retry_limit = timing.retry_limit;
+        self.wait_limit = timing.wait_limit;
+        self.wait_spin_count = timing.wait_spin_count;
+        self.wait_yield_count = timing.wait_yield_count;
+        self.mutex_timeout_ms = timing.mutex_timeout_ms;
+    }
+
+    pub fn timing_config(&self) -> EcTimingConfig {
+        EcTimingConfig {
+            retry_limit: self.retry_limit,
+            wait_limit: self.wait_limit,
+            wait_spin_count: self.wait_spin_count,
+            wait_yield_count: self.wait_yield_count,
+            mutex_timeout_ms: self.mutex_timeout_ms,
         }
     }
 
@@ -157,7 +238,7 @@ impl EmbeddedController {
     /// Read a single byte from an EC register with retry budget
     pub fn read_byte(&self, register: u8) -> EcResult<u8> {
         let _local_guard = EC_LOCAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _mutex_guard = self.acquire_lock(200)?;
+        let _mutex_guard = self.acquire_lock(self.mutex_timeout_ms)?;
 
         let val = self.read_byte_internal(register)?;
         self.trace.record_read(register, val);
@@ -168,7 +249,7 @@ impl EmbeddedController {
     /// Features torn-read protection: requires two consecutive identical word reads before trusting the value.
     pub fn read_word(&self, register: u8) -> EcResult<u16> {
         let _local_guard = EC_LOCAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _mutex_guard = self.acquire_lock(200)?;
+        let _mutex_guard = self.acquire_lock(self.mutex_timeout_ms)?;
 
         let mut previous: u16 = 0;
         let mut have_previous = false;
@@ -192,10 +273,10 @@ impl EmbeddedController {
             }
         }
 
-        if !seen_ok {
-            if let Some(err) = last_err {
-                return Err(err);
-            }
+        if !seen_ok
+            && let Some(err) = last_err
+        {
+            return Err(err);
         }
 
         Err(EcError::TornRead(register))
@@ -204,7 +285,7 @@ impl EmbeddedController {
     /// Write a single byte to an EC register with retry budget
     pub fn write_byte(&self, register: u8, value: u8) -> EcResult<()> {
         let _local_guard = EC_LOCAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _mutex_guard = self.acquire_lock(200)?;
+        let _mutex_guard = self.acquire_lock(self.mutex_timeout_ms)?;
 
         self.write_byte_with_retry(register, value)?;
         self.trace.record_write(register, value);
@@ -214,7 +295,7 @@ impl EmbeddedController {
     /// Write a 16-bit word to two consecutive registers (little-endian) under a single lock acquisition
     pub fn write_word(&self, register: u8, value: u16) -> EcResult<()> {
         let _local_guard = EC_LOCAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _mutex_guard = self.acquire_lock(200)?;
+        let _mutex_guard = self.acquire_lock(self.mutex_timeout_ms)?;
 
         let low = (value & 0xFF) as u8;
         let high = ((value >> 8) & 0xFF) as u8;
@@ -244,7 +325,7 @@ impl EmbeddedController {
     /// Atomic 256-byte EC dump under a single mutex lock (bypasses trace ring buffer to avoid flooding)
     pub fn dump(&self) -> EcResult<[u8; 256]> {
         let _local_guard = EC_LOCAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _mutex_guard = self.acquire_lock(1000)?;
+        let _mutex_guard = self.acquire_lock(self.mutex_timeout_ms.max(1000))?;
 
         let mut buffer = [0u8; 256];
         let mut any_ok = false;
@@ -450,10 +531,10 @@ mod tests {
                 return Ok(EcStatus::OutFull as u8);
             }
             if port == EcPort::Data as u32 {
-                if let Some(ref mut queue) = *self.read_queue.lock().unwrap() {
-                    if let Some(val) = queue.pop_front() {
-                        return Ok(val);
-                    }
+                if let Some(ref mut queue) = *self.read_queue.lock().unwrap()
+                    && let Some(val) = queue.pop_front()
+                {
+                    return Ok(val);
                 }
                 let reg = self.pending_reg.lock().unwrap().unwrap_or(0);
                 return Ok(self.regs.lock().unwrap()[reg as usize]);
@@ -789,7 +870,7 @@ mod tests {
                 }
                 if port == EcPort::Data as u32 {
                     let idx = self.reads_seen.fetch_add(1, Ordering::SeqCst);
-                    return Ok(if idx % 2 == 0 { 0x34 } else { 0x12 });
+                    return Ok(if idx.is_multiple_of(2) { 0x34 } else { 0x12 });
                 }
                 Ok(0)
             }
@@ -846,5 +927,65 @@ mod tests {
         assert!(ec.is_in_resume_grace());
         ec.notify_resume(0);
         assert!(!ec.is_in_resume_grace());
+    }
+
+    #[test]
+    fn test_custom_timing_config_from_app_config_and_injection() {
+        let mut cfg = crate::config::AppConfig::code_defaults();
+        cfg.ec_retry_limit = 5;
+        cfg.ec_wait_limit = 4;
+        cfg.ec_wait_spin_count = 1;
+        cfg.ec_wait_yield_count = 1;
+        cfg.ec_mutex_timeout = 75;
+
+        let timing = EcTimingConfig::from_app_config(&cfg);
+        assert_eq!(
+            timing,
+            EcTimingConfig {
+                retry_limit: 5,
+                wait_limit: 4,
+                wait_spin_count: 1,
+                wait_yield_count: 1,
+                mutex_timeout_ms: 75,
+            }
+        );
+
+        let ec_retry = EmbeddedController::with_backends_and_timing(
+            Box::new(ObNeverReadyPort),
+            Box::new(MockLock { fail_timeout: false }),
+            timing,
+        );
+        assert_eq!(ec_retry.timing_config(), timing);
+        assert!(matches!(
+            ec_retry.read_byte(0x57),
+            Err(EcError::WaitTimeout(_))
+        ));
+        assert_eq!(ec_retry.wait_read_fail_count(), 5);
+
+        let mut ec_timeout = EmbeddedController::with_backends_and_timing(
+            Box::new(MockEcPortIo::new([0u8; 256])),
+            Box::new(MockLock { fail_timeout: true }),
+            timing,
+        );
+        assert!(matches!(
+            ec_timeout.read_byte(0x57),
+            Err(EcError::MutexTimeout(75))
+        ));
+
+        let updated = EcTimingConfig {
+            retry_limit: 0,
+            wait_limit: 0,
+            wait_spin_count: 2,
+            wait_yield_count: 3,
+            mutex_timeout_ms: 123,
+        };
+        ec_timeout.set_timing_config(updated);
+        assert_eq!(ec_timeout.timing_config().retry_limit, 1);
+        assert_eq!(ec_timeout.timing_config().wait_limit, 1);
+        assert_eq!(ec_timeout.timing_config().mutex_timeout_ms, 123);
+        assert!(matches!(
+            ec_timeout.write_byte(0x2E, 0x10),
+            Err(EcError::MutexTimeout(123))
+        ));
     }
 }

@@ -1,0 +1,241 @@
+import { Button, LineEdit, Slider, Switch } from "std-widgets.slint";
+import { Card, ModeButton } from "common.slint";
+
+export component PowerGpuView inherits VerticalLayout {
+    in-out property <string> gpu-mode: "Hybrid";
+    in-out property <string> gpu-power: "Maximum";
+    in-out property <int> pl1-limit: 65;
+    in-out property <int> pl4-limit: 115;
+    in-out property <bool> memory-xmp-enabled: false;
+    in-out property <bool> idle-enabled: false;
+    in property <int> current-refresh-hz: 60;
+    in property <int> preset-refresh-high: 165;
+    in property <int> preset-refresh-low: 60;
+    in property <string> battery-care-str: "Unavailable";
+    in property <bool> battery-care-available: false;
+    in-out property <string> bios-password: "";
+
+    callback set-gpu-mode(string);
+    callback set-gpu-power(string);
+    callback apply-power-limits(int, int);
+    callback set-memory-xmp(bool);
+    callback set-idle(bool);
+    callback set-refresh-high();
+    callback set-refresh-low();
+    callback set-display-off();
+    callback set-battery-care(string, string);
+
+    spacing: 14px;
+
+    // GPU Mode & GPU Power
+    Card {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 12px;
+            Text {
+                text: "GPU Graphics Mode (MUX / Advanced Optimus)";
+                color: #ffffff;
+                font-size: 14px;
+                font-weight: 700;
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                ModeButton {
+                    text: "Hybrid";
+                    subtext: "iGPU + dGPU";
+                    active: root.gpu-mode == "Hybrid";
+                    clicked => { root.set-gpu-mode("Hybrid"); }
+                }
+                ModeButton {
+                    text: "Discrete";
+                    subtext: "dGPU Direct";
+                    active: root.gpu-mode == "Discrete";
+                    clicked => { root.set-gpu-mode("Discrete"); }
+                }
+                ModeButton {
+                    text: "Optimus";
+                    subtext: "Dynamic MUX";
+                    active: root.gpu-mode == "Optimus";
+                    clicked => { root.set-gpu-mode("Optimus"); }
+                }
+            }
+            Text {
+                text: "GPU Power TGP / Dynamic Boost:";
+                color: #9ca3af;
+                font-size: 12px;
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                ModeButton {
+                    text: "Minimum";
+                    subtext: "Base TGP";
+                    active: root.gpu-power == "Minimum";
+                    clicked => { root.set-gpu-power("Minimum"); }
+                }
+                ModeButton {
+                    text: "Medium";
+                    subtext: "Custom TGP";
+                    active: root.gpu-power == "Medium";
+                    clicked => { root.set-gpu-power("Medium"); }
+                }
+                ModeButton {
+                    text: "Maximum";
+                    subtext: "TGP + PPAB";
+                    active: root.gpu-power == "Maximum";
+                    clicked => { root.set-gpu-power("Maximum"); }
+                }
+            }
+        }
+    }
+
+    // CPU Power Limits, XMP, Idle
+    Card {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 12px;
+            Text {
+                text: "CPU Power Limits, Memory XMP & BIOS Idle";
+                color: #ffffff;
+                font-size: 14px;
+                font-weight: 700;
+            }
+            VerticalLayout {
+                spacing: 4px;
+                HorizontalLayout {
+                    alignment: space-between;
+                    Text { text: "PL1 (Sustained Power Limit)"; color: #9ca3af; font-size: 12px; }
+                    Text { text: root.pl1-limit + " W"; color: #00e5ff; font-size: 12px; font-weight: 700; }
+                }
+                Slider {
+                    minimum: 15;
+                    maximum: 150;
+                    value: root.pl1-limit;
+                    changed(v) => { root.pl1-limit = Math.round(v); }
+                }
+            }
+            VerticalLayout {
+                spacing: 4px;
+                HorizontalLayout {
+                    alignment: space-between;
+                    Text { text: "PL4 (Peak Instantaneous Limit)"; color: #9ca3af; font-size: 12px; }
+                    Text { text: root.pl4-limit + " W"; color: #ff2a5f; font-size: 12px; font-weight: 700; }
+                }
+                Slider {
+                    minimum: 35;
+                    maximum: 220;
+                    value: root.pl4-limit;
+                    changed(v) => { root.pl4-limit = Math.round(v); }
+                }
+            }
+            HorizontalLayout {
+                spacing: 16px;
+                alignment: space-between;
+                Button {
+                    text: "Apply PL1 / PL4 via BIOS";
+                    clicked => { root.apply-power-limits(root.pl1-limit, root.pl4-limit); }
+                }
+                Switch {
+                    text: "Memory XMP";
+                    checked: root.memory-xmp-enabled;
+                    toggled => {
+                        root.memory-xmp-enabled = !root.memory-xmp-enabled;
+                        root.set-memory-xmp(root.memory-xmp-enabled);
+                    }
+                }
+                Switch {
+                    text: "BIOS Idle Mode";
+                    checked: root.idle-enabled;
+                    toggled => {
+                        root.idle-enabled = !root.idle-enabled;
+                        root.set-idle(root.idle-enabled);
+                    }
+                }
+            }
+        }
+    }
+
+    // Display Refresh Rate & Battery Care
+    HorizontalLayout {
+        spacing: 12px;
+
+        Card {
+            VerticalLayout {
+                padding: 16px;
+                spacing: 10px;
+                Text {
+                    text: "Display Refresh Rate";
+                    color: #ffffff;
+                    font-size: 14px;
+                    font-weight: 700;
+                }
+                Text {
+                    text: "Current: " + root.current-refresh-hz + " Hz";
+                    color: #38bdf8;
+                    font-size: 12px;
+                    font-weight: 600;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    ModeButton {
+                        text: "High (" + root.preset-refresh-high + " Hz)";
+                        active: root.current-refresh-hz >= root.preset-refresh-high;
+                        clicked => { root.set-refresh-high(); }
+                    }
+                    ModeButton {
+                        text: "Low (" + root.preset-refresh-low + " Hz)";
+                        active: root.current-refresh-hz <= root.preset-refresh-low;
+                        clicked => { root.set-refresh-low(); }
+                    }
+                }
+                Button {
+                    text: "Turn Display Off (Modern Standby Keep-Awake)";
+                    clicked => { root.set-display-off(); }
+                }
+            }
+        }
+
+        Card {
+            VerticalLayout {
+                padding: 16px;
+                spacing: 10px;
+                Text {
+                    text: "HP Battery Care Charge Limit";
+                    color: #ffffff;
+                    font-size: 14px;
+                    font-weight: 700;
+                }
+                Text {
+                    text: "Current BIOS Limit: " + root.battery-care-str;
+                    color: root.battery-care-available ? #10b981 : #9ca3af;
+                    font-size: 12px;
+                    font-weight: 600;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    ModeButton {
+                        text: "50%";
+                        active: root.battery-care-str == "50%";
+                        clicked => { root.set-battery-care("50%", root.bios-password); }
+                    }
+                    ModeButton {
+                        text: "80%";
+                        subtext: "Longevity";
+                        active: root.battery-care-str == "80%";
+                        clicked => { root.set-battery-care("80%", root.bios-password); }
+                    }
+                    ModeButton {
+                        text: "100%";
+                        subtext: "Full Charge";
+                        active: root.battery-care-str == "100%";
+                        clicked => { root.set-battery-care("100%", root.bios-password); }
+                    }
+                }
+                LineEdit {
+                    placeholder-text: "Optional BIOS Setup Password (if configured)";
+                    input-type: password;
+                    text <=> root.bios-password;
+                }
+            }
+        }
+    }
+}

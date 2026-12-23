@@ -243,10 +243,10 @@ impl EcPortIo for MockEcPortIo {
             return Ok(EcStatus::OutFull as u8);
         }
         if port == EcPort::Data as u32 {
-            if let Some(ref mut q) = *self.read_queue.lock().unwrap() {
-                if let Some(val) = q.pop_front() {
-                    return Ok(val);
-                }
+            if let Some(ref mut q) = *self.read_queue.lock().unwrap()
+                && let Some(val) = q.pop_front()
+            {
+                return Ok(val);
             }
             let reg = self.pending_reg.lock().unwrap().unwrap_or(0);
             return Ok(self.regs.lock().unwrap()[reg as usize]);
@@ -256,13 +256,13 @@ impl EcPortIo for MockEcPortIo {
 
     fn write_io_port(&self, port: u32, value: u8) -> EcResult<()> {
         let idx = self.write_count.fetch_add(1, Ordering::SeqCst) as usize;
-        if let Some(limit) = *self.fail_after_writes.lock().unwrap() {
-            if idx >= limit {
-                return Err(EcError::ExecuteFailed(format!(
-                    "mock write_io_port(0x{:X}) injected failure at #{}",
-                    port, idx
-                )));
-            }
+        if let Some(limit) = *self.fail_after_writes.lock().unwrap()
+            && idx >= limit
+        {
+            return Err(EcError::ExecuteFailed(format!(
+                "mock write_io_port(0x{:X}) injected failure at #{}",
+                port, idx
+            )));
         }
         if self.fail_writes.load(Ordering::SeqCst) {
             return Err(EcError::ExecuteFailed(format!(
@@ -441,12 +441,13 @@ pub struct BiosCallRecord {
     pub out_size: usize,
 }
 
+type BiosResponseMap = HashMap<(u32, u32), VecDeque<BiosResult<(i32, Vec<u8>)>>>;
 type BiosHandler = Box<dyn Fn(u32, u32, Option<&[u8]>, usize) -> BiosResult<(i32, Vec<u8>)> + Send + Sync>;
 
 /// Deterministic mock for `BiosTransport` with call recording, scripted replies, and overlap check.
 pub struct MockBiosTransport {
     calls: Mutex<Vec<BiosCallRecord>>,
-    responses: Mutex<HashMap<(u32, u32), VecDeque<BiosResult<(i32, Vec<u8>)>>>>,
+    responses: Mutex<BiosResponseMap>,
     default_handler: Mutex<Option<BiosHandler>>,
     forbid_calls: AtomicBool,
     active_calls: AtomicUsize,

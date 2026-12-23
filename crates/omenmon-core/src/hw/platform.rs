@@ -251,14 +251,14 @@ impl Platform {
                 .unwrap_or(0xB7)
         };
 
-        if let Some(ref ec) = self.ec {
-            if let Ok(val) = ec.read_byte(gptm_reg) {
-                if val > 0 && val <= self.max_believable_temp {
-                    self.gpu_temp_observed = true;
-                    self.last_gpu_temp = val;
-                    return val;
-                }
-            }
+        if let Some(ref ec) = self.ec
+            && let Ok(val) = ec.read_byte(gptm_reg)
+            && val > 0
+            && val <= self.max_believable_temp
+        {
+            self.gpu_temp_observed = true;
+            self.last_gpu_temp = val;
+            return val;
         }
 
         self.last_gpu_temp = 0;
@@ -347,10 +347,10 @@ impl Platform {
     }
 
     pub fn get_fan_levels(&self) -> (u8, u8) {
-        if let Some(ref bios) = self.bios {
-            if let Ok(levels) = bios.get_fan_level() {
-                return levels;
-            }
+        if let Some(ref bios) = self.bios
+            && let Ok(levels) = bios.get_fan_level()
+        {
+            return levels;
         }
         if let Some(ref ec) = self.ec {
             let l0 = ec.read_byte(self.preset.fan_level_reg0).unwrap_or(0);
@@ -439,11 +439,12 @@ impl Platform {
     }
 
     pub fn set_fan_off(&self, off: bool) -> Result<()> {
-        if !self.fan_level_use_ec && off {
-            if let Some(ref bios) = self.bios {
-                bios.set_fan_level(0, 0)?;
-                return Ok(());
-            }
+        if !self.fan_level_use_ec
+            && off
+            && let Some(ref bios) = self.bios
+        {
+            bios.set_fan_level(0, 0)?;
+            return Ok(());
         }
         let ec = self.ec.as_ref().ok_or_else(|| {
             OmenError::Platform("EC interface required to switch fans off/on".into())
@@ -790,9 +791,11 @@ mod tests {
         let ec = MockEc::new(regs);
         let bios = MockBios::new("8BCD", 55, (20, 20));
 
-        let mut cfg = AppConfig::default();
-        cfg.fan_level_use_ec = true;
-        cfg.fan_level_need_manual = true;
+        let cfg = AppConfig {
+            fan_level_use_ec: true,
+            fan_level_need_manual: true,
+            ..Default::default()
+        };
 
         let plat = Platform::from_config_and_interfaces(
             "8BCD",

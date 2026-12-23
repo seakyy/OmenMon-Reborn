@@ -1,0 +1,351 @@
+import { Slider } from "std-widgets.slint";
+import { Card, StatCard, ModeButton, ActionChip, SensorItem } from "common.slint";
+
+export component DashboardView inherits VerticalLayout {
+    in property <bool> is-admin: false;
+    in property <bool> ec-available: false;
+    in property <bool> has-max-fan-freeze: false;
+    in property <bool> thermal-panic-active: false;
+    in property <bool> in-resume-grace: false;
+    in property <bool> unknown-model: false;
+    in property <string> board-id: "?";
+    in property <string> last-warning: "";
+    in property <string> status-message: "";
+
+    in property <bool> use-fahrenheit: false;
+    in property <string> temp-unit: "°C";
+    in property <string> cpu-temp-str: "--";
+    in property <float> cpu-temp-progress: 0.0;
+    in property <string> gpu-temp-str: "N/A";
+    in property <float> gpu-temp-progress: 0.0;
+    in property <bool> gpu-parked: true;
+    in property <bool> gpu-temp-observed: false;
+    in property <string> cpu-rpm-str: "0";
+    in property <float> cpu-rpm-progress: 0.0;
+    in property <string> gpu-rpm-str: "0";
+    in property <float> gpu-rpm-progress: 0.0;
+
+    in property <[SensorItem]> sensors;
+
+    in property <string> current-fan-mode: "Default";
+    in property <bool> is-fan-max: false;
+    in property <bool> is-fan-off: false;
+    in property <string> active-fan-program: "";
+    in property <[string]> fan-program-names;
+    in-out property <int> manual-fan-percent: 0;
+    in property <int> fan-level-cpu: 0;
+    in property <int> fan-level-gpu: 0;
+    in property <int> fan-writable-ceiling: 55;
+
+    callback set-fan-mode(string);
+    callback toggle-fan-max();
+    callback toggle-fan-off();
+    callback set-manual-fan-percent(int);
+    callback run-fan-program(string);
+    callback stop-fan-program();
+    callback toggle-fahrenheit();
+    callback open-contribute-dialog();
+
+    spacing: 14px;
+
+    // Thermal Panic urgent banner
+    if root.thermal-panic-active : Rectangle {
+        background: #450a0a;
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: #ef4444;
+        HorizontalLayout {
+            padding: 10px;
+            spacing: 8px;
+            Text {
+                text: "THERMAL PANIC ACTIVE — Emergency maximum cooling engaged!";
+                color: #fecaca;
+                font-size: 12px;
+                font-weight: 700;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    // Warning / Elevation / PawnIO / Resume grace banner
+    if root.last-warning != "" || !root.is-admin || !root.ec-available || root.in-resume-grace : Rectangle {
+        background: root.last-warning != "" ? #3b1d12 : #2e2209;
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: root.last-warning != "" ? #ea580c : #854d0e;
+        VerticalLayout {
+            padding: 10px;
+            spacing: 4px;
+            if root.last-warning != "" : Text {
+                text: "Warning: " + root.last-warning;
+                color: #fed7aa;
+                font-size: 11px;
+                font-weight: 600;
+                wrap: word-wrap;
+            }
+            if !root.is-admin || !root.ec-available : Text {
+                text: !root.is-admin
+                    ? "Not running as Administrator. BIOS commands may be limited and direct EC I/O (PawnIO) requires elevation."
+                    : "PawnIO EC driver unavailable — install PawnIO for live EC register access & fan telemetry.";
+                color: #fde047;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+            if root.in-resume-grace : Text {
+                text: "Post-resume EC grace period active — deferring non-critical EC writes while firmware settles.";
+                color: #93c5fd;
+                font-size: 11px;
+            }
+        }
+    }
+
+    // Unknown model prompt bar
+    if root.unknown-model : Rectangle {
+        background: #172554;
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: #3b82f6;
+        HorizontalLayout {
+            padding: 10px;
+            alignment: space-between;
+            Text {
+                text: "Board " + root.board-id + " is not in OmenMon.xml yet. Help add official support!";
+                color: #dbeafe;
+                font-size: 11px;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+            ActionChip {
+                text: "Contribute HW Data";
+                active: true;
+                clicked => { root.open-contribute-dialog(); }
+            }
+        }
+    }
+
+    // 2x2 Primary Telemetry Gauges
+    HorizontalLayout {
+        spacing: 12px;
+        StatCard {
+            title: "CPU Temperature";
+            value: root.cpu-temp-str;
+            unit: root.cpu-temp-str == "--" ? "" : root.temp-unit;
+            progress: root.cpu-temp-progress;
+            accent-color: root.cpu-temp-progress > 0.8 ? #ef4444 : (root.cpu-temp-progress > 0.65 ? #f59e0b : #10b981);
+            subtitle: root.cpu-temp-progress > 0.85 ? "High Thermal Load" : "MaxOfCputAndWmi";
+        }
+        StatCard {
+            title: "GPU Temperature";
+            value: root.gpu-parked ? "N/A" : root.gpu-temp-str;
+            unit: root.gpu-parked ? "" : root.temp-unit;
+            badge: root.gpu-parked ? (root.gpu-temp-observed ? "PARKED" : "UNOBSERVED") : "ACTIVE";
+            badge-color: root.gpu-parked ? #64748b : #06b6d4;
+            progress: root.gpu-parked ? 0.0 : root.gpu-temp-progress;
+            accent-color: root.gpu-temp-progress > 0.8 ? #ef4444 : (root.gpu-temp-progress > 0.65 ? #f59e0b : #06b6d4);
+            subtitle: root.gpu-parked ? "Discrete GPU Sleeping (Strict GPTM)" : "Discrete Graphics Core";
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 12px;
+        StatCard {
+            title: "CPU Fan Speed";
+            value: root.cpu-rpm-str;
+            unit: "RPM";
+            progress: root.cpu-rpm-progress;
+            accent-color: #ff2a5f;
+            subtitle: "Level " + root.fan-level-cpu + " / " + root.fan-writable-ceiling;
+        }
+        StatCard {
+            title: "GPU Fan Speed";
+            value: root.gpu-rpm-str;
+            unit: "RPM";
+            progress: root.gpu-rpm-progress;
+            accent-color: #00e5ff;
+            subtitle: "Level " + root.fan-level-gpu + " / " + root.fan-writable-ceiling;
+        }
+    }
+
+    // All 9 Temperature Sensors Overview
+    Card {
+        VerticalLayout {
+            padding: 14px;
+            spacing: 10px;
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: "All 9 Thermal Sensors";
+                    color: #ffffff;
+                    font-size: 13px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                ActionChip {
+                    text: root.use-fahrenheit ? "Unit: °F (Switch to °C)" : "Unit: °C (Switch to °F)";
+                    clicked => { root.toggle-fahrenheit(); }
+                }
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                for s in root.sensors : Rectangle {
+                    background: s.use-flag ? #1b2030 : #131620;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: s.hot ? #ef4444 : (s.use-flag ? #2e3650 : #1e2230);
+                    VerticalLayout {
+                        padding: 6px;
+                        spacing: 2px;
+                        Text {
+                            text: s.name;
+                            color: s.use-flag ? #e5e7eb : #6b7280;
+                            font-size: 10px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                        }
+                        Text {
+                            text: s.temp-str;
+                            color: s.hot ? #f87171 : #ffffff;
+                            font-size: 12px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                        }
+                        Text {
+                            text: s.use-flag ? "USE" : "IGN";
+                            color: s.use-flag ? #10b981 : #4b5563;
+                            font-size: 8px;
+                            horizontal-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fan Mode, Max, Off, Program Picker & Manual Slider
+    Card {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 12px;
+
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: "Cooling & Fan Control";
+                    color: #ffffff;
+                    font-size: 14px;
+                    font-weight: 700;
+                }
+                Text {
+                    text: root.has-max-fan-freeze
+                        ? "Freeze-Safe Ceiling: 0.." + root.fan-writable-ceiling + " (Board " + root.board-id + ")"
+                        : "Hardware Ceiling: 0.." + root.fan-writable-ceiling;
+                    color: root.has-max-fan-freeze ? #fbbf24 : #9ca3af;
+                    font-size: 11px;
+                    font-weight: 600;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                ModeButton {
+                    text: "Default";
+                    subtext: "Auto Curve";
+                    active: root.current-fan-mode == "Default" && !root.is-fan-max && !root.is-fan-off && root.active-fan-program == "";
+                    clicked => { root.set-fan-mode("Default"); }
+                }
+                ModeButton {
+                    text: "Performance";
+                    subtext: "Max Sustained";
+                    active: root.current-fan-mode == "Performance" && !root.is-fan-max && !root.is-fan-off && root.active-fan-program == "";
+                    clicked => { root.set-fan-mode("Performance"); }
+                }
+                ModeButton {
+                    text: "Cool";
+                    subtext: "Lower Temps";
+                    active: root.current-fan-mode == "Cool" && !root.is-fan-max && !root.is-fan-off && root.active-fan-program == "";
+                    clicked => { root.set-fan-mode("Cool"); }
+                }
+                ModeButton {
+                    text: "Quiet";
+                    subtext: "Acoustic";
+                    active: root.current-fan-mode == "Quiet" && !root.is-fan-max && !root.is-fan-off && root.active-fan-program == "";
+                    clicked => { root.set-fan-mode("Quiet"); }
+                }
+                ModeButton {
+                    text: "Fan Max";
+                    subtext: root.has-max-fan-freeze ? "Safe 54" : "100%";
+                    active: root.is-fan-max;
+                    active-accent: #ef4444;
+                    clicked => { root.toggle-fan-max(); }
+                }
+                ModeButton {
+                    text: "Fan Off";
+                    subtext: "Zero RPM";
+                    active: root.is-fan-off;
+                    active-accent: #6366f1;
+                    clicked => { root.toggle-fan-off(); }
+                }
+            }
+
+            // Fan Program Quick Picker
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                Text {
+                    text: "Fan Programs:";
+                    color: #9ca3af;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+                for pname in root.fan-program-names : ActionChip {
+                    text: pname;
+                    active: root.active-fan-program == pname;
+                    clicked => { root.run-fan-program(pname); }
+                }
+                if root.active-fan-program != "" : ActionChip {
+                    text: "Stop Program";
+                    clicked => { root.stop-fan-program(); }
+                }
+            }
+
+            // Safe Manual Fan Level Slider (0..100% -> 0..54/55)
+            VerticalLayout {
+                spacing: 6px;
+                HorizontalLayout {
+                    alignment: space-between;
+                    Text {
+                        text: "Manual Fan Level Slider (Scaled to 0.." + root.fan-writable-ceiling + ")";
+                        color: #9ca3af;
+                        font-size: 12px;
+                    }
+                    Text {
+                        text: root.manual-fan-percent + "%  ->  Level "
+                            + Math.round(root.manual-fan-percent * root.fan-writable-ceiling / 100)
+                            + " / " + root.fan-writable-ceiling;
+                        color: #ffffff;
+                        font-size: 12px;
+                        font-weight: 700;
+                    }
+                }
+                Slider {
+                    minimum: 0;
+                    maximum: 100;
+                    value: root.manual-fan-percent;
+                    changed(val) => {
+                        root.manual-fan-percent = Math.round(val);
+                    }
+                    released(val) => {
+                        root.manual-fan-percent = Math.round(val);
+                        root.set-manual-fan-percent(Math.round(val));
+                    }
+                }
+            }
+
+            Text {
+                text: "Status: " + root.status-message;
+                color: #6b7280;
+                font-size: 11px;
+            }
+        }
+    }
+}

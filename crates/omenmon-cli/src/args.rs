@@ -1,5 +1,17 @@
 use clap::{Args, Parser, Subcommand};
 
+/// Parses human-friendly CLI booleans (`true`/`false`, `on`/`off`, `1`/`0`, `yes`/`no`).
+pub fn parse_cli_bool(raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "on" | "yes" | "enable" | "enabled" => Ok(true),
+        "false" | "0" | "off" | "no" | "disable" | "disabled" => Ok(false),
+        other => Err(format!(
+            "invalid boolean value '{}': expected true/false, on/off, or 1/0",
+            other
+        )),
+    }
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "omenmon",
@@ -20,7 +32,7 @@ pub struct Cli {
     pub verbose: bool,
 }
 
-#[derive(Subcommand, Debug)]
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum Commands {
     /// Inspect or modify BIOS hardware settings (performance, graphics, backlight, limits)
     Bios(BiosArgs),
@@ -34,41 +46,68 @@ pub enum Commands {
     /// Cooling fan monitoring and manual setpoint controls
     Fan(FanArgs),
 
-    /// Run full hardware probe and generate Markdown report
-    Probe,
+    /// Run full hardware probe and generate Markdown or JSON report
+    Probe(ProbeArgs),
 
     /// Generate comprehensive diagnostic bundle for issue reporting
-    Diag,
+    Diag(DiagArgs),
+
+    /// List, activate, import, or export fan programs (<OmenMonFanProfile>)
+    Prog(ProgArgs),
+
+    /// Manage Windows Scheduled Tasks (Gui, Key, Mux)
+    Task(TaskArgs),
+
+    /// Run a headless background/scheduled task (Gui, Key, Mux, Prog)
+    Run(RunArgs),
+
+    /// Run freeze-safe EC tachometer auto-calibration sweep
+    Cal(CalArgs),
+
+    /// Query or configure HP Battery Care charge limit (50%, 80%, 100%)
+    Batcare(BatcareArgs),
 
     /// Launch or control the OmenMon graphical user interface
     Gui(GuiArgs),
 }
 
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
 pub struct BiosArgs {
     /// Fan performance mode (default, performance, cool, quiet)
     #[arg(long)]
     pub fanmode: Option<String>,
 
     /// Toggle 100% maximum fan speed override (true/false, on/off)
-    #[arg(long)]
+    #[arg(long, value_parser = parse_cli_bool)]
     pub fanmax: Option<bool>,
 
     /// Set fan speed level as 'cpu,gpu' (e.g. '35,40')
     #[arg(long)]
     pub fanlevel: Option<String>,
 
+    /// Set BIOS fan table (format: 'fanCount:f1,f2,temp;...' or hex bytes)
+    #[arg(long)]
+    pub fantable: Option<String>,
+
     /// Switch graphics mode (hybrid, discrete, optimus) - requires reboot
     #[arg(long)]
     pub gpumode: Option<String>,
 
-    /// Toggle keyboard backlight (true/false, on/off)
+    /// Set GPU power level (min, med, max)
     #[arg(long)]
+    pub gpupower: Option<String>,
+
+    /// Toggle keyboard backlight (true/false, on/off)
+    #[arg(long, value_parser = parse_cli_bool)]
     pub backlight: Option<bool>,
 
     /// Set keyboard RGB color (e.g. 'FF8800' or 'FF0000:00FF00:0000FF:FFFFFF')
     #[arg(long)]
     pub color: Option<String>,
+
+    /// Set keyboard animation table as hex bytes (up to 128 bytes)
+    #[arg(long)]
+    pub anim: Option<String>,
 
     /// Set CPU PL1 power limit [W]
     #[arg(long)]
@@ -78,178 +117,707 @@ pub struct BiosArgs {
     #[arg(long)]
     pub pl4: Option<u8>,
 
-    /// Switch memory XMP profile
+    /// Set CPU power limit with active GPU [W]
     #[arg(long)]
+    pub plgpu: Option<u8>,
+
+    /// Switch memory XMP profile
+    #[arg(long, value_parser = parse_cli_bool)]
     pub xmp: Option<bool>,
 
     /// Toggle idle mode
-    #[arg(long)]
+    #[arg(long, value_parser = parse_cli_bool)]
     pub idle: Option<bool>,
 
-    /// Optional legacy key=value or property argument
-    pub op: Option<String>,
+    /// Optional positional key=value assignments or single-field queries
+    pub ops: Vec<String>,
 }
 
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
 pub struct EcArgs {
-    /// Register address in hex (e.g. '0x57') or assignment ('0x62=0x06')
-    pub register: Option<String>,
+    /// Register addresses in hex/dec (e.g. '0x57') or assignments ('0x62=0x06', '0xB0:w')
+    pub ops: Vec<String>,
 
     /// Treat register read/write as 16-bit word (two consecutive registers)
     #[arg(short, long)]
     pub word: bool,
 }
 
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
 pub struct EcmonArgs {
     /// Polling interval in milliseconds
     #[arg(short, long, default_value = "1000")]
     pub interval: u64,
+
+    /// Optional number of polling iterations before exiting
+    #[arg(short, long)]
+    pub count: Option<u64>,
 }
 
-#[derive(Args, Debug)]
+impl Default for EcmonArgs {
+    fn default() -> Self {
+        Self {
+            interval: 1000,
+            count: None,
+        }
+    }
+}
+
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
 pub struct FanArgs {
     /// Set fan performance mode (default, performance, cool, quiet)
     #[arg(short, long)]
     pub mode: Option<String>,
 
-    /// Toggle maximum fan speed (on/off)
-    #[arg(long)]
+    /// Toggle maximum fan speed (on/off, true/false)
+    #[arg(long, value_parser = parse_cli_bool)]
     pub max: Option<bool>,
+
+    /// Switch fans off/on (SFAN)
+    #[arg(long = "off", alias = "fanoff", value_parser = parse_cli_bool)]
+    pub off: Option<bool>,
+
+    /// Toggle manual fan control (OMCC)
+    #[arg(long, value_parser = parse_cli_bool)]
+    pub manual: Option<bool>,
+
+    /// Set manual fan countdown timer in seconds (XFCD, 0..=255)
+    #[arg(long)]
+    pub countdown: Option<u8>,
 
     /// Set manual fan level (cpu,gpu e.g. '35,40')
     #[arg(short, long)]
     pub level: Option<String>,
 }
 
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+pub struct ProbeArgs {
+    /// Include unredacted baseboard serial number (redacted to [REDACTED] by default)
+    #[arg(long = "with-serial")]
+    pub with_serial: bool,
+
+    /// Capture two EC snapshots and include register delta table
+    #[arg(long = "ec-diff")]
+    pub ec_diff: bool,
+
+    /// Delay in milliseconds between EC diff snapshots
+    #[arg(long = "diff-ms", default_value = "5000")]
+    pub diff_ms: u64,
+
+    /// Save report to file (defaults to OmenMon-Probe-YYYYMMDD.md when flag passed with no value)
+    #[arg(long, num_args = 0..=1, default_missing_value = "")]
+    pub save: Option<String>,
+}
+
+impl Default for ProbeArgs {
+    fn default() -> Self {
+        Self {
+            with_serial: false,
+            ec_diff: false,
+            diff_ms: 5000,
+            save: None,
+        }
+    }
+}
+
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+pub struct DiagArgs {
+    /// Include unredacted baseboard serial number (redacted to [REDACTED] by default)
+    #[arg(long = "with-serial")]
+    pub with_serial: bool,
+
+    /// Capture two EC snapshots and include register delta table
+    #[arg(long = "ec-diff")]
+    pub ec_diff: bool,
+
+    /// Delay in milliseconds between EC diff snapshots
+    #[arg(long = "diff-ms", default_value = "5000")]
+    pub diff_ms: u64,
+
+    /// Save diagnostic bundle to file (defaults to OmenMon-Diag-YYYYMMDD-HHMMSS.md)
+    #[arg(long, num_args = 0..=1, default_missing_value = "")]
+    pub save: Option<String>,
+}
+
+impl Default for DiagArgs {
+    fn default() -> Self {
+        Self {
+            with_serial: false,
+            ec_diff: false,
+            diff_ms: 5000,
+            save: None,
+        }
+    }
+}
+
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProgArgs {
+    /// Action or program name: 'list', 'activate <NAME>', 'import <PATH>', 'export <NAME> <PATH>', or '<NAME>'
+    pub args: Vec<String>,
+}
+
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskArgs {
+    /// Operations: 'list', 'add <Gui|Key|Mux>', 'remove <Gui|Key|Mux>', or '<Gui|Key|Mux>=<bool>'
+    pub ops: Vec<String>,
+}
+
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunArgs {
+    /// Task name to run: Gui, Key, Mux, or Prog
+    pub task: String,
+
+    /// Optional extra arguments for the task (e.g. fan program name for '-Run Prog <Name>')
+    pub args: Vec<String>,
+}
+
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
+pub struct CalArgs {
+    /// Save OmenMon-AutoCal.xml to a custom path
+    #[arg(long, num_args = 0..=1, default_missing_value = "")]
+    pub save: Option<String>,
+
+    /// Do not write OmenMon-AutoCal.xml even if plausible candidates are found
+    #[arg(long = "no-save")]
+    pub no_save: bool,
+
+    /// Override per-step settle duration in milliseconds (default: 12000)
+    #[arg(long = "settle-ms")]
+    pub settle_ms: Option<u64>,
+}
+
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
+pub struct BatcareArgs {
+    /// Charge limit to apply ('50%', '80%', '100%', 'on', 'off'); omit to query
+    pub limit: Option<String>,
+
+    /// Optional BIOS setup password for HP_BIOSSettingInterface
+    #[arg(short, long)]
+    pub password: Option<String>,
+
+    /// Use legacy hpqBIntM BIOS command 0x24 instead of HP_BIOSSettingInterface
+    #[arg(long)]
+    pub legacy: bool,
+
+    /// List all battery-related HP BIOS settings
+    #[arg(long)]
+    pub list: bool,
+}
+
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
 pub struct GuiArgs {
+    /// Show the GUI window
+    #[arg(long)]
+    pub show: bool,
+
+    /// Hide the GUI window to tray
+    #[arg(long)]
+    pub hide: bool,
+
     /// Toggle GUI window visibility
     #[arg(long)]
     pub toggle: bool,
 
-    /// Start minimized to system tray
+    /// Start minimized to system tray or minimize running GUI
     #[arg(long)]
     pub minimize: bool,
+
+    /// Ask the running GUI instance to exit cleanly
+    #[arg(long)]
+    pub quit: bool,
+
+    /// Send fanmode=<mode> IPC command to running GUI
+    #[arg(long)]
+    pub fanmode: Option<String>,
+
+    /// Send fanmax=<0|1> IPC command to running GUI
+    #[arg(long, value_parser = parse_cli_bool)]
+    pub fanmax: Option<bool>,
+
+    /// Optional positional IPC command (show, hide, minimize, toggle, quit, fanmode=..., fanmax=...)
+    pub cmd: Option<String>,
+}
+
+/// Fully parsed CLI invocation supporting both modern single subcommands and
+/// C# v1.6.2 chainable `-Verb` syntax.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedInvocation {
+    pub json: bool,
+    pub verbose: bool,
+    pub commands: Vec<Commands>,
+}
+
+/// Result of parsing command-line arguments: either a ready invocation or a clap
+/// help/version/error outcome.
+#[derive(Debug)]
+pub enum ParseOutcome {
+    Run(ParsedInvocation),
+    ClapExit(clap::Error),
+}
+
+/// Known C# v1.6.2 single-dash verb tokens (matched case-insensitively without leading `-`).
+fn classify_legacy_verb(token: &str) -> Option<(&'static str, Option<String>)> {
+    if !token.starts_with('-') || token.starts_with("--") || token.len() < 2 {
+        return None;
+    }
+    let body = &token[1..];
+    let (verb_raw, inline_val) = match body.split_once('=') {
+        Some((k, v)) => (k, Some(v.to_string())),
+        None => (body, None),
+    };
+    let canonical = match verb_raw.to_ascii_lowercase().as_str() {
+        "bios" => "bios",
+        "ec" => "ec",
+        "ecmon" => "ecmon",
+        "fan" => "fan",
+        "probe" => "probe",
+        "diag" => "diag",
+        "prog" => "prog",
+        "task" => "task",
+        "run" => "run",
+        "cal" => "cal",
+        "batcare" => "batcare",
+        "gui" => "gui",
+        "fanmode" => "fanmode",
+        "fanmax" => "fanmax",
+        "fanoff" => "fanoff",
+        "fanlevel" => "fanlevel",
+        "gpupower" => "gpupower",
+        _ => return None,
+    };
+    Some((canonical, inline_val))
+}
+
+fn is_legacy_standalone_alias(verb: &str) -> bool {
+    matches!(verb, "fanmode" | "fanmax" | "fanoff" | "fanlevel" | "gpupower")
+}
+
+fn is_global_json_flag(token: &str) -> bool {
+    token == "-j" || token == "--json" || token.eq_ignore_ascii_case("-json")
+}
+
+fn is_global_verbose_flag(token: &str) -> bool {
+    token == "-v" || token == "--verbose" || token.eq_ignore_ascii_case("-verbose")
+}
+
+/// Normalizes known C# single-dash subcommand flags (e.g. `-WithSerial`) to their
+/// clap long-flag equivalents (`--with-serial`), leaving unknown flags untouched so
+/// clap still rejects bogus flags cleanly.
+fn normalize_subcommand_flag(verb: &str, token: &str) -> Option<String> {
+    if !token.starts_with('-') || token.starts_with("--") || token.len() < 2 {
+        return None;
+    }
+    let body = &token[1..];
+    let (name, suffix) = match body.split_once('=') {
+        Some((k, v)) => (k, Some(v)),
+        None => (body, None),
+    };
+    let mapped = match (verb, name.to_ascii_lowercase().as_str()) {
+        ("probe" | "diag", "withserial") => "--with-serial",
+        ("probe" | "diag", "ecdiff") => "--ec-diff",
+        ("probe" | "diag", "diffms") => "--diff-ms",
+        ("probe" | "diag" | "cal", "save") => "--save",
+        ("cal", "nosave") => "--no-save",
+        ("cal", "settlems") => "--settle-ms",
+        ("ec", "word") => "--word",
+        ("ecmon", "interval") => "--interval",
+        ("ecmon", "count") => "--count",
+        ("batcare", "password") => "--password",
+        ("batcare", "legacy") => "--legacy",
+        ("batcare", "list") => "--list",
+        ("gui", "show") => "--show",
+        ("gui", "hide") => "--hide",
+        ("gui", "toggle") => "--toggle",
+        ("gui", "minimize") => "--minimize",
+        ("gui", "quit") => "--quit",
+        _ => return None,
+    };
+    Some(match suffix {
+        Some(v) => format!("{}={}", mapped, v),
+        None => mapped.to_string(),
+    })
+}
+
+fn make_clap_usage_error(msg: impl Into<String>) -> clap::Error {
+    clap::Error::raw(clap::error::ErrorKind::InvalidValue, format!("{}\n", msg.into()))
+}
+
+fn parse_standalone_alias(
+    verb: &str,
+    inline_val: Option<String>,
+    rest: &[String],
+) -> Result<Commands, clap::Error> {
+    let mut values: Vec<String> = Vec::new();
+    if let Some(v) = inline_val {
+        values.push(v);
+    }
+    values.extend(rest.iter().cloned());
+
+    if values.len() != 1 {
+        return Err(make_clap_usage_error(format!(
+            "-{} expects exactly 1 argument, got {}",
+            verb,
+            values.len()
+        )));
+    }
+    let val = values.remove(0);
+
+    match verb {
+        "fanmode" => Ok(Commands::Bios(BiosArgs {
+            fanmode: Some(val),
+            ..Default::default()
+        })),
+        "fanmax" => {
+            let b = parse_cli_bool(&val).map_err(make_clap_usage_error)?;
+            Ok(Commands::Bios(BiosArgs {
+                fanmax: Some(b),
+                ..Default::default()
+            }))
+        }
+        "fanoff" => {
+            let b = parse_cli_bool(&val).map_err(make_clap_usage_error)?;
+            Ok(Commands::Fan(FanArgs {
+                off: Some(b),
+                ..Default::default()
+            }))
+        }
+        "fanlevel" => Ok(Commands::Fan(FanArgs {
+            level: Some(val),
+            ..Default::default()
+        })),
+        "gpupower" => Ok(Commands::Bios(BiosArgs {
+            gpupower: Some(val),
+            ..Default::default()
+        })),
+        _ => unreachable!(),
+    }
+}
+
+/// Parses raw process argv into either a `ParsedInvocation` (0, 1, or N chained commands)
+/// or a `clap::Error` (which handles `--help`, `--version`, and invalid syntax cleanly).
+pub fn parse_invocation<I, T>(args: I) -> ParseOutcome
+where
+    I: IntoIterator<Item = T>,
+    T: Into<String>,
+{
+    let raw: Vec<String> = args.into_iter().map(Into::into).collect();
+    let bin = raw
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "omenmon".to_string());
+
+    if raw.len() <= 1 {
+        return ParseOutcome::Run(ParsedInvocation {
+            json: false,
+            verbose: false,
+            commands: Vec::new(),
+        });
+    }
+
+    let tail = &raw[1..];
+
+    // If asking for top-level or single-verb help/version, normalize single-dash verb and let clap render it.
+    let has_help_or_version = tail
+        .iter()
+        .any(|t| matches!(t.as_str(), "--help" | "-h" | "--version" | "-V"));
+    if has_help_or_version {
+        let mut norm = Vec::with_capacity(raw.len());
+        norm.push(bin);
+        for (idx, tok) in tail.iter().enumerate() {
+            if idx == 0
+                && let Some((verb, None)) = classify_legacy_verb(tok)
+                && !is_legacy_standalone_alias(verb)
+            {
+                norm.push(verb.to_string());
+            } else {
+                norm.push(tok.clone());
+            }
+        }
+        return match Cli::try_parse_from(norm) {
+            Ok(cli) => ParseOutcome::Run(ParsedInvocation {
+                json: cli.json,
+                verbose: cli.verbose,
+                commands: cli.command.into_iter().collect(),
+            }),
+            Err(e) => ParseOutcome::ClapExit(e),
+        };
+    }
+
+    // Extract global -j/--json/-Json and -v/--verbose/-Verbose flags and split into verb segments.
+    let mut json = false;
+    let mut verbose = false;
+    let mut filtered: Vec<String> = Vec::with_capacity(tail.len());
+    for tok in tail {
+        if is_global_json_flag(tok) {
+            json = true;
+        } else if is_global_verbose_flag(tok) {
+            verbose = true;
+        } else {
+            filtered.push(tok.clone());
+        }
+    }
+
+    if filtered.is_empty() {
+        return ParseOutcome::Run(ParsedInvocation {
+            json,
+            verbose,
+            commands: Vec::new(),
+        });
+    }
+
+    // Check whether the first remaining token is a known legacy single-dash verb
+    // OR whether any legacy single-dash verb appears later (chaining).
+    let first_is_legacy = classify_legacy_verb(&filtered[0]).is_some();
+    let has_any_legacy_verb = filtered.iter().any(|t| classify_legacy_verb(t).is_some());
+
+    if !has_any_legacy_verb {
+        // Pure modern clap invocation: normalize known C# single-dash flags for the chosen subcommand.
+        let sub = filtered[0].to_ascii_lowercase();
+        let mut argv = Vec::with_capacity(filtered.len() + 1);
+        argv.push(bin);
+        argv.push(filtered[0].clone());
+        for tok in &filtered[1..] {
+            if let Some(mapped) = normalize_subcommand_flag(&sub, tok) {
+                argv.push(mapped);
+            } else {
+                argv.push(tok.clone());
+            }
+        }
+        return match Cli::try_parse_from(argv) {
+            Ok(cli) => ParseOutcome::Run(ParsedInvocation {
+                json: json || cli.json,
+                verbose: verbose || cli.verbose,
+                commands: cli.command.into_iter().collect(),
+            }),
+            Err(e) => ParseOutcome::ClapExit(e),
+        };
+    }
+
+    // Chainable / legacy verb mode: split tokens at every recognized legacy verb.
+    let mut segments: Vec<(&'static str, Option<String>, Vec<String>)> = Vec::new();
+    let mut current: Option<(&'static str, Option<String>, Vec<String>)> = None;
+
+    for (idx, tok) in filtered.iter().enumerate() {
+        if let Some((verb, inline_val)) = classify_legacy_verb(tok) {
+            if let Some(seg) = current.take() {
+                segments.push(seg);
+            }
+            current = Some((verb, inline_val, Vec::new()));
+        } else if idx == 0 && !first_is_legacy {
+            // Modern subcommand followed by a chained `-Verb`!
+            let sub = match tok.to_ascii_lowercase().as_str() {
+                "bios" => "bios",
+                "ec" => "ec",
+                "ecmon" => "ecmon",
+                "fan" => "fan",
+                "probe" => "probe",
+                "diag" => "diag",
+                "prog" => "prog",
+                "task" => "task",
+                "run" => "run",
+                "cal" => "cal",
+                "batcare" => "batcare",
+                "gui" => "gui",
+                _ => {
+                    // Let clap report the unknown subcommand nicely
+                    let mut argv = vec![bin];
+                    argv.extend(filtered);
+                    return match Cli::try_parse_from(argv) {
+                        Ok(_) => unreachable!(),
+                        Err(e) => ParseOutcome::ClapExit(e),
+                    };
+                }
+            };
+            current = Some((sub, None, Vec::new()));
+        } else if let Some((_, _, ref mut seg_args)) = current {
+            seg_args.push(tok.clone());
+        }
+    }
+    if let Some(seg) = current.take() {
+        segments.push(seg);
+    }
+
+    let mut commands = Vec::with_capacity(segments.len());
+    for (verb, inline_val, seg_args) in segments {
+        if is_legacy_standalone_alias(verb) {
+            match parse_standalone_alias(verb, inline_val, &seg_args) {
+                Ok(cmd) => commands.push(cmd),
+                Err(e) => return ParseOutcome::ClapExit(e),
+            }
+            continue;
+        }
+
+        let mut argv = Vec::with_capacity(seg_args.len() + 3);
+        argv.push(bin.clone());
+        argv.push(verb.to_string());
+        if let Some(val) = inline_val {
+            argv.push(val);
+        }
+        // Special-case `-EcMon 500` positional interval shorthand
+        if verb == "ecmon" && seg_args.len() == 1 && !seg_args[0].starts_with('-') {
+            argv.push("--interval".to_string());
+            argv.push(seg_args[0].clone());
+        } else {
+            for tok in &seg_args {
+                if let Some(mapped) = normalize_subcommand_flag(verb, tok) {
+                    argv.push(mapped);
+                } else {
+                    argv.push(tok.clone());
+                }
+            }
+        }
+
+        match Cli::try_parse_from(argv) {
+            Ok(cli) => {
+                if let Some(cmd) = cli.command {
+                    commands.push(cmd);
+                }
+            }
+            Err(e) => return ParseOutcome::ClapExit(e),
+        }
+    }
+
+    ParseOutcome::Run(ParsedInvocation {
+        json,
+        verbose,
+        commands,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn expect_run(args: &[&str]) -> ParsedInvocation {
+        match parse_invocation(args.iter().copied()) {
+            ParseOutcome::Run(inv) => inv,
+            ParseOutcome::ClapExit(e) => panic!("Expected Run, got ClapExit: {}", e),
+        }
+    }
+
     #[test]
     fn test_parse_default_no_args() {
-        let cli = Cli::try_parse_from(&["omenmon"]).expect("Parse no args");
-        assert!(cli.command.is_none());
-        assert!(!cli.json);
-        assert!(!cli.verbose);
+        let inv = expect_run(&["omenmon"]);
+        assert!(inv.commands.is_empty());
+        assert!(!inv.json);
+        assert!(!inv.verbose);
     }
 
     #[test]
-    fn test_parse_global_flags() {
-        let cli = Cli::try_parse_from(&["omenmon", "-j", "-v", "probe"]).expect("Parse globals");
-        assert!(cli.json);
-        assert!(cli.verbose);
-        assert!(matches!(cli.command, Some(Commands::Probe)));
-    }
-
-    #[test]
-    fn test_parse_bios_args() {
-        let cli = Cli::try_parse_from(&[
-            "omenmon", "bios",
-            "--fanmode", "performance",
-            "--fanmax", "true",
-            "--pl1", "65",
-            "--pl4", "115",
-            "--gpumode", "discrete",
-        ]).expect("Parse bios args");
-
-        match cli.command {
-            Some(Commands::Bios(args)) => {
-                assert_eq!(args.fanmode, Some("performance".to_string()));
-                assert_eq!(args.fanmax, Some(true));
-                assert_eq!(args.pl1, Some(65));
-                assert_eq!(args.pl4, Some(115));
-                assert_eq!(args.gpumode, Some("discrete".to_string()));
-            }
-            _ => panic!("Expected Bios command"),
+    fn test_parse_global_flags_and_probe() {
+        let inv = expect_run(&["omenmon", "-j", "-v", "probe", "-WithSerial"]);
+        assert!(inv.json);
+        assert!(inv.verbose);
+        assert_eq!(inv.commands.len(), 1);
+        match &inv.commands[0] {
+            Commands::Probe(p) => assert!(p.with_serial),
+            other => panic!("Expected Probe, got {:?}", other),
         }
     }
 
     #[test]
-    fn test_parse_bios_legacy_op() {
-        let cli = Cli::try_parse_from(&["omenmon", "bios", "fanmode=performance"]).expect("Parse bios op");
-        match cli.command {
-            Some(Commands::Bios(args)) => {
-                assert_eq!(args.op, Some("fanmode=performance".to_string()));
+    fn test_parse_chainable_verbs() {
+        let inv = expect_run(&[
+            "omenmon",
+            "-Bios",
+            "FanMode=Performance",
+            "Backlight=Off",
+            "-Ec",
+            "0x57",
+            "0xB7",
+            "-Prog",
+            "-j",
+        ]);
+        assert!(inv.json);
+        assert_eq!(inv.commands.len(), 3);
+        match &inv.commands[0] {
+            Commands::Bios(b) => {
+                assert_eq!(b.ops, vec!["FanMode=Performance", "Backlight=Off"]);
             }
-            _ => panic!("Expected Bios command"),
+            other => panic!("Expected Bios, got {:?}", other),
+        }
+        match &inv.commands[1] {
+            Commands::Ec(e) => {
+                assert_eq!(e.ops, vec!["0x57", "0xB7"]);
+            }
+            other => panic!("Expected Ec, got {:?}", other),
+        }
+        assert!(matches!(inv.commands[2], Commands::Prog(_)));
+    }
+
+    #[test]
+    fn test_parse_legacy_standalone_aliases_chained() {
+        let inv = expect_run(&[
+            "omenmon",
+            "-FanMode",
+            "Performance",
+            "-FanMax",
+            "on",
+            "-FanOff",
+            "false",
+            "-FanLevel",
+            "35,40",
+            "-GpuPower",
+            "max",
+        ]);
+        assert_eq!(inv.commands.len(), 5);
+        assert!(matches!(&inv.commands[0], Commands::Bios(b) if b.fanmode.as_deref() == Some("Performance")));
+        assert!(matches!(&inv.commands[1], Commands::Bios(b) if b.fanmax == Some(true)));
+        assert!(matches!(&inv.commands[2], Commands::Fan(f) if f.off == Some(false)));
+        assert!(matches!(&inv.commands[3], Commands::Fan(f) if f.level.as_deref() == Some("35,40")));
+        assert!(matches!(&inv.commands[4], Commands::Bios(b) if b.gpupower.as_deref() == Some("max")));
+    }
+
+    #[test]
+    fn test_parse_run_invalid_task_passes_to_executor() {
+        let inv = expect_run(&["omenmon", "-Run", "InvalidTask"]);
+        assert_eq!(inv.commands.len(), 1);
+        match &inv.commands[0] {
+            Commands::Run(r) => assert_eq!(r.task, "InvalidTask"),
+            other => panic!("Expected Run, got {:?}", other),
         }
     }
 
     #[test]
-    fn test_parse_ec_args() {
-        let cli = Cli::try_parse_from(&["omenmon", "ec", "0x57", "--word"]).expect("Parse ec");
-        match cli.command {
-            Some(Commands::Ec(args)) => {
-                assert_eq!(args.register, Some("0x57".to_string()));
-                assert!(args.word);
+    fn test_parse_rejects_bogus_verbs_and_flags() {
+        for bad in [
+            &["omenmon", "--bogus-flag"][..],
+            &["omenmon", "-BogusVerb"][..],
+            &["omenmon", "unknown_subcmd"][..],
+            &["omenmon", "bios", "--pl1", "notanumber"][..],
+            &["omenmon", "ecmon", "--interval", "notanumber"][..],
+            &["omenmon", "fan", "--max", "notabool"][..],
+        ] {
+            match parse_invocation(bad.iter().copied()) {
+                ParseOutcome::ClapExit(e) => assert_ne!(e.exit_code(), 0, "Expected non-zero for {:?}", bad),
+                ParseOutcome::Run(inv) => panic!("Expected error for {:?}, got {:?}", bad, inv),
             }
-            _ => panic!("Expected Ec command"),
         }
     }
 
     #[test]
-    fn test_parse_ecmon_args() {
-        let cli = Cli::try_parse_from(&["omenmon", "ecmon", "-i", "500"]).expect("Parse ecmon");
-        match cli.command {
-            Some(Commands::Ecmon(args)) => {
-                assert_eq!(args.interval, 500);
+    fn test_parse_subcommand_help_legacy_dash() {
+        for arg in [
+            "bios", "-bios", "ec", "-ec", "fan", "-fan", "probe", "-probe", "diag", "-diag",
+            "gui", "-gui", "prog", "-prog", "task", "-task", "run", "-run", "cal", "-cal",
+            "batcare", "-batcare",
+        ] {
+            match parse_invocation(["omenmon", arg, "--help"]) {
+                ParseOutcome::ClapExit(e) => {
+                    assert_eq!(e.exit_code(), 0, "Expected exit 0 help for '{}'", arg);
+                }
+                ParseOutcome::Run(_) => panic!("Expected help exit for '{}'", arg),
             }
-            _ => panic!("Expected Ecmon command"),
         }
     }
 
     #[test]
-    fn test_parse_fan_args() {
-        let cli = Cli::try_parse_from(&["omenmon", "fan", "-m", "cool", "--max", "true", "-l", "35,40"]).expect("Parse fan");
-        match cli.command {
-            Some(Commands::Fan(args)) => {
-                assert_eq!(args.mode, Some("cool".to_string()));
-                assert_eq!(args.max, Some(true));
-                assert_eq!(args.level, Some("35,40".to_string()));
-            }
-            _ => panic!("Expected Fan command"),
-        }
-    }
-
-    #[test]
-    fn test_parse_probe_and_diag() {
-        let probe_cli = Cli::try_parse_from(&["omenmon", "probe"]).expect("Parse probe");
-        assert!(matches!(probe_cli.command, Some(Commands::Probe)));
-
-        let diag_cli = Cli::try_parse_from(&["omenmon", "diag"]).expect("Parse diag");
-        assert!(matches!(diag_cli.command, Some(Commands::Diag)));
-    }
-
-    #[test]
-    fn test_parse_gui_args() {
-        let gui_toggle = Cli::try_parse_from(&["omenmon", "gui", "--toggle"]).expect("Parse gui toggle");
-        match gui_toggle.command {
-            Some(Commands::Gui(args)) => {
-                assert!(args.toggle);
-                assert!(!args.minimize);
-            }
-            _ => panic!("Expected Gui command"),
-        }
-
-        let gui_min = Cli::try_parse_from(&["omenmon", "gui", "--minimize"]).expect("Parse gui minimize");
-        match gui_min.command {
-            Some(Commands::Gui(args)) => {
-                assert!(!args.toggle);
-                assert!(args.minimize);
-            }
-            _ => panic!("Expected Gui command"),
+    fn test_parse_ecmon_shorthand_interval() {
+        let inv = expect_run(&["omenmon", "-EcMon", "500"]);
+        assert_eq!(inv.commands.len(), 1);
+        match &inv.commands[0] {
+            Commands::Ecmon(e) => assert_eq!(e.interval, 500),
+            other => panic!("Expected Ecmon, got {:?}", other),
         }
     }
 }

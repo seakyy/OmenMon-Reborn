@@ -1,0 +1,242 @@
+export struct SensorItem {
+    name: string,
+    source: string,
+    reg-hex: string,
+    temp-str: string,
+    use-flag: bool,
+    hot: bool,
+}
+
+export struct CurvePointItem {
+    temp: int,
+    cpu: int,
+    gpu: int,
+}
+
+export struct EcByteCell {
+    addr: int,
+    hex: string,
+    changed: bool,
+}
+
+export struct EcTraceRow {
+    delta: string,
+    op: string,
+    reg: string,
+    val: string,
+}
+
+export component NavItem {
+    in property <string> title;
+    in property <string> icon;
+    in property <bool> active: false;
+    callback clicked();
+
+    Rectangle {
+        height: 40px;
+        background: touch.has-hover ? (root.active ? #ff2a5f.transparentize(82%) : #ffffff.transparentize(94%))
+                                    : (root.active ? #ff2a5f.transparentize(88%) : Colors.transparent);
+        border-radius: 8px;
+
+        touch := TouchArea {
+            clicked => { root.clicked(); }
+            mouse-cursor: pointer;
+        }
+
+        if root.active : Rectangle {
+            x: 0px;
+            y: 7px;
+            width: 4px;
+            height: 26px;
+            background: #ff2a5f;
+            border-radius: 2px;
+        }
+
+        HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 10px;
+            spacing: 10px;
+            alignment: start;
+
+            Text {
+                text: root.icon;
+                font-size: 14px;
+                vertical-alignment: center;
+            }
+            Text {
+                text: root.title;
+                color: root.active ? #ffffff : #9ca3af;
+                font-size: 13px;
+                font-weight: root.active ? 600 : 500;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+export component Card inherits Rectangle {
+    background: #151822;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: #232838;
+}
+
+export component StatCard {
+    in property <string> title;
+    in property <string> value;
+    in property <string> unit: "";
+    in property <string> subtitle: "";
+    in property <string> badge: "";
+    in property <color> badge-color: #6b7280;
+    in property <float> progress: 0.0;
+    in property <color> accent-color: #ff2a5f;
+
+    Card {
+        VerticalLayout {
+            padding: 14px;
+            spacing: 7px;
+
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: root.title;
+                    color: #9ca3af;
+                    font-size: 12px;
+                    font-weight: 500;
+                    vertical-alignment: center;
+                }
+                if root.badge != "" : Rectangle {
+                    background: root.badge-color.transparentize(80%);
+                    border-width: 1px;
+                    border-color: root.badge-color;
+                    border-radius: 4px;
+                    HorizontalLayout {
+                        padding-left: 6px;
+                        padding-right: 6px;
+                        padding-top: 2px;
+                        padding-bottom: 2px;
+                        Text {
+                            text: root.badge;
+                            color: #ffffff;
+                            font-size: 10px;
+                            font-weight: 700;
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 4px;
+                alignment: start;
+                Text {
+                    text: root.value;
+                    color: #ffffff;
+                    font-size: 24px;
+                    font-weight: 700;
+                }
+                if root.unit != "" : Text {
+                    text: root.unit;
+                    color: #9ca3af;
+                    font-size: 13px;
+                    vertical-alignment: bottom;
+                }
+            }
+
+            Rectangle {
+                height: 5px;
+                background: #232838;
+                border-radius: 2px;
+                Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width * Math.min(1.0, Math.max(0.0, root.progress));
+                    height: parent.height;
+                    background: root.accent-color;
+                    border-radius: 2px;
+                }
+            }
+
+            if root.subtitle != "" : Text {
+                text: root.subtitle;
+                color: #6b7280;
+                font-size: 11px;
+            }
+        }
+    }
+}
+
+export component ModeButton {
+    in property <string> text;
+    in property <string> subtext: "";
+    in property <bool> active: false;
+    in property <color> active-accent: #ff2a5f;
+    callback clicked();
+
+    Rectangle {
+        min-height: 46px;
+        background: root.active ? root.active-accent.transparentize(78%)
+                                : (touch.has-hover ? #232838 : #181c28);
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: root.active ? root.active-accent : #2c3246;
+
+        touch := TouchArea {
+            clicked => { root.clicked(); }
+            mouse-cursor: pointer;
+        }
+
+        VerticalLayout {
+            padding-left: 10px;
+            padding-right: 10px;
+            padding-top: 6px;
+            padding-bottom: 6px;
+            alignment: center;
+            spacing: 2px;
+            Text {
+                text: root.text;
+                color: root.active ? #ffffff : #d1d5db;
+                font-size: 12px;
+                font-weight: 600;
+                horizontal-alignment: center;
+            }
+            if root.subtext != "" : Text {
+                text: root.subtext;
+                color: root.active ? #f3f4f6 : #9ca3af;
+                font-size: 10px;
+                horizontal-alignment: center;
+            }
+        }
+    }
+}
+
+export component ActionChip {
+    in property <string> text;
+    in property <bool> active: false;
+    callback clicked();
+
+    Rectangle {
+        height: 28px;
+        background: root.active ? #ff2a5f.transparentize(75%)
+                                : (t.has-hover ? #252b3d : #1a1f2e);
+        border-radius: 6px;
+        border-width: 1px;
+        border-color: root.active ? #ff2a5f : #2d3448;
+
+        t := TouchArea {
+            clicked => { root.clicked(); }
+            mouse-cursor: pointer;
+        }
+
+        HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 10px;
+            Text {
+                text: root.text;
+                color: #e5e7eb;
+                font-size: 11px;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+        }
+    }
+}

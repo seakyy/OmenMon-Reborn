@@ -8,5 +8,6 @@ repository.workspace = true
 
 [dependencies]
 omenmon-core = { path = "../omenmon-core" }
+omenmon-gui = { path = "../omenmon-gui" }
 serde_json.workspace = true
 tempfile.workspace = true

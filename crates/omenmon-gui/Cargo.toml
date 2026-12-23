@@ -6,12 +6,17 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[lib]
+name = "omenmon_gui"
+path = "src/lib.rs"
+
 [[bin]]
 name = "omenmon-gui"
 path = "src/main.rs"
 
 [dependencies]
 omenmon-core = { path = "../omenmon-core" }
+ab_glyph = { workspace = true }
 slint = { workspace = true }
 tray-icon = { workspace = true }
 muda = { workspace = true }
@@ -26,9 +31,17 @@ windows = { workspace = true, features = [
     "Win32_System_Threading",
     "Win32_System_Pipes",
     "Win32_System_Com",
+    "Win32_System_IO",
+    "Win32_System_Power",
+    "Win32_System_LibraryLoader",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
     "Win32_Storage_FileSystem",
     "Win32_Security",
 ] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [build-dependencies]
 slint-build = { workspace = true }

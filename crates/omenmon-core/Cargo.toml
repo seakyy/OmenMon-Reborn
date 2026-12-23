@@ -31,6 +31,10 @@ features = [
     "Win32_System_Rpc",
     "Win32_System_Power",
     "Win32_System_IO",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_SystemInformation",
 ]
 
 [dev-dependencies]

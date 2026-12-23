@@ -41,6 +41,17 @@ pub fn parse_u16_conv(s: &str) -> Option<u16> {
     }
 }
 
+pub fn parse_u32_conv(s: &str) -> Option<u32> {
+    let t = s.trim();
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()
+    } else if let Some(bin) = t.strip_prefix("0b").or_else(|| t.strip_prefix("0B")) {
+        u32::from_str_radix(bin, 2).ok()
+    } else {
+        t.parse::<u32>().ok()
+    }
+}
+
 pub fn default_ec_sensor_reg(name: &str) -> Option<u8> {
     match name.trim().to_ascii_uppercase().as_str() {
         "CPUT" => Some(0x57),
@@ -133,13 +144,14 @@ impl ModelBuilder {
                 }
             }
             "TempGpuReg" => {
-                if self.temp_gpu_reg.replace(val).is_some() {
+                if self.temp_gpu_reg.is_some() {
                     return Err(ConfigError::Parse(format!(
                         "Duplicate <TempGpuReg> in model '{}'",
                         self.product_id
                     ))
                     .into());
                 }
+                self.temp_gpu_reg = Some(val);
             }
             _ => {}
         }
@@ -375,11 +387,11 @@ pub fn parse_omenmon_xml(xml: &str) -> Result<AppConfig> {
                     (ParseContext::Config, "Models") => {
                         saw_models_section = true;
                     }
-                    (ParseContext::Temperature, "Sensor") => {
-                        if parsed_sensors.len() < TEMPERATURE_SENSOR_MAX {
-                            if let Some(sensor) = parse_sensor_attrs(&e)? {
-                                parsed_sensors.push(sensor);
-                            }
+                    (ParseContext::Temperature, "Sensor")
+                        if parsed_sensors.len() < TEMPERATURE_SENSOR_MAX =>
+                    {
+                        if let Some(sensor) = parse_sensor_attrs(&e)? {
+                            parsed_sensors.push(sensor);
                         }
                     }
                     _ => {}
@@ -447,17 +459,18 @@ pub fn parse_omenmon_xml(xml: &str) -> Result<AppConfig> {
                         }
                     }
                     ParseContext::FanProgram => {
-                        if let Some(prog) = cur_program.take() {
-                            if !prog.name.trim().is_empty() && !prog.levels.is_empty() {
-                                parsed_fan_programs.insert(prog.name.clone(), prog);
-                            }
+                        if let Some(prog) = cur_program.take()
+                            && !prog.name.trim().is_empty()
+                            && !prog.levels.is_empty()
+                        {
+                            parsed_fan_programs.insert(prog.name.clone(), prog);
                         }
                     }
                     ParseContext::Sensor => {
-                        if let Some(sensor) = cur_sensor.take() {
-                            if parsed_sensors.len() < TEMPERATURE_SENSOR_MAX {
-                                parsed_sensors.push(sensor);
-                            }
+                        if let Some(sensor) = cur_sensor.take()
+                            && parsed_sensors.len() < TEMPERATURE_SENSOR_MAX
+                        {
+                            parsed_sensors.push(sensor);
                         }
                     }
                     ParseContext::Model => {
@@ -610,8 +623,8 @@ fn apply_config_scalar(cfg: &mut AppConfig, tag: &str, val: &str) {
             }
         }
         "BiosHeartbeatIntervalMs" => {
-            if let Some(v) = parse_u16_conv(val) {
-                cfg.bios_heartbeat_interval_ms = v as u32;
+            if let Some(v) = parse_u32_conv(val) {
+                cfg.bios_heartbeat_interval_ms = v;
             }
         }
         "BiosHeartbeatPauseOnBattery" => {
@@ -625,31 +638,31 @@ fn apply_config_scalar(cfg: &mut AppConfig, tag: &str, val: &str) {
             }
         }
         "AcFlickerHoldMs" => {
-            if let Some(v) = parse_u16_conv(val) {
-                if v <= 60_000 {
-                    cfg.ac_flicker_hold_ms = v as u32;
-                }
+            if let Some(v) = parse_u16_conv(val)
+                && v <= 60_000
+            {
+                cfg.ac_flicker_hold_ms = v as u32;
             }
         }
         "AcFlickerConfirmSamples" => {
-            if let Some(v) = parse_u16_conv(val) {
-                if (1..=20).contains(&v) {
-                    cfg.ac_flicker_confirm_samples = v;
-                }
+            if let Some(v) = parse_u16_conv(val)
+                && (1..=20).contains(&v)
+            {
+                cfg.ac_flicker_confirm_samples = v;
             }
         }
         "AcFlickerConfirmIntervalMs" => {
-            if let Some(v) = parse_u16_conv(val) {
-                if (10..=2000).contains(&v) {
-                    cfg.ac_flicker_confirm_interval_ms = v;
-                }
+            if let Some(v) = parse_u16_conv(val)
+                && (10..=2000).contains(&v)
+            {
+                cfg.ac_flicker_confirm_interval_ms = v;
             }
         }
         "AcFlickerMaxDeferralMs" => {
-            if let Some(v) = parse_u16_conv(val) {
-                if (1..=60_000).contains(&v) {
-                    cfg.ac_flicker_max_deferral_ms = v as u32;
-                }
+            if let Some(v) = parse_u16_conv(val)
+                && (1..=60_000).contains(&v)
+            {
+                cfg.ac_flicker_max_deferral_ms = v as u32;
             }
         }
         "AcFlickerPassivePoll" => {
@@ -663,24 +676,24 @@ fn apply_config_scalar(cfg: &mut AppConfig, tag: &str, val: &str) {
             }
         }
         "BatteryGlitchDropPercent" => {
-            if let Some(v) = parse_u8_conv(val) {
-                if (1..=100).contains(&v) {
-                    cfg.battery_glitch_drop_percent = v;
-                }
+            if let Some(v) = parse_u8_conv(val)
+                && (1..=100).contains(&v)
+            {
+                cfg.battery_glitch_drop_percent = v;
             }
         }
         "BatteryGlitchWindowMs" => {
-            if let Some(v) = parse_u16_conv(val) {
-                if (1..=60_000).contains(&v) {
-                    cfg.battery_glitch_window_ms = v as u32;
-                }
+            if let Some(v) = parse_u16_conv(val)
+                && (1..=60_000).contains(&v)
+            {
+                cfg.battery_glitch_window_ms = v as u32;
             }
         }
         "BatteryGlitchHoldMs" => {
-            if let Some(v) = parse_u16_conv(val) {
-                if (1..=60_000).contains(&v) {
-                    cfg.battery_glitch_hold_ms = v as u32;
-                }
+            if let Some(v) = parse_u16_conv(val)
+                && (1..=60_000).contains(&v)
+            {
+                cfg.battery_glitch_hold_ms = v as u32;
             }
         }
         "BatteryGlitchGuardOnBattery" => {
@@ -1106,10 +1119,10 @@ pub fn parse_models_quick_xml(xml: &str) -> Result<HashMap<String, PlatformPrese
                         }
                         models.insert(model.product_id.clone(), model);
                     }
-                } else if let (Some(builder), Some(tag)) = (cur_model.as_mut(), active_tag.take()) {
-                    if tag == name {
-                        builder.set_field(&tag, text_buf.trim())?;
-                    }
+                } else if let (Some(builder), Some(tag)) = (cur_model.as_mut(), active_tag.take())
+                    && tag == name
+                {
+                    builder.set_field(&tag, text_buf.trim())?;
                 }
                 text_buf.clear();
             }
@@ -1666,13 +1679,13 @@ pub fn parse_fan_profile_xml(xml: &str) -> Result<FanProgramConfig> {
                         }
                     }
                     _ => {
-                        if let Some(tag) = active_tag.take() {
-                            if tag == name {
-                                if let Some(lvl) = cur_level.as_mut() {
-                                    apply_fan_level_field(lvl, &tag, &val);
-                                } else if let Some(prog) = cur_prog.as_mut() {
-                                    apply_fan_program_field(prog, &tag, &val);
-                                }
+                        if let Some(tag) = active_tag.take()
+                            && tag == name
+                        {
+                            if let Some(lvl) = cur_level.as_mut() {
+                                apply_fan_level_field(lvl, &tag, &val);
+                            } else if let Some(prog) = cur_prog.as_mut() {
+                                apply_fan_program_field(prog, &tag, &val);
                             }
                         }
                     }
@@ -1754,4 +1767,31 @@ fn write_text_elem(writer: &mut Writer<Cursor<Vec<u8>>>, tag: &str, text: &str) 
 
 fn xml_io_err(e: std::io::Error) -> crate::error::OmenError {
     ConfigError::Parse(format!("XML write error: {}", e)).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_bios_heartbeat_interval_ms_u32_roundtrip() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<OmenMon>
+  <Config>
+    <BiosHeartbeatIntervalMs>120000</BiosHeartbeatIntervalMs>
+  </Config>
+</OmenMon>"#;
+
+        let parsed = parse_omenmon_xml(xml).expect("parse u32 BiosHeartbeatIntervalMs");
+        assert_eq!(parsed.bios_heartbeat_interval_ms, 120_000);
+
+        let serialized = serialize_omenmon_xml(&parsed).expect("serialize config");
+        assert!(
+            serialized.contains("<BiosHeartbeatIntervalMs>120000</BiosHeartbeatIntervalMs>"),
+            "serialized XML must preserve u32 BiosHeartbeatIntervalMs"
+        );
+
+        let reparsed = parse_omenmon_xml(&serialized).expect("reparse serialized XML");
+        assert_eq!(reparsed.bios_heartbeat_interval_ms, 120_000);
+    }
 }

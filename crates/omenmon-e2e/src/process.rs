@@ -37,10 +37,16 @@ impl ProcessRunner {
 
         for arg in args {
             let lower = arg.trim().to_ascii_lowercase();
-            if lower.contains('=') && !lower.starts_with("-task") && !lower.starts_with("--bogus") {
-                if lower != "foo=true" && lower != "gui=notabool" {
-                    return Err(format!("Blocked potential mutating CLI argument containing '=': {}", arg));
-                }
+            if lower.contains('=')
+                && !lower.starts_with("-task")
+                && !lower.starts_with("--bogus")
+                && lower != "foo=true"
+                && lower != "gui=notabool"
+            {
+                return Err(format!(
+                    "Blocked potential mutating CLI argument containing '=': {}",
+                    arg
+                ));
             }
         }
 
@@ -162,21 +168,21 @@ impl ProcessRunner {
 pub fn find_sibling_binary(bin_name: &str) -> Result<PathBuf> {
     let mut searched = Vec::new();
 
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(deps_dir) = exe.parent() {
-            let direct = deps_dir.join(bin_name);
-            if direct.is_file() {
-                return Ok(direct);
-            }
-            searched.push(direct);
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(deps_dir) = exe.parent()
+    {
+        let direct = deps_dir.join(bin_name);
+        if direct.is_file() {
+            return Ok(direct);
+        }
+        searched.push(direct);
 
-            if let Some(profile_dir) = deps_dir.parent() {
-                let sibling = profile_dir.join(bin_name);
-                if sibling.is_file() {
-                    return Ok(sibling);
-                }
-                searched.push(sibling);
+        if let Some(profile_dir) = deps_dir.parent() {
+            let sibling = profile_dir.join(bin_name);
+            if sibling.is_file() {
+                return Ok(sibling);
             }
+            searched.push(sibling);
         }
     }
 

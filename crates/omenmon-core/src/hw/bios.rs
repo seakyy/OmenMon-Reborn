@@ -105,16 +105,16 @@ unsafe fn query_hpqbintm_instance_path(services: &IWbemServices) -> Option<Strin
             && count > 0
             && let Some(obj) = &objs[0]
         {
-            if let Some(relpath) = get_bstr_property(obj, "__RELPATH") {
-                if !relpath.is_empty() {
-                    return Some(relpath);
-                }
+            if let Some(relpath) = get_bstr_property(obj, "__RELPATH")
+                && !relpath.is_empty()
+            {
+                return Some(relpath);
             }
-            if let Some(inst) = get_bstr_property(obj, "InstanceName") {
-                if !inst.is_empty() {
-                    let escaped = inst.replace('\\', "\\\\");
-                    return Some(format!(r#"hpqBIntM.InstanceName="{}""#, escaped));
-                }
+            if let Some(inst) = get_bstr_property(obj, "InstanceName")
+                && !inst.is_empty()
+            {
+                let escaped = inst.replace('\\', "\\\\");
+                return Some(format!(r#"hpqBIntM.InstanceName="{}""#, escaped));
             }
         }
         None
@@ -712,21 +712,27 @@ impl BiosSession {
     }
 
     pub fn set_cpu_power1(&self, pl1: u8) -> BiosResult<()> {
-        let mut power = CpuPowerData::default();
-        power.limit1 = pl1;
-        power.limit2 = pl1;
+        let power = CpuPowerData {
+            limit1: pl1,
+            limit2: pl1,
+            ..Default::default()
+        };
         self.set_cpu_power(&power)
     }
 
     pub fn set_cpu_power4(&self, pl4: u8) -> BiosResult<()> {
-        let mut power = CpuPowerData::default();
-        power.limit4 = pl4;
+        let power = CpuPowerData {
+            limit4: pl4,
+            ..Default::default()
+        };
         self.set_cpu_power(&power)
     }
 
     pub fn set_cpu_power_with_gpu(&self, limit: u8) -> BiosResult<()> {
-        let mut power = CpuPowerData::default();
-        power.limit_with_gpu = limit;
+        let power = CpuPowerData {
+            limit_with_gpu: limit,
+            ..Default::default()
+        };
         self.set_cpu_power(&power)
     }
 
@@ -1026,10 +1032,10 @@ unsafe fn get_i32_from_variant(var: &VARIANT) -> i32 {
 unsafe fn get_object_from_variant(var: &VARIANT) -> Option<IWbemClassObject> {
     unsafe {
         let raw = &*var.Anonymous.Anonymous;
-        if raw.vt == VT_UNKNOWN {
-            if let Some(ref unk) = *raw.Anonymous.punkVal {
-                return unk.cast::<IWbemClassObject>().ok();
-            }
+        if raw.vt == VT_UNKNOWN
+            && let Some(ref unk) = *raw.Anonymous.punkVal
+        {
+            return unk.cast::<IWbemClassObject>().ok();
         }
         None
     }
@@ -1294,8 +1300,10 @@ mod tests {
             (0x20008, 0x28) => Ok((0, vec![0x01, 0x00, 0x35, 0x01, 0x07, 115, 0x01, 0x04, 45])),
             (0x20009, 0x01) => Ok((0, vec![1, 0, 0, 0])), // has_backlight
             (0x20009, 0x02) => {
-                let mut tbl = ColorTable::default();
-                tbl.zone_count = 3;
+                let tbl = ColorTable {
+                    zone_count: 3,
+                    ..Default::default()
+                };
                 Ok((0, tbl.to_bytes().to_vec()))
             }
             (0x20009, 0x06) => {

@@ -3633,10 +3633,13 @@ dependencies = [
 name = "omenmon-cli"
 version = "2.0.0"
 dependencies = [
- "anyhow",
  "clap",
  "comfy-table",
  "omenmon-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
  "tracing",
  "tracing-subscriber",
  "windows",
@@ -3661,6 +3664,7 @@ name = "omenmon-e2e"
 version = "2.0.0"
 dependencies = [
  "omenmon-core",
+ "omenmon-gui",
  "serde_json",
  "tempfile",
 ]
@@ -3669,6 +3673,7 @@ dependencies = [
 name = "omenmon-gui"
 version = "2.0.0"
 dependencies = [
+ "ab_glyph",
  "anyhow",
  "image",
  "muda 0.21.2",
@@ -3676,6 +3681,7 @@ dependencies = [
  "serde",
  "slint",
  "slint-build",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
  "tray-icon",

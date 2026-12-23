@@ -1,0 +1,246 @@
+import { Button, LineEdit, TextEdit } from "std-widgets.slint";
+import { Card } from "common.slint";
+
+export component DialogOverlays inherits Rectangle {
+    // 0 = none, 1 = AutoCal Wizard, 2 = Diagnostics / Contribute, 3 = About
+    in-out property <int> active-dialog: 0;
+
+    // AutoCal state
+    in property <bool> autocal-running: false;
+    in property <string> autocal-phase: "";
+    in property <string> autocal-detail: "Ready to run a 4-step freeze-safe EC tachometer calibration sweep.";
+    in property <int> autocal-percent: 0;
+    in property <string> autocal-report: "";
+    in property <bool> has-max-fan-freeze: false;
+
+    // Diagnostics / Contribute modal
+    in property <string> diag-title: "Diagnostics & Hardware Contribution";
+    in property <string> diag-markdown: "";
+    in-out property <string> diag-save-path: "OmenMon-Diag.md";
+
+    // About info
+    in property <string> product-name: "HP Omen / Victus";
+    in property <string> board-id: "?";
+    in property <string> preset-display-name: "Default";
+    in property <bool> ec-available: false;
+    in property <bool> bios-available: false;
+
+    callback start-autocal();
+    callback cancel-autocal();
+    callback generate-diag(bool);
+    callback generate-probe(bool);
+    callback save-diag-file(string);
+    callback copy-text(string);
+
+    visible: root.active-dialog != 0;
+    background: #000000.transparentize(30%);
+
+    TouchArea { }
+
+    // 1: Auto-Calibration Wizard
+    if root.active-dialog == 1 : Card {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: Math.min(680px, parent.width - 48px);
+        height: Math.min(500px, parent.height - 48px);
+
+        VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: "Auto-Calibration Wizard (4-Step EC Diff Sweep)";
+                    color: #ffffff;
+                    font-size: 16px;
+                    font-weight: 700;
+                }
+                Button {
+                    text: "Close";
+                    enabled: !root.autocal-running;
+                    clicked => { root.active-dialog = 0; }
+                }
+            }
+
+            Text {
+                text: root.has-max-fan-freeze
+                    ? "Freeze-safe profile active: sweep steps capped strictly below 100% (0%, 30%, 70%, 95%) with automatic RAII fan state restore."
+                    : "Sweeps fans through 0%, 30%, 70%, 100% plus return-to-idle verification to detect tachometer registers & persist OmenMon-AutoCal.xml.";
+                color: #9ca3af;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+
+            Rectangle {
+                height: 10px;
+                background: #232838;
+                border-radius: 5px;
+                Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width * (Math.min(100, Math.max(0, root.autocal-percent)) / 100);
+                    height: parent.height;
+                    background: #ff2a5f;
+                    border-radius: 5px;
+                }
+            }
+
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: root.autocal-detail;
+                    color: #e5e7eb;
+                    font-size: 12px;
+                }
+                Text {
+                    text: root.autocal-percent + "%";
+                    color: #ff2a5f;
+                    font-size: 12px;
+                    font-weight: 700;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: start;
+                Button {
+                    text: "Start Calibration Sweep";
+                    enabled: !root.autocal-running;
+                    clicked => { root.start-autocal(); }
+                }
+                Button {
+                    text: "Cancel & Restore Fans";
+                    enabled: root.autocal-running;
+                    clicked => { root.cancel-autocal(); }
+                }
+                if root.autocal-report != "" : Button {
+                    text: "Copy Calibration Report";
+                    clicked => { root.copy-text(root.autocal-report); }
+                }
+            }
+
+            TextEdit {
+                read-only: true;
+                text: root.autocal-report == "" ? "Calibration report will appear here after the sweep finishes." : root.autocal-report;
+            }
+        }
+    }
+
+    // 2: Diagnostics & Contribute HW Data Modal
+    if root.active-dialog == 2 : Card {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: Math.min(720px, parent.width - 48px);
+        height: Math.min(540px, parent.height - 48px);
+
+        VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: root.diag-title;
+                    color: #ffffff;
+                    font-size: 16px;
+                    font-weight: 700;
+                }
+                Button {
+                    text: "Close";
+                    clicked => { root.active-dialog = 0; }
+                }
+            }
+
+            Text {
+                text: "Serial numbers are redacted to [REDACTED] by default before copying or submitting to GitHub.";
+                color: #34d399;
+                font-size: 11px;
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                Button {
+                    text: "Generate Full Diagnostics";
+                    clicked => { root.generate-diag(false); }
+                }
+                Button {
+                    text: "Generate Contribute Probe";
+                    clicked => { root.generate-probe(false); }
+                }
+                Button {
+                    text: "Copy to Clipboard";
+                    clicked => { root.copy-text(root.diag-markdown); }
+                }
+            }
+
+            TextEdit {
+                read-only: true;
+                text: root.diag-markdown == "" ? "Click Generate Full Diagnostics or Generate Contribute Probe to build a serial-redacted Markdown bundle." : root.diag-markdown;
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                LineEdit {
+                    placeholder-text: "Output Markdown path...";
+                    text <=> root.diag-save-path;
+                }
+                Button {
+                    text: "Save Markdown";
+                    clicked => { root.save-diag-file(root.diag-save-path); }
+                }
+            }
+        }
+    }
+
+    // 3: About Dialog
+    if root.active-dialog == 3 : Card {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 480px;
+        height: 310px;
+
+        VerticalLayout {
+            padding: 22px;
+            spacing: 10px;
+
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: "About OmenMon Reborn";
+                    color: #ffffff;
+                    font-size: 17px;
+                    font-weight: 800;
+                }
+                Button {
+                    text: "Close";
+                    clicked => { root.active-dialog = 0; }
+                }
+            }
+
+            Text {
+                text: "Version 2.0.0 — Rust + Slint + PawnIO Hardware Monitor & Control";
+                color: #ff2a5f;
+                font-size: 12px;
+                font-weight: 700;
+            }
+            Text {
+                text: "License: GPL-3.0-or-later\nRepository: https://github.com/seakyy/OmenMon-Reborn";
+                color: #d1d5db;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+            Rectangle { height: 1px; background: #232838; }
+            Text {
+                text: "System: " + root.product-name
+                    + "\nBoard ID: " + root.board-id + " (" + root.preset-display-name + ")"
+                    + "\nBIOS WMI: " + (root.bios-available ? "Connected" : "Unavailable")
+                    + "   |   EC (PawnIO): " + (root.ec-available ? "Connected" : "Unavailable");
+                color: #9ca3af;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+        }
+    }
+}

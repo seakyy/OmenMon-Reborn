@@ -1,10 +1,14 @@
 pub mod autocal;
 pub mod autodetector;
+pub mod battery_care;
 pub mod bios;
 pub mod bios_types;
 pub mod ec;
+pub mod ec_diff_scanner;
 pub mod ec_mutex;
 pub mod ec_trace;
+pub mod fan_curve;
+pub mod fan_program;
 pub mod pawnio;
 pub mod platform;
 pub mod preset;

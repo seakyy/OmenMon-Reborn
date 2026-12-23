@@ -1,0 +1,233 @@
+import { Button, LineEdit, Switch } from "std-widgets.slint";
+import { Card, ActionChip, CurvePointItem } from "common.slint";
+
+export component FanCurvesView inherits VerticalLayout {
+    in property <[string]> fan-program-names;
+    in-out property <string> selected-program-name: "Power";
+    in property <string> active-fan-program: "";
+    in-out property <string> editing-fan-mode: "Performance";
+    in-out property <string> editing-gpu-power: "Maximum";
+    in-out property <bool> shared-temperature: false;
+    in property <int> fan-writable-ceiling: 55;
+    in property <[CurvePointItem]> curve-points;
+
+    in-out property <string> new-program-name: "";
+    in-out property <string> new-point-temp: "60";
+    in-out property <string> new-point-cpu: "30";
+    in-out property <string> new-point-gpu: "30";
+    in-out property <string> profile-xml-path: "OmenMonFanProfile.xml";
+
+    callback select-program(string);
+    callback run-program(string);
+    callback stop-program();
+    callback create-program(string);
+    callback delete-program(string);
+    callback save-selected-program(string, string, string);
+    callback update-curve-point(int, int, int, int);
+    callback add-curve-point(int, int, int);
+    callback remove-curve-point(int);
+    callback toggle-shared-temperature(bool);
+    callback import-profile-path(string);
+    callback export-profile-path(string, string);
+
+    spacing: 14px;
+
+    Card {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 12px;
+
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: "Fan Programs & Custom Curves";
+                    color: #ffffff;
+                    font-size: 15px;
+                    font-weight: 700;
+                }
+                Switch {
+                    text: "Shared Max(CPU, GPU) Temp";
+                    checked: root.shared-temperature;
+                    toggled => {
+                        root.shared-temperature = !root.shared-temperature;
+                        root.toggle-shared-temperature(root.shared-temperature);
+                    }
+                }
+            }
+
+            // Program selector row
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                for name in root.fan-program-names : ActionChip {
+                    text: name == root.active-fan-program ? name + " (ACTIVE)" : name;
+                    active: name == root.selected-program-name;
+                    clicked => {
+                        root.selected-program-name = name;
+                        root.select-program(name);
+                    }
+                }
+            }
+
+            // Program CRUD controls
+            HorizontalLayout {
+                spacing: 8px;
+                LineEdit {
+                    placeholder-text: "New program name...";
+                    text <=> root.new-program-name;
+                }
+                Button {
+                    text: "Create";
+                    clicked => {
+                        if root.new-program-name != "" {
+                            root.create-program(root.new-program-name);
+                            root.new-program-name = "";
+                        }
+                    }
+                }
+                Button {
+                    text: "Run Selected";
+                    clicked => { root.run-program(root.selected-program-name); }
+                }
+                if root.active-fan-program != "" : Button {
+                    text: "Stop";
+                    clicked => { root.stop-program(); }
+                }
+                Button {
+                    text: "Delete";
+                    clicked => { root.delete-program(root.selected-program-name); }
+                }
+            }
+
+            // Program FanMode & GpuPower metadata
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: start;
+                Text { text: "Program Mode:"; color: #9ca3af; font-size: 12px; vertical-alignment: center; }
+                for m in ["Default", "Performance", "Cool", "Quiet"] : ActionChip {
+                    text: m;
+                    active: root.editing-fan-mode == m;
+                    clicked => { root.editing-fan-mode = m; }
+                }
+                Text { text: "GPU Power:"; color: #9ca3af; font-size: 12px; vertical-alignment: center; }
+                for gp in ["Minimum", "Medium", "Maximum"] : ActionChip {
+                    text: gp;
+                    active: root.editing-gpu-power == gp;
+                    clicked => { root.editing-gpu-power = gp; }
+                }
+            }
+        }
+    }
+
+    // Editable Curve Points Table
+    Card {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: "Temperature-to-Level Curve Points (Max Safe Level: " + root.fan-writable-ceiling + ")";
+                    color: #ffffff;
+                    font-size: 13px;
+                    font-weight: 700;
+                }
+                Button {
+                    text: "Save & Persist to OmenMon.xml";
+                    clicked => {
+                        root.save-selected-program(
+                            root.selected-program-name,
+                            root.editing-fan-mode,
+                            root.editing-gpu-power,
+                        );
+                    }
+                }
+            }
+
+            for pt[idx] in root.curve-points : Rectangle {
+                background: #1a1e2b;
+                border-radius: 6px;
+                HorizontalLayout {
+                    padding: 8px;
+                    spacing: 10px;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text { text: "Temp: " + pt.temp + " °C"; color: #fbbf24; font-size: 12px; font-weight: 700; vertical-alignment: center; width: 88px; }
+                        ActionChip { text: "-5°"; clicked => { root.update-curve-point(idx, Math.max(0, pt.temp - 5), pt.cpu, pt.gpu); } }
+                        ActionChip { text: "+5°"; clicked => { root.update-curve-point(idx, Math.min(99, pt.temp + 5), pt.cpu, pt.gpu); } }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text { text: "CPU: " + pt.cpu; color: #ff6b8b; font-size: 12px; font-weight: 700; vertical-alignment: center; width: 58px; }
+                        ActionChip { text: "-"; clicked => { root.update-curve-point(idx, pt.temp, Math.max(0, pt.cpu - 2), pt.gpu); } }
+                        ActionChip { text: "+"; clicked => { root.update-curve-point(idx, pt.temp, Math.min(root.fan-writable-ceiling, pt.cpu + 2), pt.gpu); } }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text { text: "GPU: " + pt.gpu; color: #38bdf8; font-size: 12px; font-weight: 700; vertical-alignment: center; width: 58px; }
+                        ActionChip { text: "-"; clicked => { root.update-curve-point(idx, pt.temp, pt.cpu, Math.max(0, pt.gpu - 2)); } }
+                        ActionChip { text: "+"; clicked => { root.update-curve-point(idx, pt.temp, pt.cpu, Math.min(root.fan-writable-ceiling, pt.gpu + 2)); } }
+                    }
+
+                    ActionChip {
+                        text: "Remove";
+                        clicked => { root.remove-curve-point(idx); }
+                    }
+                }
+            }
+
+            // Add new point row
+            HorizontalLayout {
+                spacing: 8px;
+                Text { text: "Add Point (°C / CPU / GPU):"; color: #9ca3af; font-size: 11px; vertical-alignment: center; }
+                LineEdit { width: 64px; text <=> root.new-point-temp; }
+                LineEdit { width: 64px; text <=> root.new-point-cpu; }
+                LineEdit { width: 64px; text <=> root.new-point-gpu; }
+                Button {
+                    text: "Add Point";
+                    clicked => {
+                        root.add-curve-point(
+                            root.new-point-temp.to-float(),
+                            root.new-point-cpu.to-float(),
+                            root.new-point-gpu.to-float(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // <OmenMonFanProfile> XML Import / Export
+    Card {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+            Text {
+                text: "<OmenMonFanProfile> XML Import / Export";
+                color: #ffffff;
+                font-size: 13px;
+                font-weight: 700;
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                LineEdit {
+                    placeholder-text: "Path to OmenMonFanProfile XML file...";
+                    text <=> root.profile-xml-path;
+                }
+                Button {
+                    text: "Import XML";
+                    clicked => { root.import-profile-path(root.profile-xml-path); }
+                }
+                Button {
+                    text: "Export Selected";
+                    clicked => { root.export-profile-path(root.selected-program-name, root.profile-xml-path); }
+                }
+            }
+        }
+    }
+}

@@ -13,6 +13,7 @@ use omenmon_core::hw::ec_trace::{EcTraceOp, EC_TRACE_CAPACITY};
 use omenmon_core::hw::platform::Platform;
 use omenmon_core::hw::preset::{RpmEncoding, MAX_FAN_FREEZE_BOARDS};
 use omenmon_core::hw::traits::Clock;
+use omenmon_core::ipc::pipe::FanDataPipeServer;
 use omenmon_e2e::fixtures::{
     ec_dump_seeded, read_shipped_omenmon_xml, repo_root, TempWorkspace,
 };
@@ -20,8 +21,8 @@ use omenmon_e2e::mocks::{
     MockBiosClient, MockBiosTransport, MockClock, MockEcIo, MockEcLockBackend, MockEcPortIo,
 };
 use omenmon_e2e::pipe::{
-    send_gui_ipc_message, unique_fan_data_pipe_name, unique_gui_ipc_pipe_name, FanDataFrame,
-    FanDataTestClient, FanDataTestServer, GuiIpcTestServer,
+    send_gui_ipc_message, unique_fan_data_pipe_name, unique_gui_ipc_pipe_name,
+    wait_for_fandata_clients, FanDataFrame, FanDataTestClient,
 };
 use omenmon_e2e::process::ProcessRunner;
 use omenmon_e2e::safety::{
@@ -29,8 +30,9 @@ use omenmon_e2e::safety::{
     run_readonly_autodetect, scan_workspace_zero_network_telemetry,
 };
 use omenmon_e2e::validators::validate_omenmon_xml;
+use omenmon_gui::ipc::{IpcCommand, IpcServer};
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -194,7 +196,7 @@ fn t4_007_concurrent_8_thread_ec_stress_and_trace_integrity() {
                         let _ = ec_c.read_word(0xB0).unwrap();
                     }
                     2 => {
-                        let val = ((tid as u16) << 8) | (iter as u16 & 0xFF);
+                        let val = ((tid as u16) << 8) | (iter & 0xFF);
                         ec_c.write_word(0x40, val).unwrap();
                     }
                     _ => {
@@ -219,8 +221,11 @@ fn t4_007_concurrent_8_thread_ec_stress_and_trace_integrity() {
         .filter(|e| matches!(e.op, EcTraceOp::Write) && (e.register == 0x40 || e.register == 0x41))
         .map(|e| (e.register, e.value))
         .collect();
-    assert!(writes.len() % 2 == 0, "Expected complete 0x40/0x41 write pairs");
-    for pair in writes.chunks_exact(2) {
+    assert!(
+        writes.len().is_multiple_of(2),
+        "Expected complete 0x40/0x41 write pairs"
+    );
+    for pair in writes.as_chunks::<2>().0 {
         assert_eq!(pair[0].0, 0x40, "write_word must write low reg 0x40 first");
         assert_eq!(pair[1].0, 0x41, "write_word must write high reg 0x41 atomically next");
     }
@@ -276,7 +281,7 @@ fn t4_009_6_thread_bios_lock_mutual_exclusion_stress() {
                         let _ = b.get_fan_level().unwrap();
                     }
                     2 => {
-                        let _ = b.set_fan_mode(FanMode::Default).unwrap();
+                        b.set_fan_mode(FanMode::Default).unwrap();
                     }
                     _ => {
                         let _ = b.get_system_data().unwrap();
@@ -292,14 +297,16 @@ fn t4_009_6_thread_bios_lock_mutual_exclusion_stress() {
     assert!(transport.call_count() >= 60);
 }
 
-/// E2E-T4-010 [FA-10]: Named-pipe OmenMon_FanData multi-client churn stress across 500 publish ticks.
+/// E2E-T4-010 [FA-10]: Production FanDataPipeServer multi-client churn stress across 500 publish ticks.
 #[test]
 fn t4_010_fandata_pipe_multi_client_churn_500_ticks() {
     let pipe_name = unique_fan_data_pipe_name();
-    let mut server = FanDataTestServer::start(&pipe_name).expect("Start FanData server");
+    let server = FanDataPipeServer::with_pipe_name(&pipe_name)
+        .with_write_timeout(Duration::from_millis(500));
+    server.start_listening().expect("Start FanData server");
 
     let mut persistent = FanDataTestClient::connect(&pipe_name).expect("Connect persistent");
-    assert!(server.wait_for_clients(1, Duration::from_secs(2)));
+    assert!(wait_for_fandata_clients(&server, 1, Duration::from_secs(2)));
 
     let reader_handle = thread::spawn(move || {
         let mut count = 0usize;
@@ -324,11 +331,15 @@ fn t4_010_fandata_pipe_multi_client_churn_500_ticks() {
     server.stop();
 }
 
-/// E2E-T4-011 [FA-13]: OmenMon_GUI_IPC rapid 100-message burst & malformed payload resilience.
+/// E2E-T4-011 [FA-13]: Production IpcServer rapid 100-message burst & malformed payload resilience.
 #[test]
 fn t4_011_gui_ipc_100_burst_and_malformed_resilience() {
     let pipe_name = unique_gui_ipc_pipe_name();
-    let mut server = GuiIpcTestServer::start(&pipe_name).expect("Start IPC server");
+    let received = Arc::new(Mutex::new(Vec::<IpcCommand>::new()));
+    let rx = Arc::clone(&received);
+    let server = IpcServer::with_pipe_name(&pipe_name, move |cmd| {
+        rx.lock().unwrap().push(cmd);
+    });
 
     for i in 0..100 {
         let payload = match i % 5 {
@@ -339,12 +350,22 @@ fn t4_011_gui_ipc_100_burst_and_malformed_resilience() {
             _ => "toggle\r\n",
         };
         let reply = send_gui_ipc_message(&pipe_name, payload).expect("IPC burst message");
-        assert_eq!(reply, "OK\n");
+        if i % 5 == 2 {
+            assert!(
+                reply.starts_with("ERR:"),
+                "Expected ERR reply for malformed payload, got {:?}",
+                reply
+            );
+        } else {
+            assert_eq!(reply, "OK\n");
+        }
     }
 
     let final_ack = send_gui_ipc_message(&pipe_name, "quit\n").expect("Final quit");
     assert_eq!(final_ack, "OK\n");
-    assert_eq!(server.received().len(), 101);
+    let cmds = received.lock().unwrap().clone();
+    assert_eq!(cmds.len(), 81);
+    assert_eq!(cmds.last(), Some(&IpcCommand::Quit));
     server.stop();
 }
 
@@ -357,9 +378,11 @@ fn t4_012_20x_config_and_autocal_persistence_cycles() {
     let models = load_builtin_models();
 
     for cycle in 0..20u16 {
-        let mut cfg = AppConfig::default();
-        cfg.ac_flicker_hold_ms = 5000 + cycle as u32 * 100;
-        cfg.battery_glitch_drop_percent = 20 + (cycle as u8 % 50);
+        let cfg = AppConfig {
+            ac_flicker_hold_ms: 5000 + cycle as u32 * 100,
+            battery_glitch_drop_percent: 20 + (cycle as u8 % 50),
+            ..Default::default()
+        };
         cfg.save_to_path(&xml_path).expect("Save XML cycle");
 
         let bytes = ws.read_bytes("OmenMon.xml").expect("Read XML bytes");

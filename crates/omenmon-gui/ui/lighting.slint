@@ -1,0 +1,244 @@
+import { Button, Slider, Switch } from "std-widgets.slint";
+import { Card, ActionChip } from "common.slint";
+
+export component LightingView inherits VerticalLayout {
+    in-out property <bool> backlight-enabled: true;
+    in-out property <int> backlight-brightness: 100;
+    in-out property <int> anim-mode: 0;
+    in-out property <int> anim-speed: 50;
+
+    // Canonical HP 4-zone order: 0=Right, 1=Mid, 2=Left, 3=WASD
+    in property <color> zone0-color: #0080ff;
+    in property <color> zone1-color: #00ff00;
+    in property <color> zone2-color: #00ff00;
+    in property <color> zone3-color: #ffffff;
+    in-out property <int> selected-zone: 3;
+
+    in-out property <int> slider-r: 255;
+    in-out property <int> slider-g: 42;
+    in-out property <int> slider-b: 95;
+    in property <[string]> color-preset-names;
+
+    callback toggle-backlight();
+    callback set-zone-rgb(int, int, int, int);
+    callback apply-color-preset(string);
+    callback set-brightness(int);
+    callback set-animation(int, int);
+
+    spacing: 14px;
+
+    Card {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 14px;
+
+            HorizontalLayout {
+                alignment: space-between;
+                VerticalLayout {
+                    spacing: 2px;
+                    Text {
+                        text: "4-Zone RGB Keyboard Lighting";
+                        color: #ffffff;
+                        font-size: 15px;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: "HP Hardware Zone Order: Zone 0 = Right, Zone 1 = Mid, Zone 2 = Left, Zone 3 = WASD (untouched zones preserved).";
+                        color: #9ca3af;
+                        font-size: 11px;
+                    }
+                }
+                Switch {
+                    text: "Backlight";
+                    checked: root.backlight-enabled;
+                    toggled => { root.toggle-backlight(); }
+                }
+            }
+
+            // Live 4-Zone Visual Swatches (ordered visually Left->Mid->Right + WASD, labeled with canonical HP Zone IDs)
+            HorizontalLayout {
+                spacing: 10px;
+
+                // Zone 3 (WASD)
+                Rectangle {
+                    height: 68px;
+                    background: root.selected-zone == 3 ? #232838 : #181c28;
+                    border-radius: 8px;
+                    border-width: 2px;
+                    border-color: root.selected-zone == 3 ? #ff2a5f : #2c3246;
+                    TouchArea {
+                        clicked => {
+                            root.selected-zone = 3;
+                            root.slider-r = root.zone3-color.red;
+                            root.slider-g = root.zone3-color.green;
+                            root.slider-b = root.zone3-color.blue;
+                        }
+                        mouse-cursor: pointer;
+                    }
+                    VerticalLayout {
+                        padding: 8px;
+                        spacing: 6px;
+                        alignment: center;
+                        Rectangle { height: 14px; border-radius: 4px; background: root.zone3-color; }
+                        Text { text: "Zone 3 (WASD)"; color: #ffffff; font-size: 11px; font-weight: 700; horizontal-alignment: center; }
+                    }
+                }
+
+                // Zone 2 (Left)
+                Rectangle {
+                    height: 68px;
+                    background: root.selected-zone == 2 ? #232838 : #181c28;
+                    border-radius: 8px;
+                    border-width: 2px;
+                    border-color: root.selected-zone == 2 ? #ff2a5f : #2c3246;
+                    TouchArea {
+                        clicked => {
+                            root.selected-zone = 2;
+                            root.slider-r = root.zone2-color.red;
+                            root.slider-g = root.zone2-color.green;
+                            root.slider-b = root.zone2-color.blue;
+                        }
+                        mouse-cursor: pointer;
+                    }
+                    VerticalLayout {
+                        padding: 8px;
+                        spacing: 6px;
+                        alignment: center;
+                        Rectangle { height: 14px; border-radius: 4px; background: root.zone2-color; }
+                        Text { text: "Zone 2 (Left)"; color: #ffffff; font-size: 11px; font-weight: 700; horizontal-alignment: center; }
+                    }
+                }
+
+                // Zone 1 (Mid)
+                Rectangle {
+                    height: 68px;
+                    background: root.selected-zone == 1 ? #232838 : #181c28;
+                    border-radius: 8px;
+                    border-width: 2px;
+                    border-color: root.selected-zone == 1 ? #ff2a5f : #2c3246;
+                    TouchArea {
+                        clicked => {
+                            root.selected-zone = 1;
+                            root.slider-r = root.zone1-color.red;
+                            root.slider-g = root.zone1-color.green;
+                            root.slider-b = root.zone1-color.blue;
+                        }
+                        mouse-cursor: pointer;
+                    }
+                    VerticalLayout {
+                        padding: 8px;
+                        spacing: 6px;
+                        alignment: center;
+                        Rectangle { height: 14px; border-radius: 4px; background: root.zone1-color; }
+                        Text { text: "Zone 1 (Mid)"; color: #ffffff; font-size: 11px; font-weight: 700; horizontal-alignment: center; }
+                    }
+                }
+
+                // Zone 0 (Right)
+                Rectangle {
+                    height: 68px;
+                    background: root.selected-zone == 0 ? #232838 : #181c28;
+                    border-radius: 8px;
+                    border-width: 2px;
+                    border-color: root.selected-zone == 0 ? #ff2a5f : #2c3246;
+                    TouchArea {
+                        clicked => {
+                            root.selected-zone = 0;
+                            root.slider-r = root.zone0-color.red;
+                            root.slider-g = root.zone0-color.green;
+                            root.slider-b = root.zone0-color.blue;
+                        }
+                        mouse-cursor: pointer;
+                    }
+                    VerticalLayout {
+                        padding: 8px;
+                        spacing: 6px;
+                        alignment: center;
+                        Rectangle { height: 14px; border-radius: 4px; background: root.zone0-color; }
+                        Text { text: "Zone 0 (Right)"; color: #ffffff; font-size: 11px; font-weight: 700; horizontal-alignment: center; }
+                    }
+                }
+            }
+
+            // RGB Sliders for Active Zone
+            VerticalLayout {
+                spacing: 6px;
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text { text: "R: " + root.slider-r; color: #f87171; width: 48px; font-size: 12px; vertical-alignment: center; }
+                    Slider { minimum: 0; maximum: 255; value: root.slider-r; changed(v) => { root.slider-r = Math.round(v); } }
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text { text: "G: " + root.slider-g; color: #34d399; width: 48px; font-size: 12px; vertical-alignment: center; }
+                    Slider { minimum: 0; maximum: 255; value: root.slider-g; changed(v) => { root.slider-g = Math.round(v); } }
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text { text: "B: " + root.slider-b; color: #60a5fa; width: 48px; font-size: 12px; vertical-alignment: center; }
+                    Slider { minimum: 0; maximum: 255; value: root.slider-b; changed(v) => { root.slider-b = Math.round(v); } }
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: start;
+                    Button {
+                        text: "Apply RGB to Selected Zone";
+                        clicked => { root.set-zone-rgb(root.selected-zone, root.slider-r, root.slider-g, root.slider-b); }
+                    }
+                    // Quick Swatches
+                    Rectangle { width: 28px; height: 28px; border-radius: 14px; background: #ff2a5f; TouchArea { clicked => { root.slider-r = 255; root.slider-g = 42; root.slider-b = 95; root.set-zone-rgb(root.selected-zone, 255, 42, 95); } mouse-cursor: pointer; } }
+                    Rectangle { width: 28px; height: 28px; border-radius: 14px; background: #00e5ff; TouchArea { clicked => { root.slider-r = 0; root.slider-g = 229; root.slider-b = 255; root.set-zone-rgb(root.selected-zone, 0, 229, 255); } mouse-cursor: pointer; } }
+                    Rectangle { width: 28px; height: 28px; border-radius: 14px; background: #10b981; TouchArea { clicked => { root.slider-r = 16; root.slider-g = 185; root.slider-b = 129; root.set-zone-rgb(root.selected-zone, 16, 185, 129); } mouse-cursor: pointer; } }
+                    Rectangle { width: 28px; height: 28px; border-radius: 14px; background: #f59e0b; TouchArea { clicked => { root.slider-r = 245; root.slider-g = 158; root.slider-b = 11; root.set-zone-rgb(root.selected-zone, 245, 158, 11); } mouse-cursor: pointer; } }
+                    Rectangle { width: 28px; height: 28px; border-radius: 14px; background: #8b5cf6; TouchArea { clicked => { root.slider-r = 139; root.slider-g = 92; root.slider-b = 246; root.set-zone-rgb(root.selected-zone, 139, 92, 246); } mouse-cursor: pointer; } }
+                    Rectangle { width: 28px; height: 28px; border-radius: 14px; background: #ffffff; TouchArea { clicked => { root.slider-r = 255; root.slider-g = 255; root.slider-b = 255; root.set-zone-rgb(root.selected-zone, 255, 255, 255); } mouse-cursor: pointer; } }
+                }
+            }
+        }
+    }
+
+    // Color Presets & Brightness/Animation Controls
+    Card {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 12px;
+            Text {
+                text: "Color Presets & Animation Controls";
+                color: #ffffff;
+                font-size: 14px;
+                font-weight: 700;
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                Text { text: "Presets:"; color: #9ca3af; font-size: 12px; vertical-alignment: center; }
+                for name in root.color-preset-names : ActionChip {
+                    text: name;
+                    clicked => { root.apply-color-preset(name); }
+                }
+            }
+            HorizontalLayout {
+                spacing: 12px;
+                Text { text: "Brightness: " + root.backlight-brightness + "%"; color: #d1d5db; width: 110px; font-size: 12px; vertical-alignment: center; }
+                Slider {
+                    minimum: 0;
+                    maximum: 100;
+                    value: root.backlight-brightness;
+                    released(v) => {
+                        root.backlight-brightness = Math.round(v);
+                        root.set-brightness(root.backlight-brightness);
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                Text { text: "Animation:"; color: #9ca3af; font-size: 12px; vertical-alignment: center; }
+                ActionChip { text: "Static"; active: root.anim-mode == 0; clicked => { root.anim-mode = 0; root.set-animation(0, root.anim-speed); } }
+                ActionChip { text: "Breathing"; active: root.anim-mode == 1; clicked => { root.anim-mode = 1; root.set-animation(1, root.anim-speed); } }
+                ActionChip { text: "Color Cycle"; active: root.anim-mode == 2; clicked => { root.anim-mode = 2; root.set-animation(2, root.anim-speed); } }
+                ActionChip { text: "Wave"; active: root.anim-mode == 3; clicked => { root.anim-mode = 3; root.set-animation(3, root.anim-speed); } }
+            }
+        }
+    }
+}

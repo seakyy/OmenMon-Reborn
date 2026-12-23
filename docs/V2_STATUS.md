@@ -95,46 +95,59 @@ Defined object-safe trait boundaries for 100% deterministic mock testing without
 
 ---
 
-## 3. Key Improvements Over C# v1.x (Delivered & Planned)
+## 3. Completed Work (Milestones M3–M6)
+
+### 3.1 Milestone M3 — Core Engines, OS Services, Battery Care & Diagnostics (`omenmon-core`)
+- **Fan Curve & Program Engine (`hw/fan_curve.rs`, `hw/fan_program.rs`)**:
+  - `FanCurve` step-wise floor evaluation with downward hysteresis and `resolve_writable_ceiling` enforcing the `54` ceiling across all **23** `MAX_FAN_FREEZE_BOARDS` (and `55` otherwise).
+  - `FanProgramRunner` lifecycle (`run`, `update`, `suspend`, `resume`, `terminate`), `XFCD` countdown maintenance, AC/Battery alternate profile switching (`FanProgramDefaultAlt`), `FanProgramSharedTemperature`, and `ResumeGracePeriod` deferral.
+- **Auto-Calibration Sweep & Heuristic Scanner (`hw/ec_diff_scanner.rs`)**:
+  - `EcDiffScanner` freeze-safe sweep (`FREEZE_SAFE_TOP_PERCENT = 95`, strictly `< 100%` and zero `set_max_fan(true)` calls on all 23 freeze boards), plateau detection, return-to-idle verification pass, `WRITE_REGISTERS` exclusion, RAII `FanStateGuard` teardown on completion/error/cancellation, and Markdown calibration report + `OmenMon-AutoCal.xml` persistence.
+- **Unified Power & Thermal Policy (`guards/{policy,battery,power,mod}.rs`)**:
+  - `PowerPolicy` coordinating `BatteryGlitchGuard`, `AcFlickerGuard`, `ThermalPanicGuard` (with hysteresis and degenerate-threshold disable guard), `DisplayOffKeepAwakeGuard` (via shared `CoordinatedExecHub` over `ExecutionStateBackend`), `BiosHeartbeatPauseOnBattery`, and `ResumeGracePeriod`.
+- **Win32 Named-Pipe Telemetry Server (`ipc/pipe.rs`)**:
+  - Production overlapped multi-client `FanDataPipeServer` (`\\.\pipe\OmenMon_FanData`, configurable via `with_pipe_name` / `start_with_pipe_name`), line-delimited JSON `{"cpu":<u32>,"gpu":<u32>}\n`, cached snapshot delivery on connect, bounded write-timeout stalled-client pruning (`CancelIoEx`), and instant stop/Drop unblock.
+- **OS Services, Battery Care & Diagnostics (`os/{display,task_scheduler,wmi_event,single_instance}.rs`, `hw/battery_care.rs`, `diag.rs`)**:
+  - `Win32TaskScheduler` v1.2 XML generation (`Gui` with `<LogonTrigger>`, `Key`/`Mux` without), XML escaping, and locale-independent `<Settings><Enabled>` parsing.
+  - `DisplayController` (`Win32DisplayController`), `WmiEventWatcher` (`hpqBEvnt` / `InternalMuxState`), and `SingleInstanceGuard`.
+  - `BatteryCareClient` (`WmiBatteryCareClient` over `root\HP\InstrumentedBIOS` with `BatteryCareLimit` 50%/80%/100% and optional BIOS password, plus legacy `hpqBIntM` `0x24` helpers) replacing legacy root `BatteryManager.cs`.
+  - `ProbeReport` and `DiagReport` Markdown/JSON builders with default baseboard serial redaction (`[REDACTED]`) and opt-in `-WithSerial`.
+
+### 3.2 Milestone M4 — Full CLI Parity (`omenmon-cli`)
+- Chainable legacy (`-Bios`, `-Ec`, `-EcMon`, `-Fan`, `-Prog`, `-Task`, `-Run`, `-Probe`, `-Diag`, `-Cal`, `-Gui`, `-BatCare`) and modern `clap` subcommands with global `--json` output, C# v1.6.2 exit code parity (`0`..`4`), serial redaction / `-WithSerial`, and injectable HAL for headless CLI unit tests (**39 passed, 0 failed**).
+
+### 3.3 Milestone M5 — Production Slint Desktop GUI (`omenmon-gui`)
+- Dedicated MTA `HardwareActor` (`src/actor.rs`, `src/state.rs`) owning all WMI/EC/BIOS/Pipe I/O with injectable `ActorDeps`, manual fan slider `0..=100%` -> `0..=resolve_writable_ceiling` (`54`/`55`) scaling, 4-zone RGB HP canonical order preservation (`0=Right, 1=Mid, 2=Left, 3=WASD`), read-then-toggle keyboard backlight, Win32 `TokenElevation` `is_admin`, `WM_POWERBROADCAST` `Suspend`/`Resume(15s)`/`AcChange`, persistent `OmenMon.xml` updates, and Win32 clipboard export.
+- Overlapped Win32 duplex named-pipe `IpcServer` (`\\.\pipe\OmenMon_GUI_IPC`, `with_pipe_name`, `OK\n`/`ERR:...\n` replies, instant `stop()`/`Drop`).
+- Dynamic `IoMon.ttf` + `ab_glyph` RGBA temperature tray icon (`src/tray_icon_gen.rs`, `src/tray.rs`) with `IconTray.ico` fallback and zero-polling event-driven tray menu, plus modular Slint views (`ui/{main,common,dashboard,fan_curves,power_gpu,lighting,ec_view,settings,dialogs}.slint`).
+
+### 3.4 Milestone M6 — Final Release Gate & Cleanup (`omenmon-e2e`, Workspace)
+- Swapped all FA-10 (`t1_046..050`, `t2_046..050`, `t3_007`, `t4_010`) and FA-13 (`t1_061`, `t2_061..062`, `t3_008`, `t4_011`) E2E tests onto the real production `FanDataPipeServer` and `IpcServer` implementations.
+- Added Tier 5 adversarial & production-engine E2E suite (`crates/omenmon-e2e/tests/tier5_adversarial.rs`, **11 tests**) covering M3 engines, M5 headless `HardwareActor` & `IoMon.ttf` rasterization, malformed/XXE/truncated XML fuzzing, extreme temperature/duration bounds, and concurrent pipe/IPC storms.
+- Cleared all workspace clippy and manifest warnings (`cargo clippy --workspace --all-targets --offline --locked -- -D warnings` exits `0` with **0 warnings**) and removed legacy root `BatteryManager.cs`.
+
+### 3.5 Final Release Gate Verification Summary (`v2.0.0`)
+- `cargo build --workspace --offline --locked`: **PASS** (0 warnings)
+- `cargo build --release --workspace --offline --locked`: **PASS** (0 warnings)
+- `cargo clippy --workspace --all-targets --offline --locked -- -D warnings`: **PASS** (0 warnings)
+- `cargo test --workspace --offline --locked --no-fail-fast`: **PASS — 390 passed, 0 failed, 3 ignored** (0 doc-test failures):
+  - `omenmon-core` unit: **147 passed, 0 failed, 3 ignored** (live-hardware `#[ignore]`d)
+  - `omenmon-cli` unit: **39 passed, 0 failed**
+  - `omenmon-gui` unit: **11 passed, 0 failed**
+  - `omenmon-e2e` (Tiers 1–5): **193 passed, 0 failed** (`lib` 1, `tier1_features` 75, `tier2_boundaries` 75, `tier3_pairwise` 16, `tier4_scenarios` 15, `tier5_adversarial` 11)
+- Outbound network telemetry: **none** (verified by `t4_005_workspace_zero_outbound_network_telemetry_audit`).
+
+---
+
+## 4. Key Improvements Over C# v1.x (Delivered)
 
 | Area | C# v1.x | Rust v2.0.0 |
 |---|---|---|
-| Hardware testability | Direct static `Hw`/`Bios`/`Ec` coupling | Object-safe HAL traits (`EcIo`, `BiosClient`, `WmiSysInfo`, `PowerStatusSource`, `Clock`, `TaskSchedulerBackend`) enabling full mock verification |
+| Hardware testability | Direct static `Hw`/`Bios`/`Ec` coupling | Object-safe HAL traits (`EcIo`, `BiosClient`, `WmiSysInfo`, `PowerStatusSource`, `Clock`, `TaskSchedulerBackend`, `BatteryCareClient`, `DisplayController`) enabling full mock verification |
 | Platform engine & `AutoDetector` | `Platform` tightly coupled to static singletons | `Platform` wired to `Arc<dyn EcIo>` + `Arc<dyn BiosClient>` with deterministic DB -> AutoDetector -> default resolution and `AutoCal` priming |
 | Model & XML configuration | 6 scattered per-board lists + fragile `XmlDocument` | XXE-safe `quick-xml` parser/writer with optional unified `DeviceProfile` attributes, shared `<exe_dir>/OmenMon.xml` across CLI/GUI, and legacy TOML migration |
 | EC I/O error handling | Status/port errors could silently read `0` | Immediate `EcError` propagation (`read_io_port`/`write_io_port`), `dump()` 100%-failure error return, zero phantom `EcTrace` entries, `WaitTimeout` vs `TornRead` |
 | Atomic 16-bit EC writes | Two separate lock acquisitions in `WriteWord` | Single `EC_LOCAL_LOCK` + `Global\Access_EC` hold across both bytes in `write_word` |
 | Keyboard color & backlight | `ColorTable` indexed `data[0]` without soft-fail guard | `ColorTable::from_bytes(&[])`, `get_color_table`, and `get_backlight` guards prevent false-positive RGB/backlight detection on `rc != 0` / zeroed payloads |
-| Memory & concurrency safety | WinForms + manual COM/GDI+ handle lifetimes | Rust ownership/RAII (`EcMutexGuard`, `EcQuietGuard`, `PawnIoDriver::drop`, null/empty `SAFEARRAY` guard) + pure synchronous threads + Slint UI |
-| Packaging & runtime | .NET Framework 4.8 dependency | Native Windows x64 binary with embedded `LpcACPIEC.bin` and `OmenMon.xml` fallbacks |
-
----
-
-## 4. Remaining Roadmap (Milestones M3–M6 & E2E Track)
-
-- **E2E Testing Track (`crates/omenmon-e2e`)**:
-  - Complete requirement-driven opaque-box E2E test suites (Tiers 1–4) exercising core engines, CLI verbs, and GUI/IPC contracts via mocked HAL backends.
-- **Milestone M3 — Fan Curves, EcDiffScanner, PowerPolicy, Pipe & Task/WmiEvent**:
-  - `FanCurve` / `FanProgram` engine (`ResolveWritableCeiling` 55->54, `TryBuildLevels`, `XFCD` countdown, `<OmenMonFanProfile>` XML import/export integration).
-  - `EcDiffScanner` & Auto-Calibration sweep (3 RPM encodings, `WriteRegisters` exclusion, plateau detector, return-to-idle verification, `<100` freeze-safe sweep).
-  - Unified `PowerPolicy` state machine (`BatteryGlitchGuard`, `AcFlickerGuard`, `BiosHeartbeatPauseOnBattery`, `DisplayOffKeepAwake`, `ThermalPanic`, `ResumeGracePeriod`).
-  - Non-blocking multi-client `\\.\pipe\OmenMon_FanData` server (`{"cpu":<u32>,"gpu":<u32>}\n`), Windows Task Scheduler (`ITaskService`), and WMI event watcher (`hpqBEvnt` / `InternalMuxState`).
-- **Milestone M4 — Full CLI Parity (`omenmon-cli`)**:
-  - Chainable `-Bios`/`-Ec`/`-EcMon`/`-Prog`/`-Task`/`-Run`/`-Probe`/`-Diag`/`-Cal`/`-Gui` verbs + `clap` subcommands, global `--json`, serial redaction / `-WithSerial`.
-- **Milestone M5 — Production Slint GUI (`omenmon-gui`)**:
-  - Background `HardwareActor`, `MonitorSnapshot`, `WM_POWERBROADCAST`, instant tray wakeup, dynamic `IoMon.ttf` tray icon, full tray menu, `OmenMon_GUI_IPC`, Slint Main Window, Fan Curve Editor, AutoCal Wizard, EC Inspector, Settings/Guards, Unknown-Model prompt, Diag/About.
-- **Milestone M6 — Final Release Gate**:
-  - 100% E2E Tiers 1–4 pass, Tier 5 adversarial hardening, `cargo build --release` & `cargo test`, and independent parity & hardware-safety checklist sign-off.
-
----
-
-## 5. Current Checkpoint & Resume Notes (`v2.0.0` in `OmenMon-Reborn-Rust`)
-
-- **Committed Baseline**: `38cf65a` (`feat(m1,m2): sync hardened HAL, XML/AutoCal engine, and E2E harness`) on branch `v2.0.0`.
-- **Unit Test Status**: `cargo test --offline -p omenmon-core -p omenmon-cli -p omenmon-gui` passes (**103 passed, 0 failed, 3 ignored**).
-- **E2E Harness (`crates/omenmon-e2e`)**: Tiers 1–4 are in place (181 tests total; 5 expected pre-M3/M4 failures remain: `t4_009` `BIOS_LOCK` in `BiosSession::send_raw`, plus M4 CLI parity gaps `t1_058`, `t1_060`, `t2_051`, `t2_056`).
-- **Next Steps to Resume**:
-  1. **M3 (`omenmon-core`)**: Move `BIOS_LOCK` into `BiosSession::send_raw` (fixing `t4_009`); implement `hw/{fan_curve,fan_program,ec_diff}.rs`, `guards/policy.rs`, `ipc/fan_data.rs`, and `sys/{task_scheduler,wmi_event}.rs`.
-  2. **M4 (`omenmon-cli`)**: Implement chainable single-dash verbs (`-Bios`, `-Ec`, `-EcMon`, `-Prog`, `-Task`, `-Run`, `-Probe`, `-Diag`, `-Cal`, `-Gui`), `--json`, default serial redaction (`--with-serial`), EC address bounds (`> 0xFF` / `0xFF --word`), and exact exit codes (`0/1/2/3/4`).
-  3. **M5 (`omenmon-gui`)**: Implement `HardwareActor`, `WM_POWERBROADCAST` listener, `ab_glyph` + `IoMon.ttf` dynamic tray icon, full tray menu, hardened `OmenMon_GUI_IPC`, and full Slint UI panels.
-  4. **M6**: Add Tier 5 adversarial E2E tests and run the release gate (`cargo build --offline --release --workspace` + full `cargo test --offline --workspace`).
+| Memory, UI & concurrency safety | WinForms + manual COM/GDI+ handle lifetimes | Rust ownership/RAII (`EcMutexGuard`, `EcQuietGuard`, `PawnIoDriver::drop`, `FanStateGuard`, null/empty `SAFEARRAY` guard) + MTA `HardwareActor` + Slint UI + overlapped Win32 named pipes |
+| Packaging & runtime | .NET Framework 4.8 dependency | Native Windows x64 binaries (`omenmon.exe`, `omenmon-gui.exe`) with embedded `LpcACPIEC.bin`, `IoMon.ttf`, icons, and `OmenMon.xml` fallbacks |
