@@ -250,16 +250,18 @@ impl FanProgramRunner {
         }
     }
 
-    /// Terminates the active fan program, restores hardware baseline, and resets state
+    /// Terminates the active fan program, restores hardware baseline best-effort, and resets state
     /// (preserving `name()` for post-termination UI status, matching C# `FanProgram.Terminate`).
     pub fn terminate(&mut self, platform: &Platform) -> Result<bool> {
         if !self.is_enabled {
             return Ok(false);
         }
 
-        if !Self::is_in_resume_grace(platform) {
-            self.restore_hardware_baseline(platform)?;
-        }
+        let restore_res = if !Self::is_in_resume_grace(platform) {
+            self.restore_hardware_baseline(platform)
+        } else {
+            Ok(())
+        };
 
         self.is_alternate = false;
         self.is_enabled = false;
@@ -271,6 +273,7 @@ impl FanProgramRunner {
         self.last_program_tick = None;
 
         self.record_status(ProgramSeverity::Notice, "Fan program ended");
+        restore_res?;
         Ok(true)
     }
 
@@ -639,13 +642,31 @@ impl FanProgramRunner {
     }
 
     fn restore_hardware_baseline(&self, platform: &Platform) -> Result<()> {
-        self.set_fan_level(platform, u8::MAX, u8::MAX)?;
-        if self.config.fan_level_need_manual {
-            platform.set_manual(false)?;
+        // Execute every restoration step best-effort so a single transient BIOS/EC error
+        // never leaves fans stuck in manual mode or wrong power state.
+        let mut first_err = None;
+        if let Err(e) = self.set_fan_level(platform, u8::MAX, u8::MAX) {
+            warn!("FanProgramRunner: restore set_fan_level(auto) failed: {e}");
+            first_err.get_or_insert(e);
         }
-        self.update_fan_mode(platform, true, Some(self.last_fan_mode))?;
-        self.update_gpu_power(platform, true, Some(self.last_gpu_power))?;
-        Ok(())
+        if self.config.fan_level_need_manual
+            && let Err(e) = platform.set_manual(false)
+        {
+            warn!("FanProgramRunner: restore set_manual(false) failed: {e}");
+            first_err.get_or_insert(e);
+        }
+        if let Err(e) = self.update_fan_mode(platform, true, Some(self.last_fan_mode)) {
+            warn!("FanProgramRunner: restore fan_mode failed: {e}");
+            first_err.get_or_insert(e);
+        }
+        if let Err(e) = self.update_gpu_power(platform, true, Some(self.last_gpu_power)) {
+            warn!("FanProgramRunner: restore gpu_power failed: {e}");
+            first_err.get_or_insert(e);
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     fn update_fan_mode(
@@ -673,8 +694,9 @@ impl FanProgramRunner {
             return Ok(());
         };
         let target = power.unwrap_or(self.active_gpu_power);
+        let interval = Duration::from_millis(u64::from(self.config.gpu_power_set_interval));
         if force_update {
-            bios.set_gpu_power(&target)?;
+            bios.set_gpu_power_with_interval(&target, interval)?;
             return Ok(());
         }
         let current = bios.get_gpu_power().ok();
@@ -682,7 +704,7 @@ impl FanProgramRunner {
             .map(|c| c.custom_tgp != target.custom_tgp || c.ppab != target.ppab)
             .unwrap_or(true);
         if needs_update {
-            bios.set_gpu_power(&target)?;
+            bios.set_gpu_power_with_interval(&target, interval)?;
         }
         Ok(())
     }
@@ -1267,5 +1289,111 @@ mod tests {
         clock.advance(Duration::from_secs(60));
         assert!(!runner.tick_heartbeat(&plat, true).unwrap());
         assert_eq!(bios.fan_count_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn test_terminate_best_effort_restores_manual_mode_and_gpu_power_on_fan_level_error_and_honors_interval() {
+        struct FlakyRestoreBios {
+            inner: Arc<MockBios>,
+            fail_auto_level: AtomicBool,
+            recorded_intervals: Mutex<Vec<Duration>>,
+        }
+        impl BiosClient for FlakyRestoreBios {
+            fn board_id(&self) -> &str { self.inner.board_id() }
+            fn send_raw(&self, c: u32, t: u32, i: &[u8], o: usize) -> BiosResult<Vec<u8>> {
+                self.inner.send_raw(c, t, i, o)
+            }
+            fn get_temperature(&self) -> BiosResult<u8> { self.inner.get_temperature() }
+            fn get_fan_count(&self) -> BiosResult<u8> { self.inner.get_fan_count() }
+            fn get_fan_level(&self) -> BiosResult<(u8, u8)> { self.inner.get_fan_level() }
+            fn set_fan_level(&self, f1: u8, f2: u8) -> BiosResult<()> {
+                if self.fail_auto_level.load(Ordering::SeqCst) && f1 == u8::MAX && f2 == u8::MAX {
+                    return Err(BiosError::CommandUnavailable);
+                }
+                self.inner.set_fan_level(f1, f2)
+            }
+            fn set_fan_mode(&self, m: FanMode) -> BiosResult<()> { self.inner.set_fan_mode(m) }
+            fn get_max_fan(&self) -> BiosResult<bool> { self.inner.get_max_fan() }
+            fn set_max_fan(&self, e: bool) -> BiosResult<()> { self.inner.set_max_fan(e) }
+            fn get_fan_table(&self) -> BiosResult<FanTable> { self.inner.get_fan_table() }
+            fn set_fan_table(&self, t: &FanTable) -> BiosResult<()> { self.inner.set_fan_table(t) }
+            fn get_fan_type(&self) -> BiosResult<u8> { self.inner.get_fan_type() }
+            fn get_gpu_power(&self) -> BiosResult<GpuPowerData> { self.inner.get_gpu_power() }
+            fn set_gpu_power(&self, p: &GpuPowerData) -> BiosResult<()> { self.inner.set_gpu_power(p) }
+            fn set_gpu_power_with_interval(&self, p: &GpuPowerData, iv: Duration) -> BiosResult<()> {
+                self.recorded_intervals.lock().unwrap().push(iv);
+                self.inner.set_gpu_power(p)
+            }
+            fn get_gpu_mode(&self) -> BiosResult<GpuMode> { self.inner.get_gpu_mode() }
+            fn set_gpu_mode(&self, m: GpuMode) -> BiosResult<()> { self.inner.set_gpu_mode(m) }
+            fn get_system_data(&self) -> BiosResult<SystemData> { self.inner.get_system_data() }
+            fn get_adapter(&self) -> BiosResult<AdapterStatus> { self.inner.get_adapter() }
+            fn get_born_date(&self) -> BiosResult<String> { self.inner.get_born_date() }
+            fn get_kbd_type(&self) -> BiosResult<KbdType> { self.inner.get_kbd_type() }
+            fn has_backlight(&self) -> BiosResult<bool> { self.inner.has_backlight() }
+            fn get_backlight(&self) -> BiosResult<Backlight> { self.inner.get_backlight() }
+            fn set_backlight(&self, v: Backlight) -> BiosResult<()> { self.inner.set_backlight(v) }
+            fn has_kbd_color_support(&self) -> BiosResult<bool> { self.inner.has_kbd_color_support() }
+            fn get_color_table(&self) -> BiosResult<ColorTable> { self.inner.get_color_table() }
+            fn set_color_table(&self, t: &ColorTable) -> BiosResult<()> { self.inner.set_color_table(t) }
+            fn get_anim_table(&self) -> BiosResult<AnimTable> { self.inner.get_anim_table() }
+            fn set_anim_table(&self, t: &AnimTable) -> BiosResult<()> { self.inner.set_anim_table(t) }
+            fn set_cpu_power(&self, p: &CpuPowerData) -> BiosResult<()> { self.inner.set_cpu_power(p) }
+            fn has_overclock(&self) -> BiosResult<u8> { self.inner.has_overclock() }
+            fn has_memory_overclock(&self) -> BiosResult<u8> { self.inner.has_memory_overclock() }
+            fn set_memory_xmp(&self, e: bool) -> BiosResult<()> { self.inner.set_memory_xmp(e) }
+            fn has_undervolt_bios(&self) -> BiosResult<u8> { self.inner.has_undervolt_bios() }
+            fn get_throttling(&self) -> BiosResult<Throttling> { self.inner.get_throttling() }
+            fn set_idle(&self, o: bool) -> BiosResult<()> { self.inner.set_idle(o) }
+        }
+
+        let mut regs = [0u8; 256];
+        regs[0x57] = 65;
+        regs[0xB7] = 55;
+        regs[0x95] = FanMode::Default as u8;
+        let ec = MockEc::new(regs);
+        let mock_bios = MockBios::new("8BCD", 65);
+        let flaky = Arc::new(FlakyRestoreBios {
+            inner: mock_bios.clone(),
+            fail_auto_level: AtomicBool::new(true),
+            recorded_intervals: Mutex::new(Vec::new()),
+        });
+
+        let mut cfg = make_test_config();
+        cfg.fan_level_need_manual = true;
+        cfg.gpu_power_set_interval = 375;
+
+        let plat = Platform::from_config_and_interfaces(
+            "8BCD",
+            &cfg,
+            Some(flaky.clone()),
+            Some(ec.clone()),
+            None,
+        );
+        let mut runner = FanProgramRunner::new(cfg, FakeClock::new());
+        assert!(runner.run(&plat, "Power", false).unwrap());
+        assert!(plat.get_manual().unwrap());
+        assert_eq!(
+            flaky.recorded_intervals.lock().unwrap().as_slice(),
+            &[Duration::from_millis(375)]
+        );
+
+        // Terminate fails on set_fan_level(0xFF, 0xFF), yet MUST still clear manual mode,
+        // restore FanMode::Default, restore GPU power with 375ms interval, and mark disabled.
+        assert!(runner.terminate(&plat).is_err());
+        assert!(!runner.is_enabled());
+        assert!(!plat.get_manual().unwrap());
+        assert_eq!(
+            mock_bios.set_mode_calls.lock().unwrap().last(),
+            Some(&FanMode::Default)
+        );
+        assert_eq!(
+            *mock_bios.gpu_power.lock().unwrap(),
+            GpuPowerData::from_level(GpuPowerLevel::Minimum)
+        );
+        assert_eq!(
+            flaky.recorded_intervals.lock().unwrap().as_slice(),
+            &[Duration::from_millis(375), Duration::from_millis(375)]
+        );
     }
 }

@@ -4,7 +4,11 @@ pub mod error;
 pub mod guards;
 pub mod hw;
 pub mod ipc;
+pub mod manual;
 pub mod os;
+
+pub use config::{atomic_write_file, split_windows_args};
+pub use diag::write_crash_log;
 
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")

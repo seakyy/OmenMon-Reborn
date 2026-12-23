@@ -13,9 +13,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Atomically writes `data` to `path` by writing to a sibling temporary file,
-/// flushing to disk, and replacing `path` via `std::fs::rename`.
-pub(crate) fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<()> {
+/// Atomically writes `content` to `path` by writing to a unique sibling temporary file
+/// (`create_new(true)`), syncing to disk, and replacing `path` via `std::fs::rename`.
+///
+/// Suitable for config files, calibration sidecars, CLI `--save` reports, and GUI exports.
+pub fn atomic_write_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -30,30 +32,123 @@ pub(crate) fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<()> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("omenmon");
-    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent_dir.join(format!(".{}.{}.{}.tmp", file_name, std::process::id(), seq));
 
-    let write_res = (|| -> std::io::Result<()> {
-        let mut file = std::fs::OpenOptions::new()
+    let mut tmp_path = None;
+    for _ in 0..16 {
+        let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent_dir.join(format!(".{}.{}.{}.tmp", file_name, std::process::id(), seq));
+        match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&tmp_path)?;
-        file.write_all(data)?;
-        let _ = file.sync_all();
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err.into());
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                let write_res = (|| -> std::io::Result<()> {
+                    file.write_all(content)?;
+                    let _ = file.sync_all();
+                    Ok(())
+                })();
+                drop(file);
+                if let Err(err) = write_res {
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(err);
+                }
+                tmp_path = Some(candidate);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
     }
+
+    let tmp_path = tmp_path.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "Failed to allocate unique temporary file for atomic write",
+        )
+    })?;
 
     if let Err(err) = std::fs::rename(&tmp_path, path) {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(err.into());
+        return Err(err);
     }
 
     Ok(())
+}
+
+/// Internal `Result<()>` adapter around [`atomic_write_file`].
+pub(crate) fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<()> {
+    atomic_write_file(path, data)?;
+    Ok(())
+}
+
+/// Splits a Windows command-line argument string into individual arguments following
+/// Win32 `CommandLineToArgvW` / MSVC CRT quoting and backslash-escaping rules.
+///
+/// Properly preserves spaces inside double quotes (e.g. `"/c" "C:\Program Files\App\tool.exe"`)
+/// and handles escaped quotes (`\"`) and preceding backslashes without invoking a shell.
+pub fn split_windows_args(raw: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let chars: Vec<char> = raw.chars().collect();
+    let len = chars.len();
+    let mut i = 0usize;
+
+    while i < len {
+        while i < len && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+
+        let mut arg = String::new();
+        let mut in_quotes = false;
+
+        while i < len {
+            let ch = chars[i];
+            if !in_quotes && ch.is_whitespace() {
+                break;
+            }
+            if ch == '\\' {
+                let mut slashes = 0usize;
+                while i < len && chars[i] == '\\' {
+                    slashes += 1;
+                    i += 1;
+                }
+                if i < len && chars[i] == '"' {
+                    // 2n backslashes + '"' -> n backslashes + toggle quote;
+                    // 2n+1 backslashes + '"' -> n backslashes + literal '"'.
+                    for _ in 0..(slashes / 2) {
+                        arg.push('\\');
+                    }
+                    if slashes % 2 == 1 {
+                        arg.push('"');
+                        i += 1;
+                    }
+                } else {
+                    for _ in 0..slashes {
+                        arg.push('\\');
+                    }
+                }
+            } else if ch == '"' {
+                if in_quotes && i + 1 < len && chars[i + 1] == '"' {
+                    // Doubled quote inside quoted string -> literal '"' (MSVC CRT rule).
+                    arg.push('"');
+                    i += 2;
+                } else {
+                    in_quotes = !in_quotes;
+                    i += 1;
+                }
+            } else {
+                arg.push(ch);
+                i += 1;
+            }
+        }
+
+        args.push(arg);
+    }
+
+    args
 }
 
 /// Returns the default English localization string for a canonical OmenMon message key.
@@ -493,11 +588,32 @@ impl AppConfig {
         self.battery_glitch_window_ms = self.battery_glitch_window_ms.clamp(1, 60_000);
         self.battery_glitch_hold_ms = self.battery_glitch_hold_ms.clamp(1, 60_000);
 
+        // Guard EC and polling/fan-level bounds against 0-interval busy loops or >55 ceiling.
+        self.ec_wait_limit = self.ec_wait_limit.max(1);
+        self.ec_retry_limit = self.ec_retry_limit.max(1);
+        self.ec_mon_interval = self.ec_mon_interval.max(1);
+        self.fan_level_max = self.fan_level_max.min(55);
+        self.fan_level_min = self.fan_level_min.min(self.fan_level_max);
+        self.update_icon_interval = self.update_icon_interval.max(1);
+        self.update_monitor_interval = self.update_monitor_interval.max(1);
+        self.update_program_interval = self.update_program_interval.max(1);
+
         // Nonsensical thermal panic thresholds force disable
         if self.thermal_panic_temperature < 1
             || self.thermal_panic_hysteresis >= self.thermal_panic_temperature
         {
             self.thermal_panic_enabled = false;
+        }
+    }
+
+    /// Resets all user settings, safety guards, fan programs, color presets, sensors,
+    /// custom presets, and key actions back to shipped safe defaults while preserving
+    /// the loaded `<Models>` hardware database.
+    pub fn reset_safe_defaults(&mut self) {
+        let preserved_models = std::mem::take(&mut self.models);
+        *self = Self::default();
+        if !preserved_models.is_empty() {
+            self.models = preserved_models;
         }
     }
 
@@ -1081,5 +1197,88 @@ mod tests {
             .find(|s| s.name == "BIOS")
             .expect("BIOS sensor");
         assert!(bios_sensor.use_flag);
+    }
+
+    #[test]
+    fn test_sanitize_bounds_clamps_zero_intervals_fan_levels_and_u32_xml_guards() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<OmenMon>
+  <Config>
+    <AcFlickerHoldMs>90000</AcFlickerHoldMs>
+    <AcFlickerMaxDeferralMs>0</AcFlickerMaxDeferralMs>
+    <BatteryGlitchWindowMs>120000</BatteryGlitchWindowMs>
+    <BatteryGlitchHoldMs>0</BatteryGlitchHoldMs>
+    <EcWaitLimit>0</EcWaitLimit>
+    <EcRetryLimit>0</EcRetryLimit>
+    <EcMonInterval>0</EcMonInterval>
+    <FanLevelMax>80</FanLevelMax>
+    <FanLevelMin>70</FanLevelMin>
+    <UpdateIconInterval>0</UpdateIconInterval>
+    <UpdateMonitorInterval>0</UpdateMonitorInterval>
+    <UpdateProgramInterval>0</UpdateProgramInterval>
+  </Config>
+</OmenMon>"#;
+        let cfg = AppConfig::from_xml_str(xml).unwrap();
+        assert_eq!(cfg.ac_flicker_hold_ms, 60_000);
+        assert_eq!(cfg.ac_flicker_max_deferral_ms, 1);
+        assert_eq!(cfg.battery_glitch_window_ms, 60_000);
+        assert_eq!(cfg.battery_glitch_hold_ms, 1);
+        assert_eq!(cfg.ec_wait_limit, 1);
+        assert_eq!(cfg.ec_retry_limit, 1);
+        assert_eq!(cfg.ec_mon_interval, 1);
+        assert_eq!(cfg.fan_level_max, 55);
+        assert_eq!(cfg.fan_level_min, 55);
+        assert_eq!(cfg.update_icon_interval, 1);
+        assert_eq!(cfg.update_monitor_interval, 1);
+        assert_eq!(cfg.update_program_interval, 1);
+    }
+
+    #[test]
+    fn test_reset_safe_defaults_preserves_models_and_resets_settings() {
+        let mut cfg = AppConfig::default();
+        let mut custom = PlatformPreset::default_2023();
+        custom.product_id = "99AA".into();
+        custom.display_name = "Custom Lab Board".into();
+        cfg.upsert_model(custom);
+        cfg.thermal_panic_enabled = true;
+        cfg.ac_flicker_guard = false;
+        cfg.fan_level_max = 42;
+        cfg.key_custom_action.enabled = true;
+
+        cfg.reset_safe_defaults();
+        assert!(!cfg.thermal_panic_enabled);
+        assert!(cfg.ac_flicker_guard);
+        assert_eq!(cfg.fan_level_max, 55);
+        assert!(!cfg.key_custom_action.enabled);
+        assert!(
+            cfg.find_model("99AA").is_some(),
+            "reset_safe_defaults must preserve loaded models"
+        );
+        assert_eq!(cfg.models.len(), 70);
+    }
+
+    #[test]
+    fn test_split_windows_args_and_atomic_write_file() {
+        assert_eq!(
+            split_windows_args(r#"/c "C:\Program Files\My App\run.exe" --flag "hello \"world\"""#),
+            vec![
+                "/c".to_string(),
+                r"C:\Program Files\My App\run.exe".to_string(),
+                "--flag".to_string(),
+                r#"hello "world""#.to_string(),
+            ]
+        );
+        assert_eq!(
+            split_windows_args(r#"--path "C:\Dir With Spaces\\""#),
+            vec!["--path".to_string(), r"C:\Dir With Spaces\".to_string()]
+        );
+        assert_eq!(split_windows_args("   "), Vec::<String>::new());
+
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("report.md");
+        atomic_write_file(&target, b"first").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "first");
+        atomic_write_file(&target, b"second").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "second");
     }
 }

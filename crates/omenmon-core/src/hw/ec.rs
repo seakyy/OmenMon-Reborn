@@ -263,7 +263,8 @@ impl EmbeddedController {
         let mut seen_ok = false;
         let mut last_err: Option<EcError> = None;
 
-        for _ in 0..self.retry_limit {
+        let attempts = self.retry_limit.max(2);
+        for _ in 0..attempts {
             match self.read_word_internal(register) {
                 Ok(value) => {
                     seen_ok = true;
@@ -323,7 +324,8 @@ impl EmbeddedController {
     }
 
     fn write_byte_with_retry(&self, register: u8, value: u8) -> EcResult<()> {
-        for _ in 0..self.retry_limit {
+        let attempts = self.retry_limit.max(2);
+        for _ in 0..attempts {
             match self.write_byte_internal(register, value) {
                 Ok(()) => return Ok(()),
                 Err(EcError::WaitTimeout(_)) => {}
@@ -379,7 +381,7 @@ impl EmbeddedController {
             // 2. Yield timeslice (next M iterations)
             // 3. Sleep 1 ms (remaining iterations)
             if i >= self.wait_spin_count {
-                if i < self.wait_spin_count + self.wait_yield_count {
+                if i < self.wait_spin_count.saturating_add(self.wait_yield_count) {
                     std::thread::yield_now();
                 } else {
                     std::thread::sleep(Duration::from_millis(1));
@@ -406,7 +408,8 @@ impl EmbeddedController {
     }
 
     fn read_byte_internal(&self, register: u8) -> EcResult<u8> {
-        for _ in 0..self.retry_limit {
+        let attempts = self.retry_limit.max(2);
+        for _ in 0..attempts {
             if self.wait_write()? {
                 self.driver
                     .write_io_port(EcPort::Command as u32, EcCommand::Read as u8)?;
@@ -1041,5 +1044,46 @@ mod tests {
         ec.write_word(0xFE, 0xBEEF).unwrap();
         assert_eq!(ec.read_word(0xFE).unwrap(), 0xBEEF);
         assert_eq!(ec.read_byte(0x00).unwrap(), 0xAA);
+    }
+
+    #[test]
+    fn test_read_word_succeeds_with_retry_limit_one_and_spin_yield_overflow_safe() {
+        let mut init = [0u8; 256];
+        init[0xB0] = 0x34;
+        init[0xB1] = 0x12;
+
+        // Even with retry_limit = 1, read_word must perform at least 2 reads for torn-read verification.
+        let timing = EcTimingConfig {
+            retry_limit: 1,
+            wait_limit: 3,
+            wait_spin_count: u32::MAX,
+            wait_yield_count: u32::MAX,
+            mutex_timeout_ms: 50,
+        };
+        let ec = EmbeddedController::with_backends_and_timing(
+            Box::new(MockEcPortIo::new(init)),
+            Box::new(MockLock { fail_timeout: false }),
+            timing,
+        );
+        assert_eq!(ec.read_word(0xB0).unwrap(), 0x1234);
+
+        // Also exercise wait_for_status loop with wait_spin_count=1 and wait_yield_count=u32::MAX
+        // (would overflow without saturating_add under overflow-checks).
+        let timing_overflow = EcTimingConfig {
+            retry_limit: 1,
+            wait_limit: 3,
+            wait_spin_count: 1,
+            wait_yield_count: u32::MAX,
+            mutex_timeout_ms: 50,
+        };
+        let ec_obf = EmbeddedController::with_backends_and_timing(
+            Box::new(ObNeverReadyPort),
+            Box::new(MockLock { fail_timeout: false }),
+            timing_overflow,
+        );
+        assert!(matches!(
+            ec_obf.read_byte(0x57),
+            Err(EcError::WaitTimeout(_))
+        ));
     }
 }

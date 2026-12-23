@@ -197,8 +197,31 @@ impl AutoCalStore {
             return Ok(false);
         }
 
-        let xml = std::fs::read_to_string(path)?;
-        let parsed = parse_autocal_xml(&xml)?;
+        let xml = match std::fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                tracing::warn!(
+                    "Deleting corrupt non-UTF-8 AutoCal sidecar {}: {}",
+                    path.display(),
+                    e
+                );
+                let _ = std::fs::remove_file(path);
+                return Ok(false);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let parsed = match parse_autocal_xml(&xml) {
+            Ok(data) => data,
+            Err(e) => {
+                tracing::warn!(
+                    "Deleting corrupt/unparseable AutoCal sidecar {}: {}",
+                    path.display(),
+                    e
+                );
+                let _ = std::fs::remove_file(path);
+                return Ok(false);
+            }
+        };
 
         // (a) ProductId mismatch -> auto-delete
         let file_pid = parsed.product_id.trim();
@@ -224,9 +247,15 @@ impl AutoCalStore {
                 .cpu
                 .map(|c| c.reg != known.cpu_reg || c.mode != known.cpu_mode)
                 .unwrap_or(false);
+            // Single-fan known boards (e.g. 8BB3, 8BA9, 8A50) mirror CPU onto GPU on prime/save.
+            let (expected_gpu_reg, expected_gpu_mode) = if known.single_fan {
+                (known.cpu_reg, known.cpu_mode)
+            } else {
+                (known.gpu_reg, known.gpu_mode)
+            };
             let gpu_bad = parsed
                 .gpu
-                .map(|g| g.reg != known.gpu_reg || g.mode != known.gpu_mode)
+                .map(|g| g.reg != expected_gpu_reg || g.mode != expected_gpu_mode)
                 .unwrap_or(false);
             if cpu_bad || gpu_bad {
                 let _ = std::fs::remove_file(path);
@@ -803,5 +832,36 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(files, vec![AUTOCAL_FILENAME.to_string()]);
+    }
+
+    #[test]
+    fn test_single_fan_known_board_roundtrip_not_deleted_and_corrupt_sidecar_self_heals() {
+        let dir = TempDir::new().unwrap();
+        let models = load_builtin_models();
+
+        // SingleFan known boards (8BB3, 8BA9, 8A50) mirror CPU onto GPU during prime();
+        // saving and reloading must NOT trigger KnownBoards disagreement deletion.
+        for pid in ["8BB3", "8BA9", "8A50"] {
+            let path = dir.path().join(format!("single-{}.xml", pid));
+            let mut store = AutoCalStore::new();
+            store.prime(pid);
+            store.save_to_path(&path, pid).unwrap();
+
+            let mut loaded = AutoCalStore::new();
+            assert!(
+                loaded.load_from_path(&path, pid, &models).unwrap(),
+                "SingleFan board {} valid sidecar must load cleanly",
+                pid
+            );
+            assert!(path.exists(), "Valid SingleFan sidecar must NOT be deleted");
+            assert_eq!(loaded, store);
+        }
+
+        // Corrupt / truncated AutoCal XML self-heals by removing file and returning Ok(false)
+        let corrupt_path = dir.path().join("corrupt.xml");
+        std::fs::write(&corrupt_path, "<AutoCalibration ProductId=\"8BCD\">TRUNCATED").unwrap();
+        let mut loader = AutoCalStore::new();
+        assert!(!loader.load_from_path(&corrupt_path, "8BCD", &models).unwrap());
+        assert!(!corrupt_path.exists(), "Corrupt AutoCal sidecar must be self-healed (deleted)");
     }
 }

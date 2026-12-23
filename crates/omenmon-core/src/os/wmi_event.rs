@@ -1,5 +1,6 @@
 use crate::error::{BiosError, OmenError, Result};
 use crate::hw::traits::TaskKind;
+use crate::os::com::{ensure_thread_com_mta, set_wmi_proxy_blanket, ComInitGuard};
 use crate::os::task_scheduler::task_name;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,15 +8,10 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use windows::core::{BSTR, PCWSTR};
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoSetProxyBlanket, CLSCTX_INPROC_SERVER,
-    COINIT_MULTITHREADED, EOLE_AUTHENTICATION_CAPABILITIES, RPC_C_AUTHN_LEVEL_CALL,
-    RPC_C_IMP_LEVEL_IMPERSONATE,
-};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD,
 };
-use windows::Win32::System::Rpc::{RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE};
 use windows::Win32::System::Variant::{
     VariantClear, VariantInit, VARIANT, VT_BSTR, VT_I4, VT_UI4,
 };
@@ -109,30 +105,19 @@ impl PermanentSubscriptionSpec {
     /// Builds the permanent WMI subscription spec for `TaskKind::Key` or `TaskKind::Mux`.
     /// Returns `None` for `TaskKind::Gui` (which uses a logon trigger instead of WMI).
     pub fn for_task(kind: TaskKind, schtasks_path: &str) -> Option<Self> {
-        let suffix = match kind {
+        let (suffix, event_namespace, query) = match kind {
             TaskKind::Gui => return None,
-            TaskKind::Key => "Key",
-            TaskKind::Mux => "Mux",
+            TaskKind::Key => ("Key", WMI_NS_OMEN_KEY, WMI_QUERY_OMEN_KEY),
+            TaskKind::Mux => ("Mux", WMI_NS_REGISTRY, WMI_QUERY_MUX_CHANGE),
         };
-        let (event_namespace, query) = match kind {
-            TaskKind::Key => (WMI_NS_OMEN_KEY.to_string(), WMI_QUERY_OMEN_KEY.to_string()),
-            TaskKind::Mux => (
-                WMI_NS_REGISTRY.to_string(),
-                WMI_QUERY_MUX_CHANGE.to_string(),
-            ),
-            TaskKind::Gui => unreachable!(),
-        };
+        let exe_trimmed = schtasks_path.trim().trim_matches('"');
 
         Some(Self {
             filter_name: format!("OmenMon{}Filter", suffix),
             consumer_name: format!("OmenMon{}Consumer", suffix),
-            event_namespace,
-            query,
-            command_line_template: format!(
-                "{} /run /tn \"{}\"",
-                schtasks_path,
-                task_name(kind)
-            ),
+            event_namespace: event_namespace.to_string(),
+            query: query.to_string(),
+            command_line_template: format!("\"{}\" /run /tn \"{}\"", exe_trimmed, task_name(kind)),
         })
     }
 
@@ -219,8 +204,6 @@ impl Win32WmiSubscriptionBackend {
 
     fn connect_subscription_services() -> Result<IWbemServices> {
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-
             let locator: IWbemLocator =
                 CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)
                     .map_err(BiosError::ComInit)?;
@@ -231,16 +214,7 @@ impl Win32WmiSubscriptionBackend {
                 .ConnectServer(&ns, &empty, &empty, &empty, 0, &empty, None)
                 .map_err(|e| BiosError::WmiConnect(WMI_NS_SUBSCRIPTION.to_string(), e))?;
 
-            let _ = CoSetProxyBlanket(
-                &services,
-                RPC_C_AUTHN_WINNT,
-                RPC_C_AUTHZ_NONE,
-                None,
-                RPC_C_AUTHN_LEVEL_CALL,
-                RPC_C_IMP_LEVEL_IMPERSONATE,
-                None,
-                EOLE_AUTHENTICATION_CAPABILITIES(0),
-            );
+            let _ = set_wmi_proxy_blanket(&services);
 
             Ok(services)
         }
@@ -261,6 +235,7 @@ impl Win32WmiSubscriptionBackend {
                 WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
                 None,
             ) {
+                let _ = set_wmi_proxy_blanket(&enumerator);
                 loop {
                     let mut objs = [None; 1];
                     let mut count = 0u32;
@@ -288,13 +263,22 @@ impl Win32WmiSubscriptionBackend {
     }
 }
 
+/// Checks whether a `__FilterToConsumerBinding.Consumer` WMI object reference matches
+/// the expected `CommandLineEventConsumer` name (accepting both relative and full WMI paths).
+pub(crate) fn binding_consumer_matches(consumer_ref: &str, expected_consumer_name: &str) -> bool {
+    let expected_rel = format_consumer_relpath(expected_consumer_name).to_ascii_lowercase();
+    let actual_lower = consumer_ref.trim().to_ascii_lowercase();
+    actual_lower == expected_rel || actual_lower.ends_with(&format!(":{}", expected_rel))
+}
+
 impl WmiSubscriptionBackend for Win32WmiSubscriptionBackend {
     fn install_subscription(&self, spec: &PermanentSubscriptionSpec) -> Result<()> {
+        let _com = ComInitGuard::init_mta();
         let services = Self::connect_subscription_services()?;
         // Remove stale objects first for clean idempotent re-registration.
         let _ = Self::remove_with_services(&services, spec);
 
-        unsafe {
+        let install_res: Result<()> = unsafe {
             // 1. Create __EventFilter
             let filter_inst = spawn_wmi_instance(&services, "__EventFilter")?;
             put_bstr_property(&filter_inst, "Name", &spec.filter_name)?;
@@ -302,7 +286,12 @@ impl WmiSubscriptionBackend for Win32WmiSubscriptionBackend {
             put_bstr_property(&filter_inst, "QueryLanguage", "WQL")?;
             put_bstr_property(&filter_inst, "Query", &spec.query)?;
             services
-                .PutInstance(&filter_inst, WBEM_GENERIC_FLAG_TYPE(WBEM_FLAG_CREATE_OR_UPDATE.0), None, None)
+                .PutInstance(
+                    &filter_inst,
+                    WBEM_GENERIC_FLAG_TYPE(WBEM_FLAG_CREATE_OR_UPDATE.0),
+                    None,
+                    None,
+                )
                 .map_err(|e| {
                     OmenError::Wmi(format!(
                         "PutInstance(__EventFilter '{}') failed: {}",
@@ -323,7 +312,12 @@ impl WmiSubscriptionBackend for Win32WmiSubscriptionBackend {
                 &spec.command_line_template,
             )?;
             services
-                .PutInstance(&consumer_inst, WBEM_GENERIC_FLAG_TYPE(WBEM_FLAG_CREATE_OR_UPDATE.0), None, None)
+                .PutInstance(
+                    &consumer_inst,
+                    WBEM_GENERIC_FLAG_TYPE(WBEM_FLAG_CREATE_OR_UPDATE.0),
+                    None,
+                    None,
+                )
                 .map_err(|e| {
                     OmenError::Wmi(format!(
                         "PutInstance(CommandLineEventConsumer '{}') failed: {}",
@@ -338,24 +332,39 @@ impl WmiSubscriptionBackend for Win32WmiSubscriptionBackend {
             put_bstr_property(&binding_inst, "Filter", &filter_ref)?;
             put_bstr_property(&binding_inst, "Consumer", &consumer_ref)?;
             services
-                .PutInstance(&binding_inst, WBEM_GENERIC_FLAG_TYPE(WBEM_FLAG_CREATE_OR_UPDATE.0), None, None)
+                .PutInstance(
+                    &binding_inst,
+                    WBEM_GENERIC_FLAG_TYPE(WBEM_FLAG_CREATE_OR_UPDATE.0),
+                    None,
+                    None,
+                )
                 .map_err(|e| {
                     OmenError::Wmi(format!(
                         "PutInstance(__FilterToConsumerBinding '{}') failed: {}",
                         spec.filter_name, e
                     ))
                 })?;
+
+            Ok(())
+        };
+
+        if let Err(err) = install_res {
+            // Roll back any partially created filter/consumer so root\subscription stays clean.
+            let _ = Self::remove_with_services(&services, spec);
+            return Err(err);
         }
 
         Ok(())
     }
 
     fn remove_subscription(&self, spec: &PermanentSubscriptionSpec) -> Result<()> {
+        let _com = ComInitGuard::init_mta();
         let services = Self::connect_subscription_services()?;
         Self::remove_with_services(&services, spec)
     }
 
     fn has_subscription(&self, spec: &PermanentSubscriptionSpec) -> Result<bool> {
+        let _com = ComInitGuard::init_mta();
         let services = Self::connect_subscription_services()?;
         unsafe {
             let filter_path = format_filter_relpath(&spec.filter_name);
@@ -378,10 +387,22 @@ impl WmiSubscriptionBackend for Win32WmiSubscriptionBackend {
             ) else {
                 return Ok(false);
             };
-            let mut objs = [None; 1];
-            let mut count = 0u32;
-            let hr = enumerator.Next(WBEM_INFINITE, &mut objs, &mut count);
-            Ok(hr.is_ok() && count > 0)
+            let _ = set_wmi_proxy_blanket(&enumerator);
+            loop {
+                let mut objs = [None; 1];
+                let mut count = 0u32;
+                let hr = enumerator.Next(WBEM_INFINITE, &mut objs, &mut count);
+                if hr.is_err() || count == 0 {
+                    break;
+                }
+                if let Some(obj) = objs[0].as_ref()
+                    && let Some(consumer_prop) = get_bstr_property(obj, "Consumer")
+                    && binding_consumer_matches(&consumer_prop, &spec.consumer_name)
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         }
     }
 }
@@ -568,9 +589,8 @@ impl Win32WmiEventWatcher {
     }
 
     fn connect(mode: WatcherMode, namespace: &str, wql: &str) -> Result<Self> {
+        ensure_thread_com_mta();
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-
             let locator: IWbemLocator =
                 CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)
                     .map_err(BiosError::ComInit)?;
@@ -581,16 +601,7 @@ impl Win32WmiEventWatcher {
                 .ConnectServer(&ns, &empty, &empty, &empty, 0, &empty, None)
                 .map_err(|e| BiosError::WmiConnect(namespace.to_string(), e))?;
 
-            let _ = CoSetProxyBlanket(
-                &services,
-                RPC_C_AUTHN_WINNT,
-                RPC_C_AUTHZ_NONE,
-                None,
-                RPC_C_AUTHN_LEVEL_CALL,
-                RPC_C_IMP_LEVEL_IMPERSONATE,
-                None,
-                EOLE_AUTHENTICATION_CAPABILITIES(0),
-            );
+            let _ = set_wmi_proxy_blanket(&services);
 
             let query_lang = BSTR::from("WQL");
             let query = BSTR::from(wql);
@@ -607,6 +618,7 @@ impl Win32WmiEventWatcher {
                         namespace, e
                     ))
                 })?;
+            let _ = set_wmi_proxy_blanket(&enumerator);
 
             Ok(Self {
                 mode,
@@ -620,6 +632,7 @@ impl Win32WmiEventWatcher {
 
 impl WmiEventSource for Win32WmiEventWatcher {
     fn poll_event(&self, timeout: Duration) -> Result<Option<WmiEventKind>> {
+        ensure_thread_com_mta();
         if self.closed.load(Ordering::Acquire) {
             return Ok(None);
         }
@@ -704,9 +717,10 @@ impl WmiEventMultiplexer {
             let stop_flag = stop.clone();
             let src = source.clone();
             let sender = tx.clone();
-            let handle = std::thread::Builder::new()
+            match std::thread::Builder::new()
                 .name(format!("omenmon-wmi-event-{}", idx))
                 .spawn(move || {
+                    ensure_thread_com_mta();
                     while !stop_flag.load(Ordering::Acquire) {
                         match src.poll_event(poll_interval) {
                             Ok(Some(ev)) => {
@@ -721,9 +735,16 @@ impl WmiEventMultiplexer {
                             }
                         }
                     }
-                })
-                .expect("failed to spawn WMI event watcher thread");
-            handles.push(handle);
+                }) {
+                Ok(handle) => handles.push(handle),
+                Err(err) => {
+                    tracing::error!(
+                        "Failed to spawn WMI event watcher thread {}: {}",
+                        idx,
+                        err
+                    );
+                }
+            }
         }
 
         Self {
@@ -890,5 +911,20 @@ mod tests {
             format_binding_references_query("OmenMonKeyFilter"),
             "REFERENCES OF {__EventFilter.Name='OmenMonKeyFilter'} WHERE ResultClass = __FilterToConsumerBinding"
         );
+        assert!(key_spec
+            .command_line_template
+            .starts_with(r#""C:\Windows\System32\schtasks.exe" /run /tn "#));
+        assert!(binding_consumer_matches(
+            r#"CommandLineEventConsumer.Name="OmenMonKeyConsumer""#,
+            "OmenMonKeyConsumer"
+        ));
+        assert!(binding_consumer_matches(
+            r#"\\.\root\subscription:CommandLineEventConsumer.Name="OmenMonKeyConsumer""#,
+            "OmenMonKeyConsumer"
+        ));
+        assert!(!binding_consumer_matches(
+            r#"CommandLineEventConsumer.Name="SomeOtherConsumer""#,
+            "OmenMonKeyConsumer"
+        ));
     }
 }

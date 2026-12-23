@@ -225,8 +225,8 @@ impl<'a> FanStateGuard<'a> {
     ) -> Self {
         let prior_levels = bios.get_fan_level().ok();
         let prior_rates = match (
-            ec.read_byte(preset.fan_rate_read_reg0),
-            ec.read_byte(preset.fan_rate_read_reg1),
+            ec.read_byte(preset.fan_rate_write_reg0),
+            ec.read_byte(preset.fan_rate_write_reg1),
         ) {
             (Ok(r0), Ok(r1)) => Some((r0, r1)),
             _ => None,
@@ -1096,12 +1096,10 @@ fn append_proposed_entry(sb: &mut String, outcome: &CalibrationOutcome) {
     let _ = writeln!(sb, "## Proposed Database Entry");
     let _ = writeln!(sb);
 
-    let both_le16 = cpu.is_some_and(|c| c.mode == RpmEncoding::LittleEndian16)
-        && gpu.is_some_and(|g| g.mode == RpmEncoding::LittleEndian16);
-
-    if both_le16 {
-        let cpu = cpu.unwrap();
-        let gpu = gpu.unwrap();
+    if let (Some(cpu), Some(gpu)) = (cpu, gpu)
+        && cpu.mode == RpmEncoding::LittleEndian16
+        && gpu.mode == RpmEncoding::LittleEndian16
+    {
         let _ = writeln!(
             sb,
             "Both tachometers are 16-bit little-endian (`OmenMon.xml` decimal offsets):"
@@ -1821,8 +1819,8 @@ mod tests {
         init[preset.mode_reg as usize] = FanMode::Performance as u8;
         init[preset.manual_reg as usize] = preset.manual_value_off;
         init[preset.countdown_reg as usize] = 77;
-        init[preset.fan_rate_read_reg0 as usize] = 25;
-        init[preset.fan_rate_read_reg1 as usize] = 26;
+        init[preset.fan_rate_write_reg0 as usize] = 25;
+        init[preset.fan_rate_write_reg1 as usize] = 26;
 
         let ec_err = SweepMockEc::with_fail_on_dump(init, vec![[0u8; 256]], 1);
         let bios_err = SweepMockBios::new("8BCD");

@@ -1,12 +1,12 @@
 ﻿<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <a1:assembly manifestVersion="1.0"
     xmlns:a1="urn:schemas-microsoft-com:asm.v1"
-    xmlns:a2="urn:schemas-microsoft-com:asm.v2"
     xmlns:a3="urn:schemas-microsoft-com:asm.v3"
     xmlns:c1="urn:schemas-microsoft-com:compatibility.v1"
     xmlns:ws05="http://schemas.microsoft.com/SMI/2005/WindowsSettings"
     xmlns:ws16="http://schemas.microsoft.com/SMI/2016/WindowsSettings"
-    xmlns:ws17="http://schemas.microsoft.com/SMI/2017/WindowsSettings">
+    xmlns:ws17="http://schemas.microsoft.com/SMI/2017/WindowsSettings"
+    xmlns:ws19="http://schemas.microsoft.com/SMI/2019/WindowsSettings">
 
     <!--
 
@@ -15,6 +15,8 @@
          //  https://omenmon.github.io/
 
     -->
+
+    <a1:assemblyIdentity version="2.0.0.0" processorArchitecture="*" name="OmenMon" type="win32"/>
 
     <!-- Windows Version Compatibility -->
     <c1:compatibility>
@@ -25,20 +27,22 @@
     </c1:compatibility>
 
     <!-- Administrative Privilege Requirement -->
-    <a2:trustInfo>
-        <a2:security>
+    <a3:trustInfo>
+        <a3:security>
             <a3:requestedPrivileges>
                 <a3:requestedExecutionLevel level="requireAdministrator" uiAccess="false" />
             </a3:requestedPrivileges>
-        </a2:security>
-    </a2:trustInfo>
+        </a3:security>
+    </a3:trustInfo>
 
-    <!-- DPI Awareness -->
+    <!-- DPI Awareness & Modern Windows Settings -->
     <a3:application>
         <a3:windowsSettings>
-            <ws05:dpiAware>true</ws05:dpiAware>
+            <ws05:dpiAware>true/pm</ws05:dpiAware>
             <ws16:dpiAwareness>PerMonitorV2</ws16:dpiAwareness>
             <ws17:gdiScaling>false</ws17:gdiScaling>
+            <ws16:longPathAware>true</ws16:longPathAware>
+            <ws19:activeCodePage>UTF-8</ws19:activeCodePage>
         </a3:windowsSettings>
     </a3:application>
 

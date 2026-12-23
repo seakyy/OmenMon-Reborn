@@ -82,7 +82,8 @@ impl PawnIoDriver {
                 return Err(EcError::DriverOpenFailed(hr));
             }
 
-            // Load module blob: check side-by-side LpcACPIEC.bin first, fallback to embedded blob
+            // Prefer the embedded, compile-time verified LpcACPIEC.bin bytecode to prevent
+            // untrusted sidecar driver-module hijacking under elevated privileges.
             let (blob_data, blob_source) = load_module_blob();
             let hr_load = load_fn(handle, blob_data.as_ptr(), blob_data.len());
             if hr_load != 0 {
@@ -201,17 +202,10 @@ impl Drop for PawnIoDriver {
 }
 
 fn locate_pawnio_dll() -> Option<PathBuf> {
-    // 1. Check side-by-side with current executable
-    if let Ok(exe_path) = std::env::current_exe()
-        && let Some(parent) = exe_path.parent()
-    {
-        let candidate = parent.join("PawnIOLib.dll");
-        if candidate.exists() {
-            return Some(candidate);
-        }
-    }
+    // Search trusted, ACL-protected system installation paths FIRST to prevent elevated DLL
+    // planting in a writable working/executable directory.
 
-    // 2. Check registry hint HKLM\SOFTWARE\PawnIO\InstallDir
+    // 1. Registry hint HKLM\SOFTWARE\PawnIO\InstallDir (REG_SZ or expanded REG_EXPAND_SZ)
     if let Some(dir) = read_registry_install_dir() {
         let candidate = PathBuf::from(dir).join("PawnIOLib.dll");
         if candidate.exists() {
@@ -219,7 +213,7 @@ fn locate_pawnio_dll() -> Option<PathBuf> {
         }
     }
 
-    // 3. Check Program Files
+    // 2. Standard Program Files installation paths
     let paths = [
         r"C:\Program Files\PawnIO\PawnIOLib.dll",
         r"C:\Program Files (x86)\PawnIO\PawnIOLib.dll",
@@ -232,46 +226,45 @@ fn locate_pawnio_dll() -> Option<PathBuf> {
         }
     }
 
+    // 3. Fallback: side-by-side with current executable (portable deployments)
+    if let Ok(exe_path) = std::env::current_exe()
+        && let Some(parent) = exe_path.parent()
+    {
+        let candidate = parent.join("PawnIOLib.dll");
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+
     None
 }
 
 fn read_registry_install_dir() -> Option<String> {
     unsafe {
         use windows::Win32::System::Registry::{
-            RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ,
+            RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ,
         };
 
         let subkey: Vec<u16> = "SOFTWARE\\PawnIO\0".encode_utf16().collect();
         let value_name: Vec<u16> = "InstallDir\0".encode_utf16().collect();
 
-        let mut hkey = windows::Win32::System::Registry::HKEY::default();
-        if RegOpenKeyExW(
+        let mut buf = [0u16; 512];
+        let mut buf_size = (buf.len() * 2) as u32;
+
+        // `RRF_RT_REG_SZ` (without `RRF_NOEXPAND`) accepts both REG_SZ and REG_EXPAND_SZ
+        // and lets Windows expand environment variables and NUL-terminate automatically.
+        let status = RegGetValueW(
             HKEY_LOCAL_MACHINE,
             PCWSTR(subkey.as_ptr()),
-            Some(0),
-            KEY_READ,
-            &mut hkey,
-        )
-        .is_ok()
-        {
-            let mut buf = [0u16; 512];
-            let mut buf_size = (buf.len() * 2) as u32;
-            let mut val_type = REG_SZ;
+            PCWSTR(value_name.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut c_void),
+            Some(&mut buf_size),
+        );
 
-            let query_res = RegQueryValueExW(
-                hkey,
-                PCWSTR(value_name.as_ptr()),
-                None,
-                Some(&mut val_type),
-                Some(buf.as_mut_ptr() as *mut u8),
-                Some(&mut buf_size),
-            );
-
-            let _ = RegCloseKey(hkey);
-
-            if query_res.is_ok() && buf_size >= 2 && is_supported_reg_string_type(val_type.0) {
-                return decode_reg_sz_utf16(&buf, buf_size);
-            }
+        if status.is_ok() && buf_size >= 2 {
+            return decode_reg_sz_utf16(&buf, buf_size);
         }
     }
     None
@@ -291,6 +284,7 @@ fn validate_execute_return_size(
     Ok(())
 }
 
+#[cfg(test)]
 fn is_supported_reg_string_type(raw_type: u32) -> bool {
     use windows::Win32::System::Registry::{REG_EXPAND_SZ, REG_SZ};
     raw_type == REG_SZ.0 || raw_type == REG_EXPAND_SZ.0
@@ -311,7 +305,12 @@ fn decode_reg_sz_utf16(buf: &[u16], buf_size: u32) -> Option<String> {
 }
 
 fn load_module_blob() -> (Vec<u8>, &'static str) {
-    // 1. Check side-by-side LpcACPIEC.bin
+    // Always prefer the embedded compile-time verified LpcACPIEC.bin blob over any untrusted
+    // sidecar file in the executable directory (prevents elevated kernel-module hijack).
+    if !EMBEDDED_LPC_BLOB.is_empty() {
+        return (EMBEDDED_LPC_BLOB.to_vec(), "embedded");
+    }
+
     if let Ok(exe_path) = std::env::current_exe()
         && let Some(parent) = exe_path.parent()
     {
@@ -321,8 +320,7 @@ fn load_module_blob() -> (Vec<u8>, &'static str) {
         }
     }
 
-    // 2. Return embedded blob
-    (EMBEDDED_LPC_BLOB.to_vec(), "embedded")
+    (Vec::new(), "empty")
 }
 
 #[cfg(test)]

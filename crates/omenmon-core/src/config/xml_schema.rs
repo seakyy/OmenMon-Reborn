@@ -638,10 +638,8 @@ fn apply_config_scalar(cfg: &mut AppConfig, tag: &str, val: &str) {
             }
         }
         "AcFlickerHoldMs" => {
-            if let Some(v) = parse_u16_conv(val)
-                && v <= 60_000
-            {
-                cfg.ac_flicker_hold_ms = v as u32;
+            if let Some(v) = parse_u32_conv(val) {
+                cfg.ac_flicker_hold_ms = v;
             }
         }
         "AcFlickerConfirmSamples" => {
@@ -659,10 +657,8 @@ fn apply_config_scalar(cfg: &mut AppConfig, tag: &str, val: &str) {
             }
         }
         "AcFlickerMaxDeferralMs" => {
-            if let Some(v) = parse_u16_conv(val)
-                && (1..=60_000).contains(&v)
-            {
-                cfg.ac_flicker_max_deferral_ms = v as u32;
+            if let Some(v) = parse_u32_conv(val) {
+                cfg.ac_flicker_max_deferral_ms = v;
             }
         }
         "AcFlickerPassivePoll" => {
@@ -683,17 +679,13 @@ fn apply_config_scalar(cfg: &mut AppConfig, tag: &str, val: &str) {
             }
         }
         "BatteryGlitchWindowMs" => {
-            if let Some(v) = parse_u16_conv(val)
-                && (1..=60_000).contains(&v)
-            {
-                cfg.battery_glitch_window_ms = v as u32;
+            if let Some(v) = parse_u32_conv(val) {
+                cfg.battery_glitch_window_ms = v;
             }
         }
         "BatteryGlitchHoldMs" => {
-            if let Some(v) = parse_u16_conv(val)
-                && (1..=60_000).contains(&v)
-            {
-                cfg.battery_glitch_hold_ms = v as u32;
+            if let Some(v) = parse_u32_conv(val) {
+                cfg.battery_glitch_hold_ms = v;
             }
         }
         "BatteryGlitchGuardOnBattery" => {

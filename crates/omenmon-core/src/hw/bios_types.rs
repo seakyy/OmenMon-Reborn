@@ -228,7 +228,7 @@ impl RgbColor {
 
     pub fn from_hex(hex: &str) -> Option<Self> {
         let hex = hex.trim().trim_start_matches('#');
-        if hex.len() != 6 {
+        if !hex.is_ascii() || hex.len() != 6 {
             return None;
         }
         let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
@@ -660,6 +660,10 @@ mod tests {
         assert_eq!(RgbColor::from_u32_bgr(0x000088FF), col);
         assert_eq!(RgbColor::from_hex("#FF8800"), Some(col));
         assert_eq!(col.to_hex(), "FF8800");
+        // Multi-byte UTF-8 inputs whose byte length happens to be 6 must return None, never panic
+        assert_eq!(RgbColor::from_hex("日本"), None);
+        assert_eq!(RgbColor::from_hex("ééé"), None);
+        assert_eq!(RgbColor::from_hex("#日本"), None);
     }
 
     #[test]

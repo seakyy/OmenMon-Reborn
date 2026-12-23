@@ -1,4 +1,5 @@
 use crate::error::{OmenError, Result};
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
@@ -6,7 +7,11 @@ use windows::Win32::Foundation::{
     ERROR_SUCCESS, HANDLE,
 };
 use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
-use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_CREATED_NEW_KEY,
+    REG_CREATE_KEY_DISPOSITION, REG_OPTION_NON_VOLATILE, REG_OPTION_VOLATILE,
+};
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId, ReleaseMutex};
 
 /// Named Win32 mutex matching C# `Config.LockPathGui`.
 pub const LOCK_NAME_GUI: &str = r"Global\OmenMonGui";
@@ -20,11 +25,12 @@ pub const LOCK_NAME_MUX: &str = "OmenMon-Mux";
 /// RAII single-instance guard backed by a Win32 named mutex (`CreateMutexW`).
 ///
 /// Mirrors C# `App.cs` mutex exclusivity (`Global\OmenMonGui` / `Global\OmenMonCli`)
-/// while automatically releasing and closing the mutex handle on `Drop`.
+/// while automatically releasing (only on the owning thread) and closing the mutex handle on `Drop`.
 pub struct SingleInstanceLock {
     handle: HANDLE,
     name: String,
     owned: bool,
+    owner_thread_id: u32,
 }
 
 unsafe impl Send for SingleInstanceLock {}
@@ -64,6 +70,7 @@ impl SingleInstanceLock {
                         handle,
                         name: trimmed.to_string(),
                         owned: true,
+                        owner_thread_id: GetCurrentThreadId(),
                     }))
                 }
                 Err(err) => {
@@ -111,7 +118,8 @@ impl Drop for SingleInstanceLock {
     fn drop(&mut self) {
         if !self.handle.is_invalid() {
             unsafe {
-                if self.owned {
+                // Win32 mutex ownership is thread-affine: only call ReleaseMutex on the owning thread.
+                if self.owned && GetCurrentThreadId() == self.owner_thread_id {
                     let _ = ReleaseMutex(self.handle);
                 }
                 let _ = CloseHandle(self.handle);
@@ -122,10 +130,33 @@ impl Drop for SingleInstanceLock {
     }
 }
 
+/// Validates a `RebootOnceLock` identifier: non-empty ASCII `[A-Za-z0-9_-]` only
+/// (blocks path separators, traversal sequences, and registry subkey escapes).
+fn validate_reboot_lock_name(name: &str) -> Result<&str> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(OmenError::Platform(
+            "RebootOnceLock name cannot be empty".into(),
+        ));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(OmenError::Platform(format!(
+            "RebootOnceLock name '{}' contains invalid characters (allowed: [A-Za-z0-9_-])",
+            trimmed
+        )));
+    }
+    Ok(trimmed)
+}
+
 /// Reboot-scoped one-shot state marker matching C# `Library/OnlyOnce.cs`.
 ///
-/// Creates a marker file in `%TEMP%` (or a specified directory) and schedules it
-/// for deletion on next reboot via `MoveFileExW(..., None, MOVEFILE_DELAY_UNTIL_REBOOT)`.
+/// Uses a volatile per-user registry key (`HKCU\Software\OmenMon\BootLocks\<name>`,
+/// `REG_OPTION_VOLATILE`) for [`RebootOnceLock::check_and_mark`] so the kernel
+/// automatically discards markers on reboot without world-writable `%TEMP%` races,
+/// and atomic `create_new(true)` files for [`RebootOnceLock::check_and_mark_in_dir`].
 #[derive(Debug, Clone)]
 pub struct RebootOnceLock {
     path: PathBuf,
@@ -133,46 +164,147 @@ pub struct RebootOnceLock {
 }
 
 impl RebootOnceLock {
-    /// Checks whether `name` has not yet been triggered since the last reboot and,
-    /// if so, creates `<TEMP>\<name>.txt` and schedules it for removal on reboot.
+    /// Atomically checks whether `name` has not yet been triggered since the last reboot
+    /// using a volatile registry key (`HKCU\Software\OmenMon\BootLocks\<name>`).
+    ///
+    /// If HKCU registry writes are blocked by policy or sandbox (`ERROR_ACCESS_DENIED`),
+    /// falls back cleanly to an atomic `create_new(true)` marker in `%LOCALAPPDATA%\OmenMon\BootLocks`
+    /// (or `%TEMP%\OmenMon-BootLocks`) scheduled for deletion on reboot.
     pub fn check_and_mark(name: &str) -> Result<Self> {
-        let dir = std::env::temp_dir();
-        Self::check_and_mark_in_dir(&dir, name, true)
+        let sanitized = validate_reboot_lock_name(name)?;
+        match Self::check_and_mark_volatile_registry(sanitized) {
+            Ok(lock) => Ok(lock),
+            Err(VolatileRegError::AccessDenied) => {
+                let fallback_dir = fallback_boot_lock_dir();
+                std::fs::create_dir_all(&fallback_dir)?;
+                Self::check_and_mark_in_dir(&fallback_dir, sanitized, true)
+            }
+            Err(VolatileRegError::Other(err)) => Err(err),
+        }
+    }
+
+    fn check_and_mark_volatile_registry(
+        sanitized: &str,
+    ) -> std::result::Result<Self, VolatileRegError> {
+        let parent_path = r"Software\OmenMon";
+        let volatile_root = r"Software\OmenMon\BootLocks";
+        let full_subkey = format!(r"{}\{}", volatile_root, sanitized);
+
+        let parent_w: Vec<u16> = parent_path
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let root_w: Vec<u16> = volatile_root
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let subkey_w: Vec<u16> = full_subkey
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+
+        unsafe {
+            // Ensure persistent parent exists so volatile `BootLocks` can be anchored under it.
+            let mut parent_key = HKEY::default();
+            let mut parent_disp = REG_CREATE_KEY_DISPOSITION(0);
+            let res_parent = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(parent_w.as_ptr()),
+                Some(0),
+                None,
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                None,
+                &mut parent_key,
+                Some(&mut parent_disp),
+            );
+            if res_parent.is_ok() {
+                let _ = RegCloseKey(parent_key);
+            } else if res_parent == ERROR_ACCESS_DENIED {
+                return Err(VolatileRegError::AccessDenied);
+            }
+
+            // Ensure volatile container exists (cleared automatically by kernel on reboot).
+            let mut root_key = HKEY::default();
+            let mut root_disp = REG_CREATE_KEY_DISPOSITION(0);
+            let res_root = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(root_w.as_ptr()),
+                Some(0),
+                None,
+                REG_OPTION_VOLATILE,
+                KEY_WRITE,
+                None,
+                &mut root_key,
+                Some(&mut root_disp),
+            );
+            if res_root.is_ok() {
+                let _ = RegCloseKey(root_key);
+            } else if res_root == ERROR_ACCESS_DENIED {
+                return Err(VolatileRegError::AccessDenied);
+            }
+
+            // Atomically create or open the named volatile boot-lock key.
+            let mut hkey = HKEY::default();
+            let mut disposition = REG_CREATE_KEY_DISPOSITION(0);
+            let status = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey_w.as_ptr()),
+                Some(0),
+                None,
+                REG_OPTION_VOLATILE,
+                KEY_WRITE,
+                None,
+                &mut hkey,
+                Some(&mut disposition),
+            );
+            if status == ERROR_ACCESS_DENIED {
+                return Err(VolatileRegError::AccessDenied);
+            }
+            if status.is_err() {
+                return Err(VolatileRegError::Other(OmenError::Platform(format!(
+                    "Failed to create volatile boot lock key HKCU\\{}: {:?}",
+                    full_subkey, status
+                ))));
+            }
+            let _ = RegCloseKey(hkey);
+
+            Ok(Self {
+                path: PathBuf::from(format!(r"HKCU\{}", full_subkey)),
+                is_first_time: disposition == REG_CREATED_NEW_KEY,
+            })
+        }
     }
 
     /// Deterministic directory-scoped variant for tests and custom lock directories.
     ///
-    /// When `schedule_delete_on_reboot` is `true`, invokes `MoveFileExW` with
+    /// Uses atomic `OpenOptions::create_new(true)` (no TOCTOU race). When
+    /// `schedule_delete_on_reboot` is `true`, invokes `MoveFileExW` with
     /// `MOVEFILE_DELAY_UNTIL_REBOOT` (best-effort if running unprivileged).
     pub fn check_and_mark_in_dir(
         dir: &Path,
         name: &str,
         schedule_delete_on_reboot: bool,
     ) -> Result<Self> {
-        let sanitized = name.trim();
-        if sanitized.is_empty() {
-            return Err(OmenError::Platform(
-                "RebootOnceLock name cannot be empty".into(),
-            ));
-        }
-
+        let sanitized = validate_reboot_lock_name(name)?;
         let path = dir.join(format!("{}.txt", sanitized));
-        if path.exists() {
-            return Ok(Self {
+
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(_file) => {
+                if schedule_delete_on_reboot {
+                    let _ = remove_file_on_reboot(&path);
+                }
+                Ok(Self {
+                    path,
+                    is_first_time: true,
+                })
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(Self {
                 path,
                 is_first_time: false,
-            });
+            }),
+            Err(e) => Err(e.into()),
         }
-
-        std::fs::File::create(&path)?;
-        if schedule_delete_on_reboot {
-            let _ = remove_file_on_reboot(&path);
-        }
-
-        Ok(Self {
-            path,
-            is_first_time: true,
-        })
     }
 
     /// Returns `true` if this was the first call since reboot (or marker removal).
@@ -180,10 +312,29 @@ impl RebootOnceLock {
         self.is_first_time
     }
 
-    /// Returns the marker file path.
+    /// Returns the marker file or volatile registry key path.
     pub fn path(&self) -> &Path {
         &self.path
     }
+}
+
+enum VolatileRegError {
+    AccessDenied,
+    Other(OmenError),
+}
+
+fn fallback_boot_lock_dir() -> PathBuf {
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA")
+        && !local_app_data.trim().is_empty()
+    {
+        let candidate = PathBuf::from(local_app_data)
+            .join("OmenMon")
+            .join("BootLocks");
+        if std::fs::create_dir_all(&candidate).is_ok() {
+            return candidate;
+        }
+    }
+    std::env::temp_dir().join("OmenMon-BootLocks")
 }
 
 /// Marks a file for deletion on the next system reboot (`MoveFileExW`).
@@ -263,7 +414,32 @@ mod tests {
             .expect("second reboot-once check");
         assert!(!second.is_first_time());
 
-        // Rejects empty name
+        // Rejects empty and path-traversal names
         assert!(RebootOnceLock::check_and_mark_in_dir(dir.path(), "  ", false).is_err());
+        assert!(RebootOnceLock::check_and_mark_in_dir(dir.path(), "../escape", false).is_err());
+        assert!(RebootOnceLock::check_and_mark_in_dir(dir.path(), r"sub\key", false).is_err());
+        assert!(RebootOnceLock::check_and_mark_in_dir(dir.path(), "has space", false).is_err());
+    }
+
+    #[test]
+    fn test_reboot_once_lock_volatile_registry_first_then_repeat() {
+        let pid = std::process::id();
+        let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let key_name = format!("OmenMonUnitBootLock-{}-{}", pid, seq);
+
+        let first = RebootOnceLock::check_and_mark(&key_name).expect("first volatile check");
+        assert!(first.is_first_time());
+        assert!(first.path().to_string_lossy().contains(&key_name));
+
+        let second = RebootOnceLock::check_and_mark(&key_name).expect("repeat volatile check");
+        assert!(!second.is_first_time());
+
+        // Clean up fallback file if registry writes were sandboxed to filesystem fallback.
+        if first.path().exists() {
+            let _ = std::fs::remove_file(first.path());
+        }
+
+        // Path traversal rejected on volatile path too
+        assert!(RebootOnceLock::check_and_mark(r"..\BadKey").is_err());
     }
 }

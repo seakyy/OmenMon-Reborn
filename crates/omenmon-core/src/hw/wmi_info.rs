@@ -1,12 +1,9 @@
 use crate::error::{BiosError, OmenError, Result};
 use crate::hw::traits::WmiSysInfo;
+use crate::os::com::{ensure_thread_com_mta, set_wmi_proxy_blanket};
 use serde::{Deserialize, Serialize};
 use windows::core::BSTR;
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoSetProxyBlanket, CLSCTX_INPROC_SERVER,
-    COINIT_MULTITHREADED, EOLE_AUTHENTICATION_CAPABILITIES, RPC_C_AUTHN_LEVEL_CALL,
-};
-use windows::Win32::System::Rpc::{RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::Variant::{VariantClear, VARIANT};
 use windows::Win32::System::Wmi::{
     IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator, WBEM_FLAG_FORWARD_ONLY,
@@ -44,9 +41,8 @@ unsafe impl Sync for WmiInfo {}
 
 impl WmiInfo {
     pub fn connect() -> Result<Self> {
+        ensure_thread_com_mta();
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-
             let locator: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)
                 .map_err(BiosError::ComInit)?;
 
@@ -56,16 +52,7 @@ impl WmiInfo {
                 .ConnectServer(&namespace, &empty, &empty, &empty, 0, &empty, None)
                 .map_err(|e| BiosError::WmiConnect("root\\cimv2".to_string(), e))?;
 
-            let _ = CoSetProxyBlanket(
-                &services,
-                RPC_C_AUTHN_WINNT,
-                RPC_C_AUTHZ_NONE,
-                None,
-                RPC_C_AUTHN_LEVEL_CALL,
-                windows::Win32::System::Com::RPC_C_IMP_LEVEL_IMPERSONATE,
-                None,
-                EOLE_AUTHENTICATION_CAPABILITIES(0),
-            );
+            let _ = set_wmi_proxy_blanket(&services);
 
             Ok(Self { services })
         }
@@ -139,6 +126,7 @@ impl WmiInfo {
     }
 
     fn query_first(&self, wql: &str) -> Result<Option<IWbemClassObject>> {
+        ensure_thread_com_mta();
         unsafe {
             let query_lang = BSTR::from("WQL");
             let query = BSTR::from(wql);
@@ -152,6 +140,7 @@ impl WmiInfo {
                     None,
                 )
                 .map_err(|e| OmenError::Wmi(format!("WMI query failed ({}): {}", wql, e)))?;
+            let _ = set_wmi_proxy_blanket(&enumerator);
 
             let mut objects = [None; 1];
             let mut return_count = 0;

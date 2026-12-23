@@ -5,10 +5,13 @@ use crate::os::wmi_event::{
 };
 use quick_xml::events::Event;
 use quick_xml::Reader;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Win32 process creation flag to prevent flashing a console window when invoking `schtasks.exe`.
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -42,6 +45,45 @@ pub const fn task_args(kind: TaskKind) -> &'static str {
 /// (`TaskKind::Gui` only; `Key` and `Mux` are triggered on demand / via WMI events).
 pub const fn task_has_logon_trigger(kind: TaskKind) -> bool {
     matches!(kind, TaskKind::Gui)
+}
+
+/// Resolves the executable path and command-line arguments to embed inside a scheduled task
+/// for `kind` given the invoking `exe_path`.
+///
+/// When invoked from `omenmon-gui.exe`, `-Run Key` / `-Run Mux` / `-Run Gui` belong to the
+/// sibling CLI binary `omenmon.exe`:
+/// - If sibling `omenmon.exe` exists beside `omenmon-gui.exe`, targets `omenmon.exe` with
+///   the canonical `-Run <Kind>` arguments.
+/// - If sibling `omenmon.exe` is absent and `kind == TaskKind::Gui`, falls back to launching
+///   `omenmon-gui.exe` directly with `--minimize`.
+/// - For `TaskKind::Key` / `TaskKind::Mux` when invoked from `omenmon-gui.exe`, always targets
+///   the sibling `omenmon.exe` path with `-Run Key` / `-Run Mux` (since `omenmon-gui.exe` does
+///   not handle `-Run Key`/`-Run Mux`).
+/// - For any other executable (such as `OmenMon.exe` / `omenmon.exe`), preserves `exe_path`
+///   and canonical `task_args(kind)`.
+pub fn resolve_task_command(exe_path: &Path, kind: TaskKind) -> (PathBuf, String) {
+    let is_gui_binary = exe_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("omenmon-gui"));
+
+    if !is_gui_binary {
+        return (exe_path.to_path_buf(), task_args(kind).to_string());
+    }
+
+    let sibling_cli = match exe_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join("omenmon.exe"),
+        _ => PathBuf::from("omenmon.exe"),
+    };
+
+    if sibling_cli.exists() {
+        return (sibling_cli, task_args(kind).to_string());
+    }
+
+    match kind {
+        TaskKind::Gui => (exe_path.to_path_buf(), "--minimize".to_string()),
+        TaskKind::Key | TaskKind::Mux => (sibling_cli, task_args(kind).to_string()),
+    }
 }
 
 /// Specification used to construct a Windows Task Scheduler 1.2 XML definition.
@@ -238,15 +280,31 @@ impl SchtasksRunner for Win32SchtasksRunner {
 }
 
 fn schtasks_executable_path() -> PathBuf {
-    if let Ok(sys_root) = std::env::var("SystemRoot") {
-        let candidate = PathBuf::from(sys_root)
-            .join("System32")
-            .join("schtasks.exe");
+    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut buf = [0u16; 260];
+    let len = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+    let sys_dir = if len > 0 && len < buf.len() {
+        Some(String::from_utf16_lossy(&buf[..len]))
+    } else if len >= buf.len() {
+        let mut dyn_buf = vec![0u16; len + 1];
+        let len2 = unsafe { GetSystemDirectoryW(Some(&mut dyn_buf)) } as usize;
+        if len2 > 0 && len2 < dyn_buf.len() {
+            Some(String::from_utf16_lossy(&dyn_buf[..len2]))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(dir) = sys_dir {
+        let candidate = PathBuf::from(dir).join("schtasks.exe");
         if candidate.exists() {
             return candidate;
         }
     }
-    PathBuf::from("schtasks.exe")
+    PathBuf::from(r"C:\Windows\System32\schtasks.exe")
 }
 
 /// Decodes UTF-16LE (with optional BOM) or UTF-8 `schtasks.exe` output.
@@ -273,11 +331,15 @@ pub fn decode_windows_output(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-struct TempXmlGuard(PathBuf);
+struct TempXmlGuard {
+    file_path: PathBuf,
+    dir_path: PathBuf,
+}
 
 impl Drop for TempXmlGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(&self.file_path);
+        let _ = std::fs::remove_dir(&self.dir_path);
     }
 }
 
@@ -366,9 +428,18 @@ impl Win32TaskScheduler {
         }
     }
 
-    /// Builds the `TaskDefinitionSpec` for a `TaskKind`.
+    /// Builds the `TaskDefinitionSpec` for a `TaskKind`, resolving `omenmon-gui.exe` to
+    /// sibling `omenmon.exe` (or `--minimize` fallback for `TaskKind::Gui`).
     pub fn spec_for(&self, kind: TaskKind) -> TaskDefinitionSpec {
-        TaskDefinitionSpec::for_kind(kind, self.executable_path.to_string_lossy().into_owned())
+        let (exe, args) = resolve_task_command(&self.executable_path, kind);
+        TaskDefinitionSpec {
+            kind,
+            task_name: task_name(kind).to_string(),
+            executable_path: exe.to_string_lossy().into_owned(),
+            arguments: args,
+            logon_trigger: task_has_logon_trigger(kind),
+            enabled: true,
+        }
     }
 
     /// Creates or updates (`schtasks /Create /F`) the Windows Scheduled Task for `kind`.
@@ -376,24 +447,18 @@ impl Win32TaskScheduler {
         let spec = self.spec_for(kind);
         let xml = build_task_xml(&spec);
 
-        let stage_dir = self
+        let stage_base = self
             .temp_dir
             .clone()
             .unwrap_or_else(std::env::temp_dir);
-        let seq = TEMP_XML_SEQ.fetch_add(1, Ordering::Relaxed);
-        let xml_path = stage_dir.join(format!(
-            "omenmon-task-{}-{}.xml",
-            std::process::id(),
-            seq
-        ));
-        std::fs::write(&xml_path, xml.as_bytes()).map_err(|e| {
-            OmenError::Task(format!(
-                "Failed to write temporary task XML at {}: {}",
-                xml_path.display(),
-                e
-            ))
-        })?;
-        let _cleanup = TempXmlGuard(xml_path.clone());
+
+        // Stage inside a freshly created unique subdirectory using `create_new(true)` so a
+        // pre-planted symlink or race in a shared temp directory can never hijack the XML.
+        let (private_dir, xml_path) = stage_task_xml_atomically(&stage_base, xml.as_bytes())?;
+        let _cleanup = TempXmlGuard {
+            file_path: xml_path.clone(),
+            dir_path: private_dir,
+        };
 
         let tn = self.qualified_task_name(kind);
         let args = vec![
@@ -413,12 +478,22 @@ impl Win32TaskScheduler {
             )));
         }
 
-        if let (Some(sub), Some(spec)) = (
+        if let (Some(sub), Some(sub_spec)) = (
             self.subscription_backend.as_deref(),
             self.subscription_spec_for(kind),
         ) {
-            let _ = sub.remove_subscription(&spec);
-            sub.install_subscription(&spec)?;
+            let _ = sub.remove_subscription(&sub_spec);
+            if let Err(err) = sub.install_subscription(&sub_spec) {
+                // Roll back the newly created scheduled task so task + WMI stay consistent.
+                let rollback_args = vec![
+                    "/Delete".to_string(),
+                    "/TN".to_string(),
+                    tn.clone(),
+                    "/F".to_string(),
+                ];
+                let _ = self.runner.run(&rollback_args);
+                return Err(err);
+            }
         }
 
         Ok(())
@@ -438,11 +513,18 @@ impl Win32TaskScheduler {
         ];
         let out = self.runner.run(&args)?;
         if !out.success && !is_task_not_found(&out) {
-            return Err(OmenError::Task(format!(
-                "Failed to delete scheduled task '{}': {}",
-                tn,
-                summarize_command_error(&out)
-            )));
+            // On non-English Windows locales, schtasks /Delete error text may not match English
+            // substrings; verify absence via locale-independent `/Query /XML` unless Access Denied.
+            let confirmed_absent = !is_access_denied(&out)
+                && out.exit_code == Some(1)
+                && matches!(self.query_status(kind), Ok(st) if !st.exists);
+            if !confirmed_absent {
+                return Err(OmenError::Task(format!(
+                    "Failed to delete scheduled task '{}': {}",
+                    tn,
+                    summarize_command_error(&out)
+                )));
+            }
         }
 
         if let (Some(sub), Some(spec)) = (
@@ -510,6 +592,59 @@ impl TaskSchedulerBackend for Win32TaskScheduler {
     }
 }
 
+fn stage_task_xml_atomically(stage_base: &Path, xml_bytes: &[u8]) -> Result<(PathBuf, PathBuf)> {
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+
+    for _ in 0..16 {
+        let seq = TEMP_XML_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir_path = stage_base.join(format!("omenmon-task-{}-{}-{}", pid, nanos, seq));
+        match std::fs::create_dir(&dir_path) {
+            Ok(()) => {
+                let file_path = dir_path.join("task.xml");
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&file_path)
+                    .map_err(|e| {
+                        let _ = std::fs::remove_dir(&dir_path);
+                        OmenError::Task(format!(
+                            "Failed to create staged task XML at {}: {}",
+                            file_path.display(),
+                            e
+                        ))
+                    })?;
+                if let Err(e) = file.write_all(xml_bytes) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&file_path);
+                    let _ = std::fs::remove_dir(&dir_path);
+                    return Err(OmenError::Task(format!(
+                        "Failed to write staged task XML at {}: {}",
+                        file_path.display(),
+                        e
+                    )));
+                }
+                return Ok((dir_path, file_path));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(OmenError::Task(format!(
+                    "Failed to create private task XML staging dir {}: {}",
+                    dir_path.display(),
+                    e
+                )));
+            }
+        }
+    }
+
+    Err(OmenError::Task(
+        "Failed to allocate unique task XML staging directory after 16 attempts".into(),
+    ))
+}
+
 fn normalize_task_folder(folder: &str) -> String {
     let trimmed = folder.trim();
     if trimmed.is_empty() || trimmed == "\\" || trimmed == "/" {
@@ -538,7 +673,12 @@ fn is_access_denied(out: &CommandOutput) -> bool {
     let combined = format!("{} {}", out.stdout, out.stderr).to_ascii_lowercase();
     combined.contains("access is denied")
         || combined.contains("zugriff verweigert")
+        || combined.contains("accès refusé")
+        || combined.contains("acces refuse")
+        || combined.contains("acceso denegado")
+        || combined.contains("accesso negato")
         || combined.contains("0x80070005")
+        || combined.contains("e_accessdenied")
 }
 
 fn summarize_command_error(out: &CommandOutput) -> String {
@@ -883,5 +1023,92 @@ mod tests {
                 ("remove", "OmenMonKeyFilter".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn test_resolve_task_command_handles_gui_sibling_and_fallback() {
+        // Non-GUI exe preserves exact path and canonical args
+        let (exe, args) = resolve_task_command(Path::new(r"C:\OmenMon\omenmon.exe"), TaskKind::Key);
+        assert_eq!(exe, PathBuf::from(r"C:\OmenMon\omenmon.exe"));
+        assert_eq!(args, "-Run Key");
+
+        // GUI exe WITHOUT sibling omenmon.exe
+        let dir_only_gui = TempDir::new().unwrap();
+        let gui_exe = dir_only_gui.path().join("omenmon-gui.exe");
+        std::fs::write(&gui_exe, b"").unwrap();
+
+        let (g_exe, g_args) = resolve_task_command(&gui_exe, TaskKind::Gui);
+        assert_eq!(g_exe, gui_exe);
+        assert_eq!(g_args, "--minimize");
+
+        let (k_exe, k_args) = resolve_task_command(&gui_exe, TaskKind::Key);
+        assert_eq!(k_exe, dir_only_gui.path().join("omenmon.exe"));
+        assert_eq!(k_args, "-Run Key");
+
+        // GUI exe WITH sibling omenmon.exe
+        let cli_exe = dir_only_gui.path().join("omenmon.exe");
+        std::fs::write(&cli_exe, b"").unwrap();
+        for kind in [TaskKind::Gui, TaskKind::Key, TaskKind::Mux] {
+            let (e, a) = resolve_task_command(&gui_exe, kind);
+            assert_eq!(e, cli_exe);
+            assert_eq!(a, task_args(kind));
+        }
+    }
+
+    #[test]
+    fn test_register_task_rolls_back_scheduled_task_when_wmi_subscription_fails() {
+        struct FailingSub;
+        impl WmiSubscriptionBackend for FailingSub {
+            fn install_subscription(&self, _spec: &PermanentSubscriptionSpec) -> Result<()> {
+                Err(OmenError::Wmi("simulated WMI subscription failure".into()))
+            }
+            fn remove_subscription(&self, _spec: &PermanentSubscriptionSpec) -> Result<()> {
+                Ok(())
+            }
+            fn has_subscription(&self, _spec: &PermanentSubscriptionSpec) -> Result<bool> {
+                Ok(false)
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let runner = MockSchtasksRunner::new();
+        let scheduler = Win32TaskScheduler::with_runner(
+            PathBuf::from(r"C:\OmenMon\OmenMon.exe"),
+            DEFAULT_TASK_FOLDER,
+            Box::new(SharedRunner(runner.clone())),
+        )
+        .with_temp_dir(dir.path().to_path_buf())
+        .with_subscription_backend(Box::new(FailingSub));
+
+        assert!(scheduler.register_task(TaskKind::Key).is_err());
+        // Rollback must have deleted the scheduled task so nothing orphaned remains
+        assert!(!scheduler.query_status(TaskKind::Key).unwrap().exists);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn test_delete_task_locale_independent_idempotency_via_query_fallback() {
+        struct NonEnglishNotFoundRunner;
+        impl SchtasksRunner for NonEnglishNotFoundRunner {
+            fn run(&self, args: &[String]) -> Result<CommandOutput> {
+                let verb = args.first().map(|s| s.as_str()).unwrap_or("");
+                match verb {
+                    "/Delete" | "/Query" => Ok(CommandOutput {
+                        success: false,
+                        exit_code: Some(1),
+                        stdout: String::new(),
+                        stderr: "FEHLER: Das System kann die angegebene Datei nicht finden.".into(),
+                    }),
+                    _ => unreachable!(),
+                }
+            }
+        }
+
+        let scheduler = Win32TaskScheduler::with_runner(
+            PathBuf::from(r"C:\OmenMon\OmenMon.exe"),
+            DEFAULT_TASK_FOLDER,
+            Box::new(NonEnglishNotFoundRunner),
+        );
+        assert!(scheduler.delete_task(TaskKind::Gui).is_ok());
     }
 }

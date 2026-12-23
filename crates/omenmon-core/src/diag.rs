@@ -23,6 +23,9 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 /// Placeholder substituted for `serial_number` whenever `ProbeOptions::include_serial` is `false`.
 pub const REDACTED_SERIAL: &str = "[REDACTED]";
 
+/// Maximum number of rotating `OmenMon-crash-*.log` files retained per crash-log directory.
+pub const CRASH_LOG_MAX_FILES: usize = 10;
+
 /// Default EC diff observation duration in milliseconds (matching C# 5 s probe diff).
 pub const DEFAULT_EC_DIFF_DURATION_MS: u64 = 5_000;
 
@@ -347,7 +350,7 @@ impl ProbeReport {
             in_xml_db,
             in_known_boards,
             autocal_sidecar_present,
-            autocal_sidecar_path: autocal_path.map(|p| p.display().to_string()),
+            autocal_sidecar_path: autocal_path.map(|p| format_sidecar_path(p, opts.include_serial)),
             has_max_fan_freeze: resolved_preset.has_max_fan_freeze()
                 || has_max_fan_freeze(&product_id),
             is_transcend_14: resolved_preset.is_transcend_14() || is_transcend_14(&product_id),
@@ -672,6 +675,7 @@ impl DiagReport {
         env_opts: DiagEnvOptions,
         clock: &dyn Clock,
     ) -> Self {
+        let include_serial = opts.include_serial;
         let probe = ProbeReport::build_with_env(
             bios,
             ec,
@@ -719,6 +723,7 @@ impl DiagReport {
             cfg,
             platform,
             env_opts.autocal_path.as_deref(),
+            include_serial,
         );
 
         let max_trace = if env_opts.max_trace_entries == 0 {
@@ -899,6 +904,214 @@ impl DiagReport {
         self.probe.write_sections_markdown(&mut md);
 
         md
+    }
+}
+
+/// Formats a sidecar path for reports: redacts directory/username to filename-only unless
+/// `include_serial` is explicitly opted in (prevents Windows username leaks in JSON/Markdown).
+fn format_sidecar_path(path: &Path, include_serial: bool) -> String {
+    if include_serial {
+        path.display().to_string()
+    } else {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(AUTOCAL_FILENAME)
+            .to_string()
+    }
+}
+
+/// Redacts Windows user-profile paths (e.g. `C:\Users\<name>\...` or `%USERPROFILE%`)
+/// from diagnostic or crash log text so usernames are not accidentally exposed.
+pub fn redact_user_paths(input: &str) -> String {
+    let mut out = input.to_string();
+
+    if let Ok(profile) = std::env::var("USERPROFILE")
+        && !profile.trim().is_empty()
+    {
+        out = replace_case_insensitive(&out, &profile, r"C:\Users\[REDACTED]");
+    }
+
+    // Also scrub generic `Users\<segment>\` or `Users/<segment>/` segments case-insensitively.
+    for sep in ['\\', '/'] {
+        out = scrub_users_segment(&out, sep);
+    }
+
+    out
+}
+
+fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() {
+        return haystack.to_string();
+    }
+    let lower_hay = haystack.to_ascii_lowercase();
+    let lower_needle = needle.to_ascii_lowercase();
+    let mut result = String::with_capacity(haystack.len());
+    let mut cursor = 0usize;
+    while let Some(rel_idx) = lower_hay[cursor..].find(&lower_needle) {
+        let abs_idx = cursor + rel_idx;
+        if haystack.is_char_boundary(abs_idx) && haystack.is_char_boundary(abs_idx + needle.len()) {
+            result.push_str(&haystack[cursor..abs_idx]);
+            result.push_str(replacement);
+            cursor = abs_idx + needle.len();
+        } else {
+            break;
+        }
+    }
+    result.push_str(&haystack[cursor..]);
+    result
+}
+
+fn scrub_users_segment(input: &str, sep: char) -> String {
+    let marker = format!("users{}", sep);
+    let lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+
+    while let Some(rel_idx) = lower[cursor..].find(&marker) {
+        let start = cursor + rel_idx;
+        let after_marker = start + marker.len();
+        if !input.is_char_boundary(start) || !input.is_char_boundary(after_marker) {
+            break;
+        }
+        // Only redact when preceded by path separator/drive or start-of-string.
+        let preceded_by_boundary = start == 0
+            || matches!(
+                input[..start].chars().next_back(),
+                Some('\\' | '/' | ':' | ' ' | '"' | '\'' | '(' | '[')
+            );
+        if !preceded_by_boundary {
+            out.push_str(&input[cursor..after_marker]);
+            cursor = after_marker;
+            continue;
+        }
+        let rest = &input[after_marker..];
+        let seg_len = rest
+            .find(|c: char| c == '\\' || c == '/' || c.is_whitespace() || c == '"' || c == '\'')
+            .unwrap_or(rest.len());
+        let seg = &rest[..seg_len];
+        if seg.is_empty() || seg == REDACTED_SERIAL || seg.eq_ignore_ascii_case("Public") {
+            out.push_str(&input[cursor..after_marker + seg_len]);
+            cursor = after_marker + seg_len;
+        } else {
+            out.push_str(&input[cursor..after_marker]);
+            out.push_str(REDACTED_SERIAL);
+            cursor = after_marker + seg_len;
+        }
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+static CRASH_LOG_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Writes a PII-safe, timestamped `OmenMon-crash-YYYYMMDD-HHMMSS.log` crash report
+/// (rotated to at most [`CRASH_LOG_MAX_FILES`] = 10 files) and returns the written path.
+///
+/// Designed to be safely callable from a `std::panic::set_hook` handler (never panics).
+/// Attempts the executable directory first, falling back to `%LOCALAPPDATA%\OmenMon\logs`
+/// and finally `%TEMP%`.
+pub fn write_crash_log(context: &str, details: &str) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::with_capacity(3);
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        candidates.push(parent.to_path_buf());
+    }
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA")
+        && !local_app_data.trim().is_empty()
+    {
+        candidates.push(PathBuf::from(local_app_data).join("OmenMon").join("logs"));
+    }
+    candidates.push(std::env::temp_dir());
+
+    for dir in candidates {
+        if let Some(path) = write_crash_log_in_dir(&dir, context, details, CRASH_LOG_MAX_FILES) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// Deterministic directory-scoped crash-log writer + rotator (used by [`write_crash_log`] and tests).
+pub fn write_crash_log_in_dir(
+    dir: &Path,
+    context: &str,
+    details: &str,
+    max_files: usize,
+) -> Option<PathBuf> {
+    if std::fs::create_dir_all(dir).is_err() {
+        return None;
+    }
+
+    let st = local_system_time();
+    let ts_stem = format!(
+        "OmenMon-crash-{:04}{:02}{:02}-{:02}{:02}{:02}",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+    );
+
+    let mut path = dir.join(format!("{}.log", ts_stem));
+    if path.exists() {
+        let seq = CRASH_LOG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        path = dir.join(format!("{}-{:03}.log", ts_stem, seq));
+    }
+
+    let safe_context = redact_user_paths(context);
+    let safe_details = redact_user_paths(details);
+    let body = format!(
+        "OmenMon Crash Report\r\n\
+         Timestamp: {:04}-{:02}-{:02} {:02}:{:02}:{:02}\r\n\
+         Version: v{}\r\n\
+         Arch: {} ({})\r\n\
+         Context: {}\r\n\
+         ---\r\n\
+         {}\r\n",
+        st.wYear,
+        st.wMonth,
+        st.wDay,
+        st.wHour,
+        st.wMinute,
+        st.wSecond,
+        crate::version(),
+        std::env::consts::ARCH,
+        std::env::consts::OS,
+        safe_context,
+        safe_details
+    );
+
+    if crate::config::atomic_write_file(&path, body.as_bytes()).is_err() {
+        std::fs::write(&path, body.as_bytes()).ok()?;
+    }
+
+    rotate_crash_logs(dir, max_files.max(1));
+    Some(path)
+}
+
+fn rotate_crash_logs(dir: &Path, max_files: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut logs: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_str()?.to_string();
+            if name.starts_with("OmenMon-crash-") && name.ends_with(".log") {
+                Some((name, entry.path()))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    if logs.len() <= max_files {
+        return;
+    }
+
+    // Filenames are ISO-like `OmenMon-crash-YYYYMMDD-HHMMSS[-NNN].log`, so lexicographical
+    // sorting orders oldest -> newest reliably.
+    logs.sort_by(|a, b| a.0.cmp(&b.0));
+    let remove_count = logs.len().saturating_sub(max_files);
+    for (_, old_path) in logs.into_iter().take(remove_count) {
+        let _ = std::fs::remove_file(old_path);
     }
 }
 
@@ -1185,6 +1398,7 @@ fn build_autocal_status(
     cfg: &AppConfig,
     platform: Option<&Platform>,
     autocal_path: Option<&Path>,
+    include_serial: bool,
 ) -> AutoCalStatusReport {
     let sidecar_exists = autocal_path.map(|p| p.exists()).unwrap_or(false);
     let sidecar_contents = if sidecar_exists {
@@ -1213,7 +1427,7 @@ fn build_autocal_status(
     });
 
     AutoCalStatusReport {
-        sidecar_path: autocal_path.map(|p| p.display().to_string()),
+        sidecar_path: autocal_path.map(|p| format_sidecar_path(p, include_serial)),
         sidecar_exists,
         sidecar_contents,
         known_board_match: find_known_board(product_id).is_some(),
@@ -1825,6 +2039,101 @@ mod tests {
         assert_eq!(
             probe.baseboard.as_ref().unwrap().serial_number,
             REDACTED_SERIAL
+        );
+    }
+
+    #[test]
+    fn test_autocal_sidecar_path_redacted_unless_include_serial() {
+        let fake_path = PathBuf::from(r"C:\Users\alice\Desktop\OmenMon\OmenMon-AutoCal.xml");
+        let cfg = AppConfig::default();
+        let clock = FakeClock::new();
+
+        // Default (include_serial == false) must redact directory / username to filename only.
+        let diag_default = DiagReport::build_with_env(
+            None,
+            None,
+            None,
+            None,
+            &cfg,
+            ProbeOptions::default(),
+            DiagEnvOptions {
+                autocal_path: Some(fake_path.clone()),
+                ..Default::default()
+            },
+            &clock,
+        );
+        assert_eq!(
+            diag_default.probe.preset_resolution.autocal_sidecar_path.as_deref(),
+            Some("OmenMon-AutoCal.xml")
+        );
+        assert_eq!(
+            diag_default.autocal.sidecar_path.as_deref(),
+            Some("OmenMon-AutoCal.xml")
+        );
+        let serialized_default = toml::to_string(&diag_default.probe).unwrap();
+        assert!(!serialized_default.contains("alice"));
+        let serialized_ac = toml::to_string(&diag_default.autocal).unwrap();
+        assert!(!serialized_ac.contains("alice"));
+
+        // Opt-in (include_serial == true) includes full path.
+        let diag_full = DiagReport::build_with_env(
+            None,
+            None,
+            None,
+            None,
+            &cfg,
+            ProbeOptions {
+                include_serial: true,
+                ..Default::default()
+            },
+            DiagEnvOptions {
+                autocal_path: Some(fake_path.clone()),
+                ..Default::default()
+            },
+            &clock,
+        );
+        assert_eq!(
+            diag_full.probe.preset_resolution.autocal_sidecar_path.as_deref(),
+            Some(r"C:\Users\alice\Desktop\OmenMon\OmenMon-AutoCal.xml")
+        );
+        assert_eq!(
+            diag_full.autocal.sidecar_path.as_deref(),
+            Some(r"C:\Users\alice\Desktop\OmenMon\OmenMon-AutoCal.xml")
+        );
+    }
+
+    #[test]
+    fn test_crash_log_redacts_user_paths_and_rotates_to_max_files() {
+        let dir = TempDir::new().unwrap();
+
+        // Pre-seed 12 older crash logs to test rotation down to 10.
+        for i in 0..12u32 {
+            let name = format!("OmenMon-crash-20250101-0000{:02}.log", i);
+            std::fs::write(dir.path().join(name), "old").unwrap();
+        }
+
+        let written = write_crash_log_in_dir(
+            dir.path(),
+            "gui-panic",
+            r"panicked at C:\Users\alice\projects\omenmon\main.rs:42",
+            CRASH_LOG_MAX_FILES,
+        )
+        .expect("write crash log");
+        assert!(written.exists());
+        let body = std::fs::read_to_string(&written).unwrap();
+        assert!(body.contains("OmenMon Crash Report"));
+        assert!(body.contains("Context: gui-panic"));
+        assert!(body.contains(r"C:\Users\[REDACTED]\projects\omenmon\main.rs:42"));
+        assert!(!body.contains("alice"));
+
+        let remaining: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(remaining.len(), CRASH_LOG_MAX_FILES);
+        assert!(
+            !remaining.contains(&"OmenMon-crash-20250101-000000.log".to_string()),
+            "Oldest crash log must be rotated out"
         );
     }
 }

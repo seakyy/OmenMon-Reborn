@@ -189,9 +189,12 @@ impl FanCurve {
 
     /// Step-wise floor lookup returning the governing temperature threshold for `temp_c`.
     pub fn lookup_threshold(&self, temp_c: u8) -> u8 {
-        let thresholds = self.thresholds();
-        lookup_threshold(&thresholds, temp_c)
-            .expect("FanCurve is guaranteed non-empty after construction")
+        self.levels
+            .range(..=temp_c)
+            .next_back()
+            .or_else(|| self.levels.first_key_value())
+            .map(|(&threshold, _)| threshold)
+            .unwrap_or(TEMPERATURE_MIN)
     }
 
     /// Step-wise floor evaluation returning the primary (CPU) fan level for `temp_c`.
@@ -206,8 +209,12 @@ impl FanCurve {
 
     /// Step-wise floor evaluation returning `[cpu_level, gpu_level]` for `temp_c`.
     pub fn evaluate_levels(&self, temp_c: u8) -> [u8; 2] {
-        let threshold = self.lookup_threshold(temp_c);
-        self.levels[&threshold]
+        self.levels
+            .range(..=temp_c)
+            .next_back()
+            .or_else(|| self.levels.first_key_value())
+            .map(|(_, &levels)| levels)
+            .unwrap_or([LEVEL_MIN, LEVEL_MIN])
     }
 
     /// Evaluates `[cpu_level, gpu_level]` with downward hysteresis relative to `prev_threshold`.
@@ -217,15 +224,29 @@ impl FanCurve {
         temp_c: u8,
         prev_threshold: Option<u8>,
     ) -> ([u8; 2], u8) {
-        let thresholds = self.thresholds();
-        let active = lookup_threshold_with_hysteresis(
-            &thresholds,
-            temp_c,
-            prev_threshold,
-            self.hysteresis_c,
-        )
-        .expect("FanCurve is guaranteed non-empty after construction");
-        (self.levels[&active], active)
+        let Some((&raw_thresh, &raw_levels)) = self
+            .levels
+            .range(..=temp_c)
+            .next_back()
+            .or_else(|| self.levels.first_key_value())
+        else {
+            return ([LEVEL_MIN, LEVEL_MIN], TEMPERATURE_MIN);
+        };
+        let Some(prev) = prev_threshold else {
+            return (raw_levels, raw_thresh);
+        };
+        if self.hysteresis_c == 0 || raw_thresh >= prev {
+            return (raw_levels, raw_thresh);
+        }
+        let Some(&prev_levels) = self.levels.get(&prev) else {
+            return (raw_levels, raw_thresh);
+        };
+        let release_temp = prev.saturating_sub(self.hysteresis_c);
+        if temp_c <= release_temp {
+            (raw_levels, raw_thresh)
+        } else {
+            (prev_levels, prev)
+        }
     }
 
     /// Evaluates the primary (CPU) fan level with downward hysteresis relative to `prev_threshold`.
@@ -773,5 +794,17 @@ mod tests {
         assert_eq!(resolve_writable_ceiling_raw(55, true), 54);
         assert_eq!(resolve_writable_ceiling_raw(0, true), 0);
         assert_eq!(resolve_writable_ceiling_raw(55, false), 55);
+    }
+
+    #[test]
+    fn test_deserialized_empty_curve_never_panics() {
+        let empty: FanCurve =
+            toml::from_str("hysteresis_c = 3\n[levels]\n").expect("deserialize");
+        assert_eq!(empty.lookup_threshold(50), TEMPERATURE_MIN);
+        assert_eq!(empty.evaluate_levels(50), [LEVEL_MIN, LEVEL_MIN]);
+        assert_eq!(
+            empty.evaluate_levels_with_hysteresis(50, Some(60)),
+            ([LEVEL_MIN, LEVEL_MIN], TEMPERATURE_MIN)
+        );
     }
 }

@@ -1,15 +1,11 @@
 use crate::error::{BiosError, BiosResult, OmenError, Result};
 use crate::hw::bios_types::BiosCmd;
 use crate::hw::traits::BiosClient;
+use crate::os::com::{ensure_thread_com_mta, set_wmi_proxy_blanket};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use windows::core::BSTR;
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoSetProxyBlanket, CLSCTX_INPROC_SERVER,
-    COINIT_MULTITHREADED, EOLE_AUTHENTICATION_CAPABILITIES, RPC_C_AUTHN_LEVEL_CALL,
-    RPC_C_IMP_LEVEL_IMPERSONATE,
-};
-use windows::Win32::System::Rpc::{RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::Variant::{
     VariantClear, VariantInit, VARIANT, VT_BSTR, VT_I4, VT_UI1, VT_UI4,
 };
@@ -259,9 +255,8 @@ unsafe impl Sync for WmiBatteryCareTransport {}
 
 impl WmiBatteryCareTransport {
     pub fn connect() -> Result<Self> {
+        ensure_thread_com_mta();
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-
             let locator: IWbemLocator =
                 CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)
                     .map_err(BiosError::ComInit)?;
@@ -274,16 +269,7 @@ impl WmiBatteryCareTransport {
                     BiosError::WmiConnect(HP_INSTRUMENTED_BIOS_NAMESPACE.to_string(), e)
                 })?;
 
-            let _ = CoSetProxyBlanket(
-                &services,
-                RPC_C_AUTHN_WINNT,
-                RPC_C_AUTHZ_NONE,
-                None,
-                RPC_C_AUTHN_LEVEL_CALL,
-                RPC_C_IMP_LEVEL_IMPERSONATE,
-                None,
-                EOLE_AUTHENTICATION_CAPABILITIES(0),
-            );
+            let _ = set_wmi_proxy_blanket(&services);
 
             let path = query_interface_relpath(&services)
                 .unwrap_or_else(|| HP_BIOS_SETTING_INTERFACE_CLASS.to_string());
@@ -308,6 +294,7 @@ unsafe fn query_interface_relpath(services: &IWbemServices) -> Option<String> {
                 None,
             )
             .ok()?;
+        let _ = set_wmi_proxy_blanket(&enumerator);
 
         let mut objs = [None; 1];
         let mut count = 0u32;
@@ -325,6 +312,7 @@ unsafe fn query_interface_relpath(services: &IWbemServices) -> Option<String> {
 
 impl BatteryCareTransport for WmiBatteryCareTransport {
     fn query_all_bios_settings(&self) -> Result<Vec<(String, String)>> {
+        ensure_thread_com_mta();
         unsafe {
             let lang = BSTR::from("WQL");
             // Use SELECT * so older firmwares lacking CurrentValue and newer firmwares exposing
@@ -344,6 +332,7 @@ impl BatteryCareTransport for WmiBatteryCareTransport {
                         HP_BIOS_SETTING_CLASS, HP_INSTRUMENTED_BIOS_NAMESPACE, e
                     ))
                 })?;
+            let _ = set_wmi_proxy_blanket(&enumerator);
 
             let mut out = Vec::new();
             loop {
@@ -372,6 +361,7 @@ impl BatteryCareTransport for WmiBatteryCareTransport {
         value: &str,
         password: &str,
     ) -> Result<u32> {
+        ensure_thread_com_mta();
         unsafe {
             let class_name = BSTR::from(HP_BIOS_SETTING_INTERFACE_CLASS);
             let mut class_obj: Option<IWbemClassObject> = None;

@@ -309,16 +309,14 @@ impl Platform {
 
     pub fn read_fan_rpm(&self, fan_idx: usize) -> Option<u16> {
         let src = self.fan_rpm_sources.get(fan_idx)?;
-        match src.encoding {
-            RpmEncoding::LittleEndian16 => self
+        let rpm = match src.encoding {
+            RpmEncoding::LittleEndian16 => self.ec.as_ref()?.read_word(src.reg).ok(),
+            RpmEncoding::DirectMultiplier8 => self
                 .ec
                 .as_ref()?
-                .read_word(src.reg)
+                .read_byte(src.reg)
                 .ok()
-                .filter(|&rpm| rpm <= self.max_believable_rpm),
-            RpmEncoding::DirectMultiplier8 => self.ec.as_ref()?.read_byte(src.reg).ok().map(|b| {
-                (b as u16).saturating_mul(src.effective_multiplier())
-            }),
+                .map(|b| (b as u16).saturating_mul(src.effective_multiplier())),
             RpmEncoding::PeriodEncoded8 => self.ec.as_ref()?.read_byte(src.reg).ok().and_then(|p| {
                 if p == 0 {
                     None
@@ -332,7 +330,8 @@ impl Platform {
                     lvl.saturating_mul(src.effective_multiplier())
                 })
             }
-        }
+        }?;
+        (rpm <= self.max_believable_rpm).then_some(rpm)
     }
 
     pub fn get_fan_speeds(&self) -> (u16, u16) {
@@ -471,10 +470,19 @@ impl Platform {
 
     pub fn set_fan_off(&self, off: bool) -> Result<()> {
         if !self.fan_level_use_ec
-            && off
             && let Some(ref bios) = self.bios
         {
-            bios.set_fan_level(0, 0)?;
+            if off {
+                bios.set_fan_level(0, 0)?;
+            } else if self.ec.is_none() {
+                // BIOS-only fallback: restore automatic fan speed when no EC is present.
+                bios.set_fan_level(u8::MAX, u8::MAX)?;
+                return Ok(());
+            }
+            if let Some(ref ec) = self.ec {
+                let val = if off { 0x02 } else { 0x00 };
+                ec.write_byte(self.preset.switch_reg, val)?;
+            }
             return Ok(());
         }
         let ec = self.ec.as_ref().ok_or_else(|| {
@@ -935,14 +943,15 @@ mod tests {
     }
 
     #[test]
-    fn test_platform_period_encoded8_saturates_to_u16_max() {
+    fn test_platform_period_encoded8_saturates_and_filters_implausible_rpm() {
         let sources = [
             FanRpmSource::new(0x2E, RpmEncoding::PeriodEncoded8, 0),
             FanRpmSource::new(0x2F, RpmEncoding::PeriodEncoded8, 0),
         ];
+        // Under default max_believable_rpm (8000), tiny period bytes p=1,2,3 (>8000 RPM) filter to None.
         for (p0, p1, exp0, exp1) in [
-            (1u8, 2u8, Some(u16::MAX), Some(u16::MAX)),
-            (3u8, 100u8, Some(u16::MAX), Some(2343)),
+            (1u8, 2u8, None, None),
+            (3u8, 100u8, None, Some(2343)),
             (0u8, 100u8, None, Some(2343)),
         ] {
             let mut regs = [0u8; 256];
@@ -962,6 +971,81 @@ mod tests {
             assert_eq!(plat.read_fan_rpm(1), exp1);
             assert_eq!(plat.get_fan_speeds(), (exp0.unwrap_or(0), exp1.unwrap_or(0)));
         }
+
+        // When max_believable_rpm is relaxed to u16::MAX, p=1..=3 saturate cleanly to u16::MAX.
+        let mut regs = [0u8; 256];
+        regs[0x2E] = 1;
+        regs[0x2F] = 3;
+        let mut plat_unbounded = Platform::with_interfaces(
+            "8A14",
+            PlatformPreset::default_2022(),
+            None,
+            Some(MockEc::new(regs)),
+            default_temperature_sensors(),
+            sources,
+            false,
+            false,
+        );
+        plat_unbounded.max_believable_rpm = u16::MAX;
+        assert_eq!(plat_unbounded.read_fan_rpm(0), Some(u16::MAX));
+        assert_eq!(plat_unbounded.read_fan_rpm(1), Some(u16::MAX));
+
+        // DirectMultiplier8 and BiosLevelMirror also honor max_believable_rpm (8000).
+        let mut dm_regs = [0u8; 256];
+        dm_regs[0x11] = 250; // 250 * 100 = 25000 > 8000 -> None
+        dm_regs[0x14] = 45;  // 45 * 100 = 4500 <= 8000 -> Some(4500)
+        let plat_dm = Platform::from_config_and_interfaces(
+            "8BD4",
+            &AppConfig::default(),
+            None,
+            Some(MockEc::new(dm_regs)),
+            None,
+        );
+        assert_eq!(plat_dm.read_fan_rpm(0), None);
+        assert_eq!(plat_dm.read_fan_rpm(1), Some(4500));
+
+        let plat_blm = Platform::from_config_and_interfaces(
+            "8BAC",
+            &AppConfig::default(),
+            Some(MockBios::new("8BAC", 55, (255, 42))), // 255*100 > 8000 -> None; 42*100 = 4200
+            Some(MockEc::new([0u8; 256])),
+            None,
+        );
+        assert_eq!(plat_blm.read_fan_rpm(0), None);
+        assert_eq!(plat_blm.read_fan_rpm(1), Some(4200));
+    }
+
+    #[test]
+    fn test_set_fan_off_symmetry_on_bios_ec_and_bios_only_hosts() {
+        // BIOS + EC host with fan_level_use_ec = false: set_fan_off(true) updates BOTH BIOS and switch_reg.
+        let ec = MockEc::new([0u8; 256]);
+        let bios = MockBios::new("8BCD", 55, (20, 20));
+        let plat = Platform::from_config_and_interfaces(
+            "8BCD",
+            &AppConfig::default(),
+            Some(bios.clone()),
+            Some(ec.clone()),
+            None,
+        );
+        plat.set_fan_off(true).unwrap();
+        assert_eq!(*bios.fan_levels.lock().unwrap(), (0, 0));
+        assert!(plat.get_fan_off().unwrap());
+        plat.set_fan_off(false).unwrap();
+        assert!(!plat.get_fan_off().unwrap());
+
+        // BIOS-only host (ec = None): both set_fan_off(true) and set_fan_off(false) succeed cleanly.
+        let bios_only = MockBios::new("8BCD", 55, (20, 20));
+        let plat_bios_only = Platform::from_config_and_interfaces(
+            "8BCD",
+            &AppConfig::default(),
+            Some(bios_only.clone()),
+            None,
+            None,
+        );
+        plat_bios_only.set_fan_off(true).unwrap();
+        assert_eq!(*bios_only.fan_levels.lock().unwrap(), (0, 0));
+        plat_bios_only.set_fan_off(false).unwrap();
+        assert_eq!(*bios_only.fan_levels.lock().unwrap(), (u8::MAX, u8::MAX));
     }
 
     #[test]

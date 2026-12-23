@@ -1,3 +1,4 @@
+pub(crate) mod com;
 pub mod display;
 pub mod single_instance;
 pub mod task_scheduler;
@@ -11,8 +12,9 @@ pub use single_instance::{
     RebootOnceLock, SingleInstanceLock, LOCK_NAME_CLI, LOCK_NAME_GUI, LOCK_NAME_MUX,
 };
 pub use task_scheduler::{
-    build_task_xml, parse_task_enabled_from_xml, task_args, task_has_logon_trigger, task_name,
-    CommandOutput, SchtasksRunner, TaskDefinitionSpec, Win32SchtasksRunner, Win32TaskScheduler,
+    build_task_xml, parse_task_enabled_from_xml, resolve_task_command, task_args,
+    task_has_logon_trigger, task_name, CommandOutput, SchtasksRunner, TaskDefinitionSpec,
+    Win32SchtasksRunner, Win32TaskScheduler,
 };
 pub use wmi_event::{
     escape_wmi_path_string, format_binding_references_query, format_consumer_relpath,

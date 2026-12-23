@@ -32,3 +32,8 @@ slint = "1.18"
 slint-build = "1.18"
 tray-icon = "0.26"
 muda = "0.21"
+
+[profile.release]
+# Keep arithmetic overflow traps enabled in production hardware/EC/BIOS math
+# and keep default `panic = "unwind"` so crash-log hooks can flush diagnostics.
+overflow-checks = true

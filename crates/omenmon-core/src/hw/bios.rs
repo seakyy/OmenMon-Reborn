@@ -2,20 +2,17 @@ use crate::error::{BiosError, BiosResult};
 use crate::hw::bios_types::*;
 use crate::hw::traits::{BiosClient, Clock, SystemClock};
 use crate::hw::wmi_info::WmiInfo;
+use crate::os::com::{ensure_thread_com_mta, set_wmi_proxy_blanket};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use windows::core::{Interface, BSTR};
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoSetProxyBlanket, CLSCTX_INPROC_SERVER,
-    COINIT_MULTITHREADED, EOLE_AUTHENTICATION_CAPABILITIES, RPC_C_AUTHN_LEVEL_CALL,
-};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::Ole::{
     SafeArrayAccessData, SafeArrayCreateVector, SafeArrayDestroy, SafeArrayUnaccessData,
 };
-use windows::Win32::System::Rpc::{RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE};
 use windows::Win32::System::Variant::{
-    VariantClear, VariantInit, VARENUM, VARIANT, VT_ARRAY, VT_BSTR, VT_I4, VT_UI1, VT_UI4,
-    VT_UNKNOWN,
+    VariantClear, VariantInit, VARENUM, VARIANT, VT_ARRAY, VT_BSTR, VT_BYREF, VT_I4, VT_UI1,
+    VT_UI4, VT_UNKNOWN,
 };
 use windows::Win32::System::Wmi::{
     IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator, WBEM_FLAG_FORWARD_ONLY,
@@ -49,9 +46,8 @@ static BIOS_LOCK: Mutex<()> = Mutex::new(());
 
 impl WmiBiosTransport {
     pub fn connect() -> BiosResult<Self> {
+        ensure_thread_com_mta();
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-
             let locator: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)
                 .map_err(BiosError::ComInit)?;
 
@@ -61,16 +57,7 @@ impl WmiBiosTransport {
                 .ConnectServer(&namespace, &empty, &empty, &empty, 0, &empty, None)
                 .map_err(|e| BiosError::WmiConnect("root\\wmi".to_string(), e))?;
 
-            let _ = CoSetProxyBlanket(
-                &services,
-                RPC_C_AUTHN_WINNT,
-                RPC_C_AUTHZ_NONE,
-                None,
-                RPC_C_AUTHN_LEVEL_CALL,
-                windows::Win32::System::Com::RPC_C_IMP_LEVEL_IMPERSONATE,
-                None,
-                EOLE_AUTHENTICATION_CAPABILITIES(0),
-            );
+            let _ = set_wmi_proxy_blanket(&services);
 
             let path_str = query_hpqbintm_instance_path(&services)
                 .unwrap_or_else(|| FALLBACK_HPQBINTM_PATH.to_string());
@@ -96,6 +83,7 @@ unsafe fn query_hpqbintm_instance_path(services: &IWbemServices) -> Option<Strin
                 None,
             )
             .ok()?;
+        let _ = set_wmi_proxy_blanket(&enumerator);
 
         let mut objs = [None; 1];
         let mut count = 0;
@@ -146,6 +134,7 @@ impl BiosTransport for WmiBiosTransport {
     ) -> BiosResult<(i32, Vec<u8>)> {
         // NOTE: BIOS_LOCK is acquired by `BiosSession::transport_send` (std Mutex is
         // non-reentrant, so the transport itself must NOT lock).
+        ensure_thread_com_mta();
         unsafe {
             let class_name = BSTR::from("hpqBIntM");
             let mut class_obj: Option<IWbemClassObject> = None;
@@ -819,6 +808,10 @@ impl BiosSession {
         self.get_system_data()
     }
 
+    /// Queries HP BIOS overclock capability flags (`BiosCmd::Default`, `0x35`, byte 2).
+    ///
+    /// Matches upstream C# `Hardware/BiosCtl.cs::HasOverclock()` (`0x00` = none, `0x01` = BIOS
+    /// undervolt/OC capability, `0x03` observed on unlocked OMEN boards).
     pub fn has_overclock(&self) -> BiosResult<u8> {
         if self.is_transcend_14() {
             return Ok(0x00);
@@ -843,16 +836,13 @@ impl BiosSession {
         Ok(data.get(2).copied().unwrap_or(0))
     }
 
+    /// Queries HP BIOS undervolt capability flags (`BiosCmd::Default`, `0x35`, byte 2).
+    ///
+    /// Intentionally issues the same `(BiosCmd::Default, 0x35, [0,0,0,0], 128)` query and
+    /// returns `data[2]` as `has_overclock()`, matching upstream C# `Hardware/BiosCtl.cs`
+    /// (`HasUndervoltBios` and `HasOverclock` both read byte 2 of command `0x35`).
     pub fn has_undervolt_bios(&self) -> BiosResult<u8> {
-        if self.is_transcend_14() {
-            return Ok(0x00);
-        }
-        let (rc, data) = self.send(BiosCmd::Default, 0x35, Some(&[0, 0, 0, 0]), 128)?;
-        self.check(rc, false)?;
-        if rc != 0 {
-            return Ok(0x00);
-        }
-        Ok(data.get(2).copied().unwrap_or(0))
+        self.has_overclock()
     }
 
     pub fn set_idle(&self, on: bool) -> BiosResult<()> {
@@ -1083,20 +1073,26 @@ unsafe fn create_object_variant(obj: &IWbemClassObject) -> BiosResult<VARIANT> {
 }
 
 unsafe fn create_byte_array_variant(bytes: &[u8]) -> BiosResult<VARIANT> {
+    let len = u32::try_from(bytes.len()).map_err(|_| BiosError::ClientException)?;
     unsafe {
-        let psa = SafeArrayCreateVector(VT_UI1, 0, bytes.len() as u32);
+        let psa = SafeArrayCreateVector(VT_UI1, 0, len);
         if psa.is_null() {
             return Err(BiosError::ClientException);
         }
 
-        let mut p_data: *mut std::ffi::c_void = std::ptr::null_mut();
-        if SafeArrayAccessData(psa, &mut p_data).is_err() {
-            let _ = SafeArrayDestroy(psa);
-            return Err(BiosError::ClientException);
-        }
+        if !bytes.is_empty() {
+            let mut p_data: *mut std::ffi::c_void = std::ptr::null_mut();
+            if SafeArrayAccessData(psa, &mut p_data).is_err() || p_data.is_null() {
+                if !p_data.is_null() {
+                    let _ = SafeArrayUnaccessData(psa);
+                }
+                let _ = SafeArrayDestroy(psa);
+                return Err(BiosError::ClientException);
+            }
 
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), p_data as *mut u8, bytes.len());
-        let _ = SafeArrayUnaccessData(psa);
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p_data as *mut u8, bytes.len());
+            let _ = SafeArrayUnaccessData(psa);
+        }
 
         let mut var = VariantInit();
         let anon = &mut *var.Anonymous.Anonymous;
@@ -1134,23 +1130,26 @@ unsafe fn get_object_from_variant(var: &VARIANT) -> Option<IWbemClassObject> {
 unsafe fn get_bytes_from_variant(var: &VARIANT) -> Vec<u8> {
     unsafe {
         let raw = &*var.Anonymous.Anonymous;
-        if (raw.vt.0 & VT_ARRAY.0) != 0 {
-            let psa = raw.Anonymous.parray;
-            if !psa.is_null() {
-                let mut p_data: *mut std::ffi::c_void = std::ptr::null_mut();
-                if SafeArrayAccessData(psa, &mut p_data).is_ok() {
-                    let bound = (*psa).rgsabound[0];
-                    let count = bound.cElements as usize;
-                    if count == 0 || p_data.is_null() {
-                        let _ = SafeArrayUnaccessData(psa);
-                        return Vec::new();
-                    }
-                    let slice = std::slice::from_raw_parts(p_data as *const u8, count);
-                    let result = slice.to_vec();
-                    let _ = SafeArrayUnaccessData(psa);
-                    return result;
-                }
-            }
+        // Require a non-BYREF 1-D byte SafeArray (`VT_ARRAY | VT_UI1`).
+        let expected_vt = VARENUM(VT_ARRAY.0 | VT_UI1.0);
+        if (raw.vt.0 & VT_BYREF.0) != 0 || raw.vt != expected_vt {
+            return Vec::new();
+        }
+        let psa = raw.Anonymous.parray;
+        if psa.is_null() || (*psa).cDims != 1 || (*psa).cbElements != 1 {
+            return Vec::new();
+        }
+        let mut p_data: *mut std::ffi::c_void = std::ptr::null_mut();
+        if SafeArrayAccessData(psa, &mut p_data).is_ok() {
+            let bound = (*psa).rgsabound[0];
+            let count = bound.cElements as usize;
+            let result = if count == 0 || p_data.is_null() {
+                Vec::new()
+            } else {
+                std::slice::from_raw_parts(p_data as *const u8, count).to_vec()
+            };
+            let _ = SafeArrayUnaccessData(psa);
+            return result;
         }
         Vec::new()
     }
@@ -1557,5 +1556,43 @@ mod tests {
         assert_eq!(session.has_overclock().unwrap(), 0);
         assert_eq!(session.has_memory_overclock().unwrap(), 0);
         assert_eq!(session.has_undervolt_bios().unwrap(), 0);
+    }
+
+    #[test]
+    fn test_get_bytes_from_variant_validates_vt_ui1_dims_and_rejects_non_byte_arrays() {
+        unsafe {
+            // Valid VT_ARRAY | VT_UI1 roundtrip
+            let valid = VariantGuard::new(
+                create_byte_array_variant(&[0x53, 0x45, 0x43, 0x55]).expect("create byte array"),
+            );
+            assert_eq!(
+                get_bytes_from_variant(valid.as_ref()),
+                vec![0x53, 0x45, 0x43, 0x55]
+            );
+
+            // Empty byte array
+            let empty = VariantGuard::new(create_byte_array_variant(&[]).expect("empty array"));
+            assert!(get_bytes_from_variant(empty.as_ref()).is_empty());
+
+            // Non-VT_UI1 SafeArray (VT_ARRAY | VT_I4) must be rejected safely
+            let psa_i4 = SafeArrayCreateVector(VT_I4, 0, 4);
+            assert!(!psa_i4.is_null());
+            let mut i4_var = VariantInit();
+            {
+                let anon = &mut *i4_var.Anonymous.Anonymous;
+                anon.vt = VARENUM(VT_ARRAY.0 | VT_I4.0);
+                anon.Anonymous.parray = psa_i4;
+            }
+            let i4_guard = VariantGuard::new(i4_var);
+            assert!(get_bytes_from_variant(i4_guard.as_ref()).is_empty());
+
+            // VT_BYREF variant must be rejected safely
+            let mut byref_var = VariantInit();
+            {
+                let anon = &mut *byref_var.Anonymous.Anonymous;
+                anon.vt = VARENUM(VT_ARRAY.0 | VT_UI1.0 | VT_BYREF.0);
+            }
+            assert!(get_bytes_from_variant(&byref_var).is_empty());
+        }
     }
 }

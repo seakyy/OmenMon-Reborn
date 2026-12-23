@@ -16,8 +16,8 @@ use windows::Win32::Storage::FileSystem::{
     WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_OUTBOUND,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
-    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows::Win32::System::Threading::{
     CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
@@ -27,8 +27,13 @@ use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 /// Default Win32 named pipe path for fan RPM telemetry (matches C# `FanDataPipeServer.cs` / DeltaT / HWiNFO).
 pub const PIPE_NAME: &str = r"\\.\pipe\OmenMon_FanData";
 
+/// Maximum concurrent telemetry pipe clients allowed (caps local client exhaustion).
+pub const MAX_PIPE_CLIENTS: usize = 16;
+
 const PIPE_OUT_BUFFER_SIZE: u32 = 4096;
 const DEFAULT_WRITE_TIMEOUT_MS: u32 = 50;
+const INITIAL_RETRY_BACKOFF_MS: u32 = 50;
+const MAX_RETRY_BACKOFF_MS: u32 = 500;
 
 /// Structured telemetry snapshot retained for internal/JSON consumers.
 #[derive(Debug, Clone, Serialize)]
@@ -79,8 +84,13 @@ impl Drop for ClientPipe {
     }
 }
 
+struct ClientEntry {
+    id: u64,
+    io: Mutex<ClientPipe>,
+}
+
 struct BroadcastState {
-    clients: Vec<ClientPipe>,
+    clients: Vec<Arc<ClientEntry>>,
     latest_line: Option<String>,
     latest_snapshot: Option<(u32, u32)>,
 }
@@ -280,18 +290,31 @@ impl FanDataPipeServer {
         let bytes = line.as_bytes();
         let timeout_ms = self.write_timeout_ms;
 
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.latest_snapshot = Some((cpu, gpu));
-        state.latest_line = Some(line.clone());
+        // Snapshot client handles under a brief lock; perform all overlapped I/O outside `state`.
+        let clients = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.latest_snapshot = Some((cpu, gpu));
+            state.latest_line = Some(line.clone());
+            state.clients.clone()
+        };
 
-        state.clients.retain(|client| {
-            write_pipe_overlapped(
+        let mut dead_ids = Vec::new();
+        for entry in clients {
+            let client = entry.io.lock().unwrap_or_else(|e| e.into_inner());
+            if !write_pipe_overlapped(
                 client.pipe.raw(),
                 client.write_event.raw(),
                 bytes,
                 timeout_ms,
-            )
-        });
+            ) {
+                dead_ids.push(entry.id);
+            }
+        }
+
+        if !dead_ids.is_empty() {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.clients.retain(|c| !dead_ids.contains(&c.id));
+        }
     }
 
     /// Convenience wrapper publishing CPU/GPU RPM from a [`FanTelemetry`] struct.
@@ -341,18 +364,36 @@ fn accept_loop(
     write_timeout_ms: u32,
 ) {
     let mut pending_pipe = Some(first_pipe);
+    let mut next_client_id: u64 = 1;
+    let mut backoff_ms: u32 = INITIAL_RETRY_BACKOFF_MS;
 
     while running.load(Ordering::SeqCst) {
+        if pending_pipe.is_none() {
+            let current_clients = state.lock().unwrap_or_else(|e| e.into_inner()).clients.len();
+            if current_clients >= MAX_PIPE_CLIENTS {
+                let wait = unsafe { WaitForSingleObject(stop_event, backoff_ms) };
+                if wait == WAIT_OBJECT_0 {
+                    break;
+                }
+                backoff_ms = backoff_ms.saturating_mul(2).min(MAX_RETRY_BACKOFF_MS);
+                continue;
+            }
+        }
+
         let pipe = match pending_pipe.take() {
             Some(p) => p,
             None => match create_outbound_overlapped_pipe(pipe_name) {
-                Ok(p) => p,
+                Ok(p) => {
+                    backoff_ms = INITIAL_RETRY_BACKOFF_MS;
+                    p
+                }
                 Err(e) => {
                     warn!("CreateNamedPipeW({}) failed: {}", pipe_name, e);
-                    let wait = unsafe { WaitForSingleObject(stop_event, 50) };
+                    let wait = unsafe { WaitForSingleObject(stop_event, backoff_ms) };
                     if wait == WAIT_OBJECT_0 {
                         break;
                     }
+                    backoff_ms = backoff_ms.saturating_mul(2).min(MAX_RETRY_BACKOFF_MS);
                     continue;
                 }
             },
@@ -410,32 +451,50 @@ fn accept_loop(
             continue;
         };
 
-        // Atomically deliver the latest cached snapshot (if any) and register client under the
-        // same lock as `publish()` so no frame is ever missed or duplicated out of order.
-        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-        if !running.load(Ordering::SeqCst) {
-            unsafe {
-                let _ = DisconnectNamedPipe(pipe.raw());
-            }
-            break;
-        }
+        let client_id = next_client_id;
+        next_client_id = next_client_id.wrapping_add(1).max(1);
+        let entry = Arc::new(ClientEntry {
+            id: client_id,
+            io: Mutex::new(ClientPipe { pipe, write_event }),
+        });
 
-        let snapshot_ok = match guard.latest_line {
-            Some(ref line) => write_pipe_overlapped(
-                pipe.raw(),
-                write_event.raw(),
-                line.as_bytes(),
-                write_timeout_ms,
-            ),
-            None => true,
+        // Lock the brand-new client's I/O mutex BEFORE registering it in `state` so any
+        // concurrent `publish()` waits on this client's initial snapshot without ever holding
+        // `state` across overlapped I/O. Lock ordering is always `entry.io -> state` here and
+        // never `state -> entry.io` anywhere.
+        let initial_write_ok = {
+            let client_guard = entry.io.lock().unwrap_or_else(|e| e.into_inner());
+
+            let registered_line = {
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                if !running.load(Ordering::SeqCst) || guard.clients.len() >= MAX_PIPE_CLIENTS {
+                    None
+                } else {
+                    guard.clients.push(Arc::clone(&entry));
+                    Some(guard.latest_line.clone())
+                }
+            };
+
+            match registered_line {
+                None => {
+                    // Server stopped or cap reached — dropping `entry` disconnects & closes handle.
+                    false
+                }
+                Some(None) => true,
+                Some(Some(line)) => write_pipe_overlapped(
+                    client_guard.pipe.raw(),
+                    client_guard.write_event.raw(),
+                    line.as_bytes(),
+                    write_timeout_ms,
+                ),
+            }
         };
 
-        if snapshot_ok {
-            guard.clients.push(ClientPipe { pipe, write_event });
+        if !initial_write_ok {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.clients.retain(|c| c.id != client_id);
         } else {
-            unsafe {
-                let _ = DisconnectNamedPipe(pipe.raw());
-            }
+            backoff_ms = INITIAL_RETRY_BACKOFF_MS;
         }
     }
 }
@@ -468,8 +527,8 @@ fn create_outbound_overlapped_pipe(pipe_name: &str) -> Result<OwnedHandle> {
         CreateNamedPipeW(
             PCWSTR(wide.as_ptr()),
             open_mode,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-            PIPE_UNLIMITED_INSTANCES,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            MAX_PIPE_CLIENTS as u32,
             PIPE_OUT_BUFFER_SIZE,
             0,
             0,
@@ -733,5 +792,40 @@ mod tests {
         server.publish(3000, 3000);
         assert!(!server.is_running());
         assert_eq!(server.latest_snapshot(), None);
+    }
+
+    #[test]
+    fn test_client_cap_enforced_at_max_pipe_clients() {
+        let pipe = unique_test_pipe();
+        let server = FanDataPipeServer::start_with_pipe_name(&pipe).expect("Start");
+
+        let mut clients = Vec::with_capacity(MAX_PIPE_CLIENTS);
+        for _ in 0..MAX_PIPE_CLIENTS {
+            clients.push(connect_reader(&pipe));
+        }
+        wait_for_clients(&server, MAX_PIPE_CLIENTS);
+
+        // Additional client beyond MAX_PIPE_CLIENTS must fail to open (no pipe instance created).
+        let extra = OpenOptions::new().read(true).open(&pipe);
+        assert!(
+            extra.is_err(),
+            "Connecting beyond MAX_PIPE_CLIENTS ({MAX_PIPE_CLIENTS}) must be rejected"
+        );
+        assert_eq!(server.client_count(), MAX_PIPE_CLIENTS);
+
+        // Disconnect one client, publish to prune it, and verify a new client can connect again.
+        clients.pop();
+        thread::sleep(Duration::from_millis(20));
+        server.publish(2500, 2400);
+        for c in &mut clients {
+            assert_eq!(read_line(c), "{\"cpu\":2500,\"gpu\":2400}\n");
+        }
+        assert_eq!(server.client_count(), MAX_PIPE_CLIENTS - 1);
+
+        let mut replacement = connect_reader(&pipe);
+        assert_eq!(read_line(&mut replacement), "{\"cpu\":2500,\"gpu\":2400}\n");
+        wait_for_clients(&server, MAX_PIPE_CLIENTS);
+
+        server.stop();
     }
 }

@@ -20,7 +20,9 @@ use windows::Win32::Security::{
     LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION,
     TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 use windows::Win32::System::Power::{
     SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
 };
@@ -31,7 +33,8 @@ use windows::Win32::System::Shutdown::{
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::{
-    SendMessageTimeoutW, HWND_BROADCAST, SC_MONITORPOWER, SMTO_ABORTIFHUNG, WM_SYSCOMMAND,
+    GetDesktopWindow, GetForegroundWindow, SendMessageTimeoutW, SC_MONITORPOWER, SMTO_ABORTIFHUNG,
+    WM_SYSCOMMAND,
 };
 
 const MONITOR_POWER_OFF: isize = 2;
@@ -281,9 +284,17 @@ impl DisplayController for Win32DisplayController {
         }
 
         unsafe {
+            // Avoid HWND_BROADCAST (which wakes/blocks unrelated top-level windows);
+            // target the active foreground window or desktop window per Win32 guidance.
+            let fg = GetForegroundWindow();
+            let target_hwnd = if !fg.0.is_null() {
+                fg
+            } else {
+                GetDesktopWindow()
+            };
             let mut _result = 0usize;
             let _ = SendMessageTimeoutW(
-                HWND_BROADCAST,
+                target_hwnd,
                 WM_SYSCOMMAND,
                 WPARAM(SC_MONITORPOWER as usize),
                 LPARAM(MONITOR_POWER_OFF),
@@ -387,9 +398,10 @@ type WcsSetCalibrationManagementStateFn = unsafe extern "system" fn(i32) -> i32;
 /// matching C# `External/ColorMgmt.cs` + `Library/Os.cs::ReloadColorSettings`.
 pub fn reload_color_settings() -> Result<()> {
     unsafe {
-        let module = LoadLibraryW(w!("mscms.dll")).map_err(|e| {
-            OmenError::Platform(format!("Failed to load mscms.dll for color reload: {}", e))
-        })?;
+        let module = LoadLibraryExW(w!("mscms.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+            .map_err(|e| {
+                OmenError::Platform(format!("Failed to load mscms.dll for color reload: {}", e))
+            })?;
         let _lib_guard = LibraryGuard(module);
 
         let sym = GetProcAddress(module, s!("WcsSetCalibrationManagementState")).ok_or_else(
