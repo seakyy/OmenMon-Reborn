@@ -71,7 +71,7 @@ impl ProcessRunner {
         let known_subcommands = [
             "bios", "-bios", "ec", "-ec", "ecmon", "-ecmon", "fan", "-fan", "probe", "-probe",
             "diag", "-diag", "gui", "-gui", "prog", "-prog", "task", "-task", "cal", "-cal",
-            "run", "-run", "batcare", "-batcare",
+            "run", "-run", "batcare", "-batcare", "man", "-man",
         ];
         if args.len() == 2
             && known_subcommands.contains(&first.as_str())
@@ -106,6 +106,21 @@ impl ProcessRunner {
             return Ok(());
         }
 
+        // 3b. Read-only embedded reference manual (`man` / `-Man`) — never opens hardware.
+        // Reject any unexpected `-Flag` that could chain another legacy verb (e.g. `-Ec`, `-Bios`).
+        if matches!(first.as_str(), "man" | "-man") {
+            let allowed_man_flags = [
+                "-h", "--help", "-j", "--json", "-v", "--verbose", "--list", "--search", "--all",
+            ];
+            for arg in &args[1..] {
+                let al = arg.to_ascii_lowercase();
+                if al.starts_with('-') && !allowed_man_flags.contains(&al.as_str()) {
+                    return Err(format!("Blocked unexpected flag '{}' on {}", arg, args[0]));
+                }
+            }
+            return Ok(());
+        }
+
         // 4. Safe read-only list/query or expected-error pre-hardware validation arguments
         if args == ["--bogus-flag"]
             || args == ["-BogusVerb"]
@@ -114,6 +129,10 @@ impl ProcessRunner {
             || args == ["bios", "--fanlevel", "35,abc"]
             || args == ["bios", "--fanmode", "nonexistent"]
             || args == ["bios", "--color", "FF0000:00FF00"]
+            || args == ["bios", "--anim", "日本"]
+            || args == ["bios", "--fantable", "日本"]
+            || args == ["bios", "--fantable", "256,10,50"]
+            || args == ["bios", "--fantable", "60,60,50"]
             || args == ["ec", "0x100"]
             || args == ["ec", "999999"]
             || args == ["ec", "0xFF", "--word"]
@@ -121,7 +140,11 @@ impl ProcessRunner {
             || args == ["ec", "0x57=1=2"]
             || args == ["ecmon", "--interval", "notanumber"]
             || args == ["ecmon", "--interval", "0"]
+            || args == ["ecmon", "--timeout", "18446744073709551615"]
             || args == ["fan", "--max", "notabool"]
+            || args == ["batcare", "80%", "--password", "pw", "--password-stdin"]
+            || args == ["batcare", "80%", "--password-stdin"]
+            || args == ["batcare", "invalid_limit"]
             || args == ["-Run", "InvalidTask"]
             || args == ["run", "InvalidTask"]
             || args == ["-Prog"]

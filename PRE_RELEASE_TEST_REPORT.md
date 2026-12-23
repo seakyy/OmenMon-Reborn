@@ -1,7 +1,7 @@
 # OmenMon Reborn v2.0.0 — Pre-Release Hardware Test Report
 
-> **v2.0.0 FINAL RELEASE STATUS: ALL 15 PRE-RELEASE DEFECTS (`BUG-01`–`BUG-15`) FIXED & VERIFIED.**
-> The original M1/M2 pre-release hardware audit (2026-11-14) catalogued 15 defects below. All 15 defects — including both release blockers (`BUG-07` and `BUG-11`) — have been resolved across Milestones M3–M6 and Post-M6 hardening, and are locked under automated unit + 5-tier E2E regression tests with **0 clippy warnings**.
+> **v2.0.0 FINAL RELEASE STATUS: ALL 15 PRE-RELEASE DEFECTS (`BUG-01`–`BUG-15`) FIXED, ENTERPRISE-HARDENED & VERIFIED.**
+> The original M1/M2 pre-release hardware audit (2026-11-14) catalogued 15 defects below. All 15 defects — including both release blockers (`BUG-07` and `BUG-11`) — plus enterprise security/lifecycle hardening, simplified Aurora UX, and offline Linux `man`-style documentation (`docs/MANUAL.md`, `omenmon man`, GUI `Help & Manual`) have been implemented and verified under **503 passing automated tests** (0 failed, 3 live-hardware ignored) and **0 clippy warnings**.
 
 ## v2.0.0 Final Resolution Matrix (`BUG-01` – `BUG-15`)
 
@@ -18,10 +18,20 @@
 | **BUG-09** | Medium | **FIXED & VERIFIED** | `omenmon-cli` (`src/commands/bios.rs`, `src/commands/fan.rs`): Explicit validation errors returned before hardware open for malformed `--fanlevel` (`35,abc`), incomplete `--color` (`FF0000:00FF00`), and out-of-range levels (`> 54/55`). | `omenmon-cli` (`bios.rs` / `fan.rs` unit tests), `omenmon-e2e` (`t5_016`) |
 | **BUG-10** | Low | **FIXED & VERIFIED** | `omenmon-cli` (`src/error.rs`, `src/commands/*.rs`): Typed `CliError` maps exact C# v1.6.2 non-zero exit codes (`1` BIOS, `2` EC/Usage, `3` Config/IO, `4` Task) on every validation and execution failure. | `omenmon-cli` (`test_exit_codes_match_csharp_v162`), `omenmon-e2e` (`t2_051`, `t5_016`) |
 | **BUG-11** | **High (Blocker)** | **FIXED & VERIFIED** | `omenmon-core` (`os/single_instance.rs`) + `omenmon-gui` (`src/main.rs`): RAII `SingleInstanceGuard` (`Global\OmenMon_GUI_Mutex`) retries IPC and unconditionally returns without launching a second GUI window if already running. | `omenmon-core` (`single_instance.rs` unit tests), `omenmon-e2e` (`t1_061`, `t2_062`) |
-| **BUG-12** | Medium | **FIXED & VERIFIED** | `omenmon-gui` (`src/ipc.rs`) + `omenmon-cli` (`src/commands/gui.rs`): Persistent overlapped duplex named pipe (`FlushFileBuffers` + `DisconnectNamedPipe` across clients, `ERROR_PIPE_CONNECTED` handling) + CLI `WaitNamedPipeW` retry loop. | `omenmon-cli` (`test_gui_ipc_handles_pipe_busy_with_wait_retry`), `omenmon-gui` (`test_ipc_server_real_named_pipe_roundtrip_and_clean_stop`), `omenmon-e2e` (`t4_011`, `t5_011`) |
-| **BUG-13** | Medium | **FIXED & VERIFIED** | `omenmon-gui` (`src/actor.rs`): Moved 100% of WMI/BIOS/EC/Pipe polling and commands onto a dedicated COM-MTA `HardwareActor` pushing immutable `MonitorSnapshot`s to the STA UI thread via `slint::invoke_from_event_loop`. | `omenmon-gui` (`actor.rs` headless test suite), `omenmon-e2e` (`t5_006`, `t5_018`, `t5_019`) |
+| **BUG-12** | Medium | **FIXED & VERIFIED** | `omenmon-gui` (`src/ipc.rs`) + `omenmon-cli` (`src/commands/gui.rs`): Hardened overlapped duplex named pipe (`PIPE_REJECT_REMOTE_CLIENTS`, deadlock-free bounded I/O removing blocking `FlushFileBuffers`, `DisconnectNamedPipe` across clients) + CLI Win32 `CreateFileW` (`SECURITY_SQOS_PRESENT \| SECURITY_ANONYMOUS`) & `WaitNamedPipeW` retry loop. | `omenmon-cli` (`test_gui_ipc_handles_pipe_busy_with_wait_retry`, `test_gui_ipc_times_out_on_stalled_server_and_rejects_oversized_reply`), `omenmon-gui` (`test_ipc_non_reading_client_never_deadlocks_server_or_stop`), `omenmon-e2e` (`t4_011`, `t5_011`, `t5_021`) |
+| **BUG-13** | Medium | **FIXED & VERIFIED** | `omenmon-gui` (`src/actor.rs`): Moved 100% of WMI/BIOS/EC/Pipe polling and commands onto a dedicated COM-MTA `HardwareActor` pushing immutable `MonitorSnapshot`s to the STA UI thread via `slint::invoke_from_event_loop`. | `omenmon-gui` (`actor.rs` headless test suite), `omenmon-e2e` (`t5_006`, `t5_018`, `t5_019`, `t5_023`) |
 | **BUG-14** | Low | **FIXED & VERIFIED** | `omenmon-gui` (`src/win32_ui.rs`, `src/main.rs`): Removed global title-based `FindWindowW` lookup; resolves and caches the current-thread top-level `HWND` via `EnumThreadWindows(GetCurrentThreadId())`. | `omenmon-gui` (`win32_ui.rs` & build verification) |
-| **BUG-15** | Low | **FIXED & VERIFIED** | `omenmon-gui` (`src/ipc.rs`): Rejects unknown/malformed IPC payloads with `ERR:<reason>\n` instead of `OK\n`; supports `key` (`IpcCommand::OmenKey`) alongside all 7 control verbs. | `omenmon-gui` (`test_ipc_command_parsing`), `omenmon-e2e` (`t4_011`, `t5_011`, `t5_017`) |
+| **BUG-15** | Low | **FIXED & VERIFIED** | `omenmon-gui` (`src/ipc.rs`): Rejects unknown/malformed IPC payloads with single-line sanitized `ERR:<reason>\n` (preventing CRLF response splitting) and oversized `>512B` frames with `ERR:command too long\n`; supports `key` (`IpcCommand::OmenKey`) alongside all 7 control verbs. | `omenmon-gui` (`test_ipc_command_parsing`), `omenmon-e2e` (`t4_011`, `t5_011`, `t5_017`, `t5_021`) |
+
+### Enterprise Hardening & Final Release Gate Verification (`v2.0.0`)
+
+| Verification Target | Passed | Failed | Ignored | Key Coverage |
+|---|---:|---:|---:|---|
+| `omenmon-core` (unit) | **183** | 0 | 3 | COM MTA & `SAFEARRAY` hardening, `MAX_PIPE_CLIENTS = 16`, `OmenMon-crash-*.log` rotation, volatile `RebootOnceLock`, `SingleFan` AutoCal, `EcRetryLimit = 1`, `8000` RPM cap, 18-topic `manual.rs` |
+| `omenmon-cli` (unit) | **80** | 0 | 0 | `man`/`-Man`, `batcare --password-stdin`, `bios --fantable` ceiling, `baseboard` redaction, `CTRL_LOGOFF/SHUTDOWN_EVENT`, `ecmon` overflow/history caps, trusted sibling GUI lookup |
+| `omenmon-gui` (`lib` + `bin` unit) | **30** | 0 | 0 | Deadlock-free `IpcServer`, `WM_QUERYENDSESSION`/`WM_ENDSESSION` + crash hook + rotating log, freeze-board level-54 release, `ResetSafeDefaults`, UTF-8 tray tooltips, 7-tab + 880px software render |
+| `omenmon-e2e` (`lib` + Tiers 1–5) | **210** | 0 | 0 | Feature contracts (75), boundaries (75), pairwise (16), stress scenarios (15), adversarial & manual parity (`t5_001`–`t5_028`, 28 tests) |
+| **Workspace Total** | **503** | **0** | **3** | **Clippy (`--all-targets -- -D warnings`): 0 warnings** |
 
 ---
 

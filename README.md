@@ -12,60 +12,52 @@
   <a href="https://buymeacoffee.com/seakyy"><img src="https://img.shields.io/badge/Buy%20me%20a%20coffee-seakyy-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black" alt="Buy Me a Coffee"></a>
 </p>
 
-> **Welcome to OmenMon-Reborn** — an active fork by **[seakyy](https://github.com/seakyy)**, last updated May 2026.  
+> **Welcome to OmenMon-Reborn v2.0.0 (Native Rust)** — an active rewrite and continuation by **[seakyy](https://github.com/seakyy)**, updated December 2026.  
 > The original OmenMon hardcoded the EC hardware layout for 2023 devices, causing severe issues (fans stuck at 100%, wrong temperatures) on newer and older HP Omen and Victus laptops.  
 >
-> **OmenMon-Reborn** fixes this with a dynamic, XML-driven model database and a safe **Heuristic Auto-Detector**. If your laptop is unknown, it scans the hardware read-only and configures itself — no coding required.
+> **OmenMon-Reborn v2.0.0** is a pure-Rust Windows x64 rewrite (`omenmon.exe` + `omenmon-gui.exe`) with zero `.NET Framework` dependency, zero outbound telemetry, a 69-model XML database, read-only **Heuristic Auto-Detector**, enterprise security & lifecycle hardening, a simplified Aurora Slint desktop GUI, and an embedded Linux `man`-style reference manual.
 
-## What's new in Reborn?
+## What's New in Reborn v2.0.0?
 
 | Feature | Description |
 |---------|-------------|
-| **Self-Healing** | Unknown HP laptop? The Smart Fallback reads your EC registers safely and writes a working profile to `OmenMon.xml`. |
-| **Fan Bug Fixed** | Ghost sensors TNT2–TNT5 that forced fans to 100% are now disabled by default for fan curves (still visible in the GUI). |
-| **Auto-Calibration Wizard** | Click **"Auto-Calibrate & Diagnose..."** in the tray menu. OmenMon runs a guided 4-step fan stress sweep, scans the EC for fan-tachometer registers (16-bit LE, period-encoded, or direct-multiplier), applies the discovered layout to the live session, and copies a Markdown report to the clipboard for upstream contribution. The override survives a restart via a sidecar XML. |
-| **`-Probe` CLI verb** | `OmenMon.exe -Probe` generates a full WMI + BIOS + EC snapshot as Markdown — ideal for bug reports. |
-| **Fan Curve Editor** | A tray menu item (**Fan → Fan Curve Editor...**) for editing multi-point fan curves on a graph, instead of writing `<FanProgram>` entries into `OmenMon.xml` by hand. |
+| **Pure Native Rust Workspace** | 4-crate Cargo workspace (`omenmon-core`, `omenmon-cli`, `omenmon-gui`, `omenmon-e2e`) producing native Windows x64 binaries with embedded `LpcACPIEC.bin`, `IoMon.ttf`, icons, `OmenMon.xml`, and `docs/MANUAL.md` fallbacks. |
+| **Simplified Aurora Desktop GUI** | Slint dark UI (`omenmon-gui.exe`) with a grouped `CONTROL` / `SYSTEM` sidebar, `Advanced Mode` gate for the 16×16 EC Register Inspector, plain-language labels, global dismissible warning banner, 1-click fan curve templates (`Quiet` / `Balanced` / `Performance` / `Reset`), `Reset to Safe Defaults` (preserving all 69 models), and dynamic `IoMon.ttf` tray icon. |
+| **Single-Source Linux `man`-Style Docs** | Canonical `docs/MANUAL.md` compiled directly into both binaries — browse 18 categorized topics offline via `omenmon man [topic]` (`--list`, `--search`, `--all`, `--json`) or the in-app **Help & Manual** tab (`F1`) with live search and 1-click copyable examples. |
+| **Enterprise Security & Lifecycle Hardening** | Named-pipe hardening (`PIPE_REJECT_REMOTE_CLIENTS`, `SECURITY_SQOS_PRESENT \| SECURITY_ANONYMOUS`, `MAX_PIPE_CLIENTS = 16`, lock-free overlapped writes, deadlock-free `IpcServer`), global crash hook (`OmenMon-crash-*.log`, 10-file rotation, PII path redaction), rotating GUI file log, hidden top-level `WM_POWERBROADCAST` / `WM_QUERYENDSESSION` / `WM_ENDSESSION` + CLI `CTRL_SHUTDOWN_EVENT` graceful fan restoration, hardened `OmenMon.manifest` (`PerMonitorV2`, `longPathAware`, `UTF-8`), `[profile.release] overflow-checks = true`, volatile registry `RebootOnceLock`, trusted DLL/binary path resolution, and strict zero-panic UTF-8 / `SAFEARRAY` / COM MTA hygiene. |
+| **Self-Healing Model DB & Auto-Calibration** | 69 confirmed HP models + 61 `KnownBoards` mappings, read-only `AutoDetector` for unknown laptops, freeze-safe Auto-Calibration sweep (`< 100%` on all 23 `HasMaxFanFreeze` boards), self-healing `OmenMon-AutoCal.xml`, and `TNT2–TNT5` ghost sensors excluded from fan curves by default. |
+| **Chainable CLI + JSON Scripting** | Modern subcommands and legacy C# v1.6.2 chainable `-Verb` syntax (`-Bios`, `-Fan`, `-Ec`, `-EcMon`, `-Prog`, `-Probe`, `-Diag`, `-Cal`, `-BatCare`, `-Task`, `-Run`, `-Gui`, `-Man`), global `--json`, serial redaction by default, `--password-stdin` / `OMENMON_BIOS_PASSWORD` for Battery Care, and exact exit codes (`0`–`4`). |
 
-See [CHANGELOG.md](CHANGELOG.md) for the full release notes, [ARCHITECTURE.md](ARCHITECTURE.md) for design rationale, and [MODIFICATIONS.md](MODIFICATIONS.md) for GPLv3 compliance information.
+See [docs/MANUAL.md](docs/MANUAL.md) for the complete command & safety manual, [get-started.md](get-started.md) for the quick-start guide, [CHANGELOG.md](CHANGELOG.md) for full release notes, [docs/V2_STATUS.md](docs/V2_STATUS.md) for architecture and verification status, and [ARCHITECTURE.md](ARCHITECTURE.md) for design rationale.
 
-## Fan Curve Editor
+## Interactive 2D Fan Curve Editor
 
-OmenMon applies one fan level (0–55) or one thermal mode at a time. If you want the fan to step up gradually as the laptop heats up, you have to write a `<FanProgram>` entry into `OmenMon.xml` yourself. This is a small dialog for doing that with a mouse instead.
+Open the **Fan Curves** tab in `omenmon-gui.exe` to edit multi-point step curves visually without hand-editing XML:
 
-Open it from the tray menu: **Fan → Fan Curve Editor...**
+- Click or drag setpoints directly on the 2D step-curve canvas, or start from **1-click curve templates** (`Quiet`, `Balanced`, `Performance`, or `Reset`).
+- Each temperature threshold configures independent CPU and GPU fan levels, clamped automatically to the board's safe writable ceiling (`55` standard, or `54` across all 23 `HasMaxFanFreeze` boards).
+- Configure base `FanMode`, `GpuPower`, and `Shared Temperature` (for shared heat-pipe designs), and import/export `<OmenMonFanProfile>` XML files via native Windows file dialogs.
+- Curves save atomically to `<exe_dir>/OmenMon.xml` alongside all other settings and remain accessible from both the system tray menu and `omenmon prog`.
 
-- Drag a point on the graph to change the temperature where the fan steps up. Click on empty space to add a point, press `Delete` to remove one, and use the arrow keys to nudge the selected point by 1 °C or 1 level.
-- Each point has its own CPU and GPU level, since the two fans are driven separately.
-- The line is drawn as steps, not a slope, because that is how the embedded controller behaves: the fan holds one level until the next threshold is reached. A dashed line shows the current CPU and GPU temperatures.
-- Ticking **Run preview** applies the curve to the hardware while you edit. Unticking it, or closing the dialog, puts the previous program back.
-- Curves are saved as normal `<FanProgram>` entries, so they also show up in the tray menu and are exported with the rest of your configuration. A profile that is still set as the default, or the last one left, cannot be deleted.
-- On boards where setting the maximum fan level can lock the EC up (listed in `FanArray.HasMaxFanFreeze`), the editor stops one level short and shows a warning.
+### Workspace Layout
 
-For anyone reading the code:
+| Crate | Purpose |
+|-------|---------|
+| `crates/omenmon-core` | Trait-abstracted HAL (`EcIo`, `BiosClient`, `WmiSysInfo`, `DisplayController`, `BatteryCareClient`, `TaskSchedulerBackend`), PawnIO/EC/WMI backends, `FanCurve`/`FanProgramRunner`, `EcDiffScanner`, `PowerPolicy`, `FanDataPipeServer`, XXE-safe XML engine, and embedded `manual` parser. |
+| `crates/omenmon-cli` | Native `omenmon.exe` CLI with modern + legacy chainable verbs, `--json`, `omenmon man`, and injectable HAL tests. |
+| `crates/omenmon-gui` | Native `omenmon-gui.exe` Slint desktop GUI, dedicated COM-MTA `HardwareActor`, hardened `IpcServer`, `IoMon.ttf` tray icon rasterizer, and interactive `Help & Manual` tab. |
+| `crates/omenmon-e2e` | 5-tier opaque-box E2E and adversarial verification suite (feature contracts, boundaries, pairwise integration, multi-feature scenarios, fuzzing, IPC/pipe DoS resilience, and live CLI verification). |
 
-| File | What it does |
-|------|--------------|
-| `Hardware/FanCurve.cs` | The curve maths: lookup, clamping, and converting to and from the level list. Behaves the same as the existing `FanProgram.GetTemperatureLevel`. |
-| `App/Gui/GuiFanCurveCanvas.cs` | Draws the graph and handles mouse and keyboard editing. |
-| `App/Gui/GuiFormFanCurve.cs` | The dialog itself: profiles, preview, live read-out. |
-| `Tests/OmenMon.Tests/FanCurveTests.cs` | Tests for the curve maths, mostly checking that the lookup matches the old code. |
+## Differences from Upstream OmenMon
 
-The dialog only takes `HardwareLock` around the individual start and stop calls, so monitoring keeps running while it is open.
-
-## Differences from upstream OmenMon
-
-Most of these exist because of issues reported for specific laptop models. Reborn is not a rewrite; it is the same program with the hardware tables moved out into XML and a few tools added around them.
-
-| Area | Upstream OmenMon | OmenMon-Reborn |
-|------|------------------|----------------|
-| **Hardware layout** | EC register layout written for the models the authors had. | The layout comes from `OmenMon.xml`, so boards can be added without touching the code. Unknown boards are detected read-only and given a starting profile. |
-| **Fan control** | Fan levels and thermal modes. | The same, plus the fan curve editor described above. |
-| **Ghost sensors** | TNT2–TNT5 could drive the fans to 100 %. | Left out of fan curves by default; still shown in the GUI. |
-| **Diagnostics** | Register inspection by hand. | An auto-calibration wizard that walks through a fan sweep and tries to find the tachometer registers, plus `OmenMon.exe -Probe` for a WMI + BIOS + EC dump to attach to a bug report. |
-| **Telemetry sharing** | None. | Optional named-pipe server (`\\.\pipe\OmenMon_FanData`) with JSON fan RPM, so another program can read the fans without opening a second EC session. |
-| **Performance modes** | Legacy L0–L8 levels. | The OMEN Gaming Hub presets (ECO / Quiet / Default / Performance / Custom), still with the old levels kept for existing configs. |
-| **Model support** | The models the authors had. | Whatever has been reported and tested since. Several boards still need more testing. |
+| Area | Upstream OmenMon (C#) | OmenMon-Reborn v2.0.0 (Rust) |
+|------|-----------------------|-------------------------------|
+| **Runtime & Safety** | .NET Framework 4.8 WinForms with static hardware coupling. | Pure native Rust x64 binaries with RAII teardown guards, `overflow-checks = true`, crash hook + rotating logs, and `WM_ENDSESSION` fan restore. |
+| **Hardware Layout** | Hardcoded EC layout for 2023 models. | 69-model XXE-safe `OmenMon.xml` DB + 61 `KnownBoards` + read-only `AutoDetector` + freeze-safe `Auto-Calibration`. |
+| **Fan Control & UI** | Basic WinForms tray dialog and raw XML curves. | Simplified Aurora Slint GUI with 2D Fan Curve Editor, 1-click curve templates, `Reset to Safe Defaults`, and 23-board `HasMaxFanFreeze` ceiling (`54`). |
+| **Ghost Sensors & Privacy** | TNT2–TNT5 could pin fans at 100%; serials printed verbatim. | TNT2–TNT5 excluded from fan curves by default; baseboard serials and user paths redacted (`[REDACTED]`) by default across `probe`, `diag`, `bios baseboard`, and crash logs. |
+| **Telemetry & IPC** | None / single-process only. | Hardened `\\.\pipe\OmenMon_FanData` JSON stream (`MAX_PIPE_CLIENTS = 16`, `PIPE_REJECT_REMOTE_CLIENTS`) and deadlock-free `\\.\pipe\OmenMon_GUI_IPC`. |
+| **Documentation** | External web pages only. | Offline single-source `docs/MANUAL.md` accessible in both `omenmon man [topic]` and the in-app **Help & Manual** (`F1`) tab. |
 
 ---
 

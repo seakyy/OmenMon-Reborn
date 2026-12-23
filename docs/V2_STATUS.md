@@ -142,14 +142,32 @@ Defined object-safe trait boundaries for 100% deterministic mock testing without
   - Expanded Tier 5 (`tier5_adversarial.rs`) with 8 additional Post-M6 Core/CLI/GUI regression tests (`t5_012`–`t5_019`, 19 Tier 5 tests total) and added `crates/omenmon-e2e/TEST_READY.md`.
   - Updated `get-started.md`, `ARCHITECTURE.md`, `Resources/PAWN_BUILD.md`, `PRE_RELEASE_TEST_REPORT.md` (BUG-01–BUG-15 Final Resolution Matrix), `CHANGELOG.md`, and `docs/V2_STATUS.md`.
 
-### 3.6 Final Release Gate Verification Summary (`v2.0.0`)
+### 3.6 Enterprise Hardening, Simplified Aurora UX & Single-Source `man` Manual
+- **Manifest, Profile & Core Enterprise Hardening (`OmenMon.manifest`, `Cargo.toml`, `omenmon-core`):**
+  - Hardened `OmenMon.manifest` with `<a1:assemblyIdentity version="2.0.0.0"/>`, unified `<a3:trustInfo>`, `dpiAware=true/pm`, `dpiAwareness=PerMonitorV2`, `longPathAware=true`, and `activeCodePage=UTF-8`; enabled `[profile.release] overflow-checks = true` (retaining `panic = "unwind"` for RAII fan-restore & crash hooks).
+  - Hardened `FanDataPipeServer` (`PIPE_REJECT_REMOTE_CLIENTS`, `MAX_PIPE_CLIENTS = 16`, lock-free overlapped writes, exponential retry backoff).
+  - Eliminated panics & COM/SafeArray soundness hazards: added `os/com.rs` (`ComInitGuard`, `ensure_thread_com_mta`, `set_wmi_proxy_blanket`), validated `SAFEARRAY` (`VT_UI1`, `!VT_BYREF`, `cDims == 1`, `cbElements == 1`), guarded UTF-8 slicing in `RgbColor::from_hex`, removed production `.unwrap()`/`.expect()`/`unreachable!()`, fixed `FanStateGuard` write-reg capture, added WMI rollback on partial task install.
+  - Security & privilege hardening: trusted HKLM `RegGetValueW` + Program Files resolution for `PawnIOLib.dll`, `GetSystemDirectoryW` + `resolve_task_command` + private staging in `Win32TaskScheduler`, volatile `HKCU\Software\OmenMon\BootLocks` for `RebootOnceLock` + owner-thread `ReleaseMutex`, `LOAD_LIBRARY_SEARCH_SYSTEM32` + foreground/desktop target in `display.rs`, PII-safe crash-log writer (`write_crash_log` / `write_crash_log_in_dir`, `CRASH_LOG_MAX_FILES = 10`), `atomic_write_file`, `split_windows_args`, and `AppConfig::reset_safe_defaults()` preserving the 69-model DB.
+  - Hardware edge-case hardening: `EcRetryLimit.max(2)` in `read_word`, uniform `max_believable_rpm = 8_000` across all 4 RPM encodings, `SingleFan` (`8BB3`/`8BA9`/`8A50`) `AutoCalStore` roundtrip & corrupt sidecar self-heal, `FanProgramRunner` best-effort baseline restore + `gpu_power_set_interval`, and `diag.rs` sidecar path redaction.
+  - Added embedded `omenmon_core::manual` parsing canonical `docs/MANUAL.md` into 18 categorized `ManPage` topics with alias lookup, ranked search, and Levenshtein topic suggestions.
+- **CLI Hardening & Linux `man` Subcommand (`omenmon-cli`):**
+  - Added `omenmon man` / `-Man` (`[topic]`, `--list`, `--search <query>`, `--all`, `--json`, exit `2` typo suggestions, zero hardware init, 13-subcommand drift guard).
+  - Hardened `bios` UTF-8 guards (`--anim`, `--fantable`), `baseboard` serial redaction (`REDACTED_SERIAL` unless `--with-serial`), and `--fantable` ceiling checks (`0..=55`, freeze boards `0..=54`); added `batcare --password-stdin` & `OMENMON_BIOS_PASSWORD`; upgraded `gui` pipe client to Win32 `CreateFileW` (`SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS`, bounded overlapped timeout, trusted sibling binary only); fixed `run` `KeyCustomAction` (`split_windows_args`) & `-Run Mux` Explorer restart (`GetWindowsDirectoryW`); added `CTRL_LOGOFF_EVENT` / `CTRL_SHUTDOWN_EVENT` teardown barrier; fixed `ecmon` `u64::MAX` overflow, `--json` cleanliness, interruptible sleeps, and `MAX_ECMON_HISTORY = 10_000`; fixed `prog` duplicate tick & transient error tolerance, `task` mixed update+query handling, and atomic `--save` across `probe`/`diag`/`ecmon`.
+- **GUI Enterprise Hardening, Simplified Aurora UX & In-App Help (`omenmon-gui`):**
+  - Removed blocking `FlushFileBuffers` deadlock in `IpcServer`, added `PIPE_REJECT_REMOTE_CLIENTS`, bounded instance cap (`8`), `ERROR_MORE_DATA` (`ERR:command too long\n`), sanitized single-line `ERR:` echo, and `SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS` client calls.
+  - Upgraded `PowerBroadcastListener` from `HWND_MESSAGE` to hidden top-level `WS_OVERLAPPED` window handling `WM_POWERBROADCAST` + `WM_QUERYENDSESSION`/`WM_ENDSESSION` synchronous fan restore; installed global panic hook (`write_crash_log` + emergency fan restore) and rotating release GUI log (`%LOCALAPPDATA%\OmenMon\logs\omenmon-gui.log`, 2 MiB rotation); fixed freeze-board `apply_fan_max(false)` level-54 release, `Shutdown` restoration across manual/Fan-Off/Max-Fan + AutoCal join, `-Run Gui` parity, and `SetDisplayOff` wake-lock leak.
+  - Simplified Aurora UX across all 7 tabs (`1100x720` and `880x660` software-render verified): grouped `CONTROL`/`SYSTEM` sidebar (`Advanced Mode` gate for EC Inspector), plain-language labels/subtitles, global dismissible warning banner, 1-click curve templates (`Quiet`/`Balanced`/`Performance`/`Reset`), `Reset to Safe Defaults`, exclusive 4-way OMEN Key picker, UTF-8 safe `char_indices()` tray tooltips, and interactive `Help & Manual` (`F1`) tab backed by `omenmon_core::manual`.
+- **Tier 5E Adversarial E2E Suite (`omenmon-e2e`):**
+  - Expanded `ProcessRunner` allowlist for read-only `man`/`-Man` and pre-hardware validation commands and added 9 adversarial tests (`t5_020`–`t5_028`, **28** Tier 5 tests / **210** total E2E tests) covering UTF-8/overflow fuzzing, IPC stalled-client non-deadlock/CRLF/oversized, `FanDataPipeServer` `MAX_PIPE_CLIENTS` cap, `HardwareActor` freeze-board release/shutdown/reset, `SingleFan` AutoCal & `EcRetryLimit=1` & RPM caps, partial-error baseline restore, `split_windows_args`, crash-log rotation, manifest checks, and full Core + CLI + GUI `man` parity.
+
+### 3.7 Final Release Gate Verification Summary (`v2.0.0`)
 - `cargo build --offline --locked -p omenmon-cli`: **PASS** (0 warnings)
 - `cargo clippy --workspace --all-targets --offline --locked -- -D warnings`: **PASS** (0 warnings)
-- `cargo test --workspace --offline --locked --no-fail-fast`: **PASS — 438 passed, 0 failed, 3 ignored** (0 doc-test failures):
-  - `omenmon-core` unit: **163 passed, 0 failed, 3 ignored** (live-hardware `#[ignore]`d)
-  - `omenmon-cli` unit: **53 passed, 0 failed**
-  - `omenmon-gui` unit: **21 passed, 0 failed**
-  - `omenmon-e2e` (Tiers 1–5): **201 passed, 0 failed** (`lib` 1, `tier1_features` 75, `tier2_boundaries` 75, `tier3_pairwise` 16, `tier4_scenarios` 15, `tier5_adversarial` 19)
+- `cargo test --workspace --offline --locked --no-fail-fast`: **PASS — 503 passed, 0 failed, 3 ignored** (0 doc-test failures):
+  - `omenmon-core` unit: **183 passed, 0 failed, 3 ignored** (live-hardware `#[ignore]`d)
+  - `omenmon-cli` unit: **80 passed, 0 failed**
+  - `omenmon-gui` unit: **30 passed, 0 failed** (`lib` 29, `bin` 1)
+  - `omenmon-e2e` (Tiers 1–5): **210 passed, 0 failed** (`lib` 1, `tier1_features` 75, `tier2_boundaries` 75, `tier3_pairwise` 16, `tier4_scenarios` 15, `tier5_adversarial` 28)
 - Outbound network telemetry: **none** (verified by `t4_005_workspace_zero_outbound_network_telemetry_audit`).
 
 ---
@@ -164,5 +182,6 @@ Defined object-safe trait boundaries for 100% deterministic mock testing without
 | EC I/O error handling | Status/port errors could silently read `0` | Immediate `EcError` propagation (`read_io_port`/`write_io_port`), `dump()` 100%-failure error return, zero phantom `EcTrace` entries, `WaitTimeout` vs `TornRead` |
 | Atomic 16-bit EC writes | Two separate lock acquisitions in `WriteWord` | Single `EC_LOCAL_LOCK` + `Global\Access_EC` hold across both bytes in `write_word` |
 | Keyboard color & backlight | `ColorTable` indexed `data[0]` without soft-fail guard | `ColorTable::from_bytes(&[])`, `get_color_table`, and `get_backlight` guards prevent false-positive RGB/backlight detection on `rc != 0` / zeroed payloads |
-| Memory, UI & concurrency safety | WinForms + manual COM/GDI+ handle lifetimes | Rust ownership/RAII (`EcMutexGuard`, `EcQuietGuard`, `PawnIoDriver::drop`, `FanStateGuard`, null/empty `SAFEARRAY` guard) + MTA `HardwareActor` + Slint UI + overlapped Win32 named pipes |
-| Packaging & runtime | .NET Framework 4.8 dependency | Native Windows x64 binaries (`omenmon.exe`, `omenmon-gui.exe`) with embedded `LpcACPIEC.bin`, `IoMon.ttf`, icons, and `OmenMon.xml` fallbacks |
+| Memory, UI & concurrency safety | WinForms + manual COM/GDI+ handle lifetimes | Rust ownership/RAII (`EcMutexGuard`, `EcQuietGuard`, `PawnIoDriver::drop`, `FanStateGuard`, `ComInitGuard`, validated `SAFEARRAY` guard), `[profile.release] overflow-checks = true`, global crash hook + rotating logs, hidden top-level `WM_ENDSESSION` fan restore, MTA `HardwareActor`, simplified Aurora Slint UI, and hardened deadlock-free Win32 named pipes |
+| Documentation & help | External wiki / basic `-Usage` output | Single-source `docs/MANUAL.md` compiled into both binaries: offline Linux `man`-style `omenmon man [topic]` (`--list`, `--search`, `--all`, `--json`) and in-app GUI `Help & Manual` (`F1`) tab |
+| Packaging & runtime | .NET Framework 4.8 dependency | Native Windows x64 binaries (`omenmon.exe`, `omenmon-gui.exe`) with hardened `OmenMon.manifest` (`PerMonitorV2`, `longPathAware`, `UTF-8`) and embedded `LpcACPIEC.bin`, `IoMon.ttf`, icons, `OmenMon.xml`, and `docs/MANUAL.md` fallbacks |
