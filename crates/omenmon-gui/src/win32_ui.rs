@@ -1,6 +1,9 @@
 use std::ffi::c_void;
+use std::fs::{File, OpenOptions};
+use std::io::Write;
 use std::mem::size_of;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use windows::core::{w, BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
@@ -22,6 +25,128 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const BALLOON_ICON_UID: u32 = 0x4F4D_0001;
+const MAX_LOG_FILE_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB rotation cap
+
+/// Resolves the default rotating log file path (`%LOCALAPPDATA%\OmenMon\logs\omenmon-gui.log`,
+/// falling back to `<exe_dir>\omenmon-gui.log`).
+pub fn default_gui_log_path() -> PathBuf {
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        let dir = PathBuf::from(local_app_data).join("OmenMon").join("logs");
+        if std::fs::create_dir_all(&dir).is_ok() {
+            return dir.join("omenmon-gui.log");
+        }
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("omenmon-gui.log")))
+        .unwrap_or_else(|| PathBuf::from("omenmon-gui.log"))
+}
+
+struct RotatingFileInner {
+    path: PathBuf,
+    max_bytes: u64,
+    file: Option<File>,
+    written: u64,
+}
+
+impl RotatingFileInner {
+    fn open(path: PathBuf, max_bytes: u64) -> Self {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let existing_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let file = OpenOptions::new().create(true).append(true).open(&path).ok();
+        Self {
+            path,
+            max_bytes: max_bytes.max(1024),
+            file,
+            written: existing_len,
+        }
+    }
+
+    fn rotate_if_needed(&mut self, incoming: usize) {
+        if self.written.saturating_add(incoming as u64) <= self.max_bytes {
+            return;
+        }
+        self.file = None;
+        let backup = backup_log_path(&self.path);
+        let _ = std::fs::remove_file(&backup);
+        let _ = std::fs::rename(&self.path, &backup);
+        self.file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&self.path)
+            .ok();
+        self.written = 0;
+    }
+
+    fn write_bytes(&mut self, buf: &[u8]) {
+        self.rotate_if_needed(buf.len());
+        if let Some(ref mut f) = self.file
+            && f.write_all(buf).is_ok()
+        {
+            self.written = self.written.saturating_add(buf.len() as u64);
+        }
+    }
+}
+
+fn backup_log_path(path: &Path) -> PathBuf {
+    let mut s = path.as_os_str().to_os_string();
+    s.push(".1");
+    PathBuf::from(s)
+}
+
+/// Size-capped rotating file writer suitable for `tracing_subscriber::fmt().with_writer(...)`
+/// so GUI builds with `#![windows_subsystem = "windows"]` preserve runtime diagnostics.
+#[derive(Clone)]
+pub struct RotatingLogWriter {
+    inner: Arc<Mutex<RotatingFileInner>>,
+}
+
+impl RotatingLogWriter {
+    pub fn new(path: PathBuf) -> Self {
+        Self::with_max_bytes(path, MAX_LOG_FILE_BYTES)
+    }
+
+    pub fn with_max_bytes(path: PathBuf, max_bytes: u64) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(RotatingFileInner::open(path, max_bytes))),
+        }
+    }
+}
+
+pub struct RotatingLogGuard {
+    inner: Arc<Mutex<RotatingFileInner>>,
+}
+
+impl Write for RotatingLogGuard {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.write_bytes(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref mut f) = guard.file {
+            let _ = f.flush();
+        }
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for RotatingLogWriter {
+    type Writer = RotatingLogGuard;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        RotatingLogGuard {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
 
 /// Finds the top-level application window (`WS_CAPTION`, no parent) owned by the current
 /// UI thread via `EnumThreadWindows(GetCurrentThreadId(), ...)`.
@@ -217,13 +342,15 @@ pub fn copy_str_to_utf16_buf<const N: usize>(src: &str, dst: &mut [u16; N]) {
     }
 }
 
-/// Native Windows balloon/toast notification sender via `Shell_NotifyIconW(NIF_INFO)`.
+/// Ephemeral native Windows balloon/toast notification sender via `Shell_NotifyIconW(NIF_INFO)`.
 ///
-/// Manages a dedicated hidden `HWND_MESSAGE` helper window so it never interferes with
-/// `tray-icon`'s own `NOTIFYICONDATAW` icon ID.
+/// Only shows a transient helper icon while a background notification is active; callers
+/// invoke `remove()` after the toast duration so no duplicate `IDI_APPLICATION` tray icon
+/// lingers permanently in the Windows notification area.
 pub struct TrayBalloonNotifier {
     hwnd: HWND,
     added: bool,
+    generation: u64,
 }
 
 impl TrayBalloonNotifier {
@@ -255,14 +382,20 @@ impl TrayBalloonNotifier {
             )
             .ok()?;
 
-            Some(Self { hwnd, added: false })
+            Some(Self {
+                hwnd,
+                added: false,
+                generation: 0,
+            })
         }
     }
 
-    /// Fires a native Windows tray balloon/toast notification.
-    pub fn notify(&mut self, title: &str, body: &str, is_warning: bool, timeout_ms: u32) {
+    /// Fires a native Windows tray balloon/toast notification and returns a generation token
+    /// for deferred cleanup via [`Self::remove_if_generation`].
+    pub fn notify(&mut self, title: &str, body: &str, is_warning: bool, timeout_ms: u32) -> u64 {
+        self.generation = self.generation.saturating_add(1);
         if timeout_ms == 0 || !is_valid_hwnd(self.hwnd) {
-            return;
+            return self.generation;
         }
         unsafe {
             let mut nid = NOTIFYICONDATAW {
@@ -288,6 +421,14 @@ impl TrayBalloonNotifier {
             } else {
                 let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
             }
+        }
+        self.generation
+    }
+
+    /// Removes the transient balloon icon only if no newer notification has replaced it.
+    pub fn remove_if_generation(&mut self, expected_gen: u64) {
+        if self.generation == expected_gen {
+            self.remove();
         }
     }
 
@@ -330,6 +471,8 @@ unsafe extern "system" fn balloon_wnd_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::TempDir;
+    use tracing_subscriber::fmt::MakeWriter;
 
     #[test]
     fn test_build_file_filter_wide_double_nul_terminated() {
@@ -365,5 +508,23 @@ mod tests {
         trim_working_set();
         apply_dark_titlebar(HWND::default());
         assert!(!is_valid_hwnd(HWND::default()));
+    }
+
+    #[test]
+    fn test_rotating_log_writer_rotates_cleanly() {
+        let dir = TempDir::new().unwrap();
+        let log_path = dir.path().join("omenmon-gui.log");
+        let writer = RotatingLogWriter::with_max_bytes(log_path.clone(), 1024);
+
+        let chunk = vec![b'A'; 600];
+        writer.make_writer().write_all(&chunk).unwrap();
+        writer.make_writer().write_all(&chunk).unwrap(); // triggers rotation to .log.1
+        writer.make_writer().flush().unwrap();
+
+        let backup = backup_log_path(&log_path);
+        assert!(log_path.exists());
+        assert!(backup.exists());
+        assert_eq!(std::fs::metadata(&log_path).unwrap().len(), 600);
+        assert_eq!(std::fs::metadata(&backup).unwrap().len(), 600);
     }
 }

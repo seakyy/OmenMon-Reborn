@@ -1,5 +1,6 @@
 export struct SensorItem {
     name: string,
+    friendly-name: string,
     source: string,
     reg-hex: string,
     temp-str: string,
@@ -27,14 +28,53 @@ export struct EcTraceRow {
     val: string,
 }
 
+export struct HelpTopicItem {
+    id: string,
+    title: string,
+    category: string,
+    summary: string,
+    snippet: string,
+}
+
+export struct HelpBlockItem {
+    kind: string,
+    level: int,
+    text: string,
+    language: string,
+}
+
+export struct HelpExampleItem {
+    caption: string,
+    command: string,
+}
+
+export component SidebarSectionHeader inherits Rectangle {
+    in property <string> title;
+    height: 22px;
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-top: 6px;
+        Text {
+            text: root.title;
+            color: #64748b;
+            font-family: "Consolas";
+            font-size: 9px;
+            font-weight: 700;
+            letter-spacing: 1.2px;
+            vertical-alignment: center;
+        }
+    }
+}
+
 export component NavItem {
     in property <string> title;
     in property <string> glyph;
+    in property <string> badge: "";
     in property <bool> active: false;
     callback clicked();
 
     Rectangle {
-        height: 38px;
+        height: 36px;
         background: touch.has-hover ? (root.active ? #03ef9b.transparentize(84%) : #ffffff.transparentize(94%))
                                     : (root.active ? #03ef9b.transparentize(90%) : Colors.transparent);
         border-radius: 8px;
@@ -46,7 +86,7 @@ export component NavItem {
 
         if root.active : Rectangle {
             x: 0px;
-            y: 7px;
+            y: 6px;
             width: 3px;
             height: 24px;
             background: #03ef9b;
@@ -54,9 +94,9 @@ export component NavItem {
         }
 
         HorizontalLayout {
-            padding-left: 12px;
-            padding-right: 10px;
-            spacing: 10px;
+            padding-left: 10px;
+            padding-right: 8px;
+            spacing: 9px;
             alignment: start;
 
             Rectangle {
@@ -85,6 +125,29 @@ export component NavItem {
                 font-size: 13px;
                 font-weight: root.active ? 600 : 500;
                 vertical-alignment: center;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+
+            if root.badge != "" : Rectangle {
+                height: 17px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 4px;
+                background: #f59e0b.transparentize(84%);
+                border-width: 1px;
+                border-color: #f59e0b.transparentize(45%);
+                HorizontalLayout {
+                    padding-left: 5px;
+                    padding-right: 5px;
+                    Text {
+                        text: root.badge;
+                        color: #fbbf24;
+                        font-family: "Consolas";
+                        font-size: 8px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                }
             }
         }
     }
@@ -95,6 +158,30 @@ export component Card inherits Rectangle {
     border-radius: 10px;
     border-width: 1px;
     border-color: #232a42;
+}
+
+export component PillBadge inherits Rectangle {
+    in property <string> text;
+    in property <color> accent: #03ef9b;
+
+    height: 22px;
+    background: root.accent.transparentize(86%);
+    border-width: 1px;
+    border-color: root.accent.transparentize(45%);
+    border-radius: 5px;
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        Text {
+            text: root.text;
+            color: root.accent;
+            font-family: "Consolas";
+            font-size: 10px;
+            font-weight: 700;
+            vertical-alignment: center;
+        }
+    }
 }
 
 export component StatCard {
@@ -109,41 +196,44 @@ export component StatCard {
 
     Card {
         VerticalLayout {
-            padding: 14px;
-            spacing: 7px;
+            padding: 12px;
+            spacing: 6px;
 
             HorizontalLayout {
                 alignment: space-between;
+                spacing: 8px;
                 Text {
                     text: root.title;
                     color: #9ca3af;
                     font-size: 12px;
                     font-weight: 500;
                     vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    overflow: elide;
                 }
                 if root.badge != "" : Rectangle {
+                    height: 20px;
                     background: root.badge-color.transparentize(82%);
                     border-width: 1px;
                     border-color: root.badge-color;
                     border-radius: 4px;
                     HorizontalLayout {
-                        padding-left: 6px;
-                        padding-right: 6px;
-                        padding-top: 2px;
-                        padding-bottom: 2px;
+                        padding-left: 7px;
+                        padding-right: 7px;
                         Text {
                             text: root.badge;
                             color: #f5f7fb;
                             font-family: "Consolas";
-                            font-size: 10px;
+                            font-size: 9px;
                             font-weight: 700;
+                            vertical-alignment: center;
                         }
                     }
                 }
             }
 
             HorizontalLayout {
-                spacing: 4px;
+                spacing: 5px;
                 alignment: start;
                 Text {
                     text: root.value;
@@ -177,6 +267,7 @@ export component StatCard {
                 text: root.subtitle;
                 color: #7c849d;
                 font-size: 11px;
+                overflow: elide;
             }
         }
     }
@@ -206,8 +297,8 @@ export component ModeButton {
         }
 
         VerticalLayout {
-            padding-left: 10px;
-            padding-right: 10px;
+            padding-left: 8px;
+            padding-right: 8px;
             padding-top: 6px;
             padding-bottom: 6px;
             alignment: center;
@@ -218,49 +309,49 @@ export component ModeButton {
                 font-size: 12px;
                 font-weight: 600;
                 horizontal-alignment: center;
+                overflow: elide;
             }
             if root.subtext != "" : Text {
                 text: root.subtext;
                 color: root.active ? #d8e1f0 : #8a90a8;
                 font-size: 10px;
                 horizontal-alignment: center;
+                overflow: elide;
             }
         }
     }
 }
 
-export component ActionChip {
+export component ActionChip inherits Rectangle {
     in property <string> text;
     in property <bool> active: false;
     in property <bool> enabled: true;
     in property <color> active-accent: #03ef9b;
     callback clicked();
 
-    Rectangle {
-        height: 28px;
-        opacity: root.enabled ? 1.0 : 0.42;
-        background: root.active ? root.active-accent.transparentize(80%)
-                                : (t.has-hover && root.enabled ? #222a44 : #171d32);
-        border-radius: 6px;
-        border-width: 1px;
-        border-color: root.active ? root.active-accent : #2c3552;
+    height: 28px;
+    opacity: root.enabled ? 1.0 : 0.42;
+    background: root.active ? root.active-accent.transparentize(80%)
+                            : (t.has-hover && root.enabled ? #222a44 : #171d32);
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: root.active ? root.active-accent : #2c3552;
 
-        t := TouchArea {
-            enabled: root.enabled;
-            clicked => { root.clicked(); }
-            mouse-cursor: root.enabled ? pointer : default;
-        }
+    t := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+        mouse-cursor: root.enabled ? pointer : default;
+    }
 
-        HorizontalLayout {
-            padding-left: 10px;
-            padding-right: 10px;
-            Text {
-                text: root.text;
-                color: root.active ? #f5f7fb : #d1d5db;
-                font-size: 11px;
-                font-weight: 600;
-                vertical-alignment: center;
-            }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        Text {
+            text: root.text;
+            color: root.active ? #f5f7fb : #d1d5db;
+            font-size: 11px;
+            font-weight: 600;
+            vertical-alignment: center;
         }
     }
 }
@@ -310,12 +401,13 @@ export component AuroraButton {
 
 export component AuroraSwitch {
     in property <string> text: "";
+    in property <string> subtitle: "";
     in-out property <bool> checked: false;
     in property <bool> enabled: true;
     callback toggled();
 
     HorizontalLayout {
-        spacing: 9px;
+        spacing: 10px;
         alignment: start;
 
         Rectangle {
@@ -348,6 +440,7 @@ export component AuroraSwitch {
         }
 
         if root.text != "" : Rectangle {
+            horizontal-stretch: 1;
             TouchArea {
                 enabled: root.enabled;
                 mouse-cursor: root.enabled ? pointer : default;
@@ -356,12 +449,21 @@ export component AuroraSwitch {
                     root.toggled();
                 }
             }
-            HorizontalLayout {
+            VerticalLayout {
+                alignment: center;
+                spacing: 2px;
                 Text {
                     text: root.text;
                     color: root.enabled ? #e2e8f0 : #64748b;
                     font-size: 12px;
-                    vertical-alignment: center;
+                    font-weight: 500;
+                    wrap: word-wrap;
+                }
+                if root.subtitle != "" : Text {
+                    text: root.subtitle;
+                    color: root.enabled ? #7c849d : #475569;
+                    font-size: 10px;
+                    wrap: word-wrap;
                 }
             }
         }
@@ -433,7 +535,9 @@ export component AuroraInput inherits Rectangle {
     in property <string> placeholder-text: "";
     in property <bool> enabled: true;
     in property <InputType> input-type: InputType.text;
+    out property <bool> has-focus: ti.has-focus;
     callback accepted(string);
+    callback edited(string);
 
     height: 32px;
     horizontal-stretch: 1;
@@ -477,5 +581,6 @@ export component AuroraInput inherits Rectangle {
         single-line: true;
         vertical-alignment: center;
         accepted => { root.accepted(root.text); }
+        edited => { root.edited(root.text); }
     }
 }

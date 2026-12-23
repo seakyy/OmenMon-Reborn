@@ -1,24 +1,24 @@
 use std::ffi::OsStr;
-use std::io::{Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
-    WAIT_OBJECT_0,
+    CloseHandle, ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows::Win32::Storage::FileSystem::{
-    FlushFileBuffers, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_OVERLAPPED,
-    PIPE_ACCESS_DUPLEX,
+    CreateFileW, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_OVERLAPPED,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_MESSAGE,
-    PIPE_TYPE_MESSAGE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW, PIPE_READMODE_MESSAGE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT,
 };
 use windows::Win32::System::Threading::{
     CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
@@ -28,7 +28,11 @@ use windows::Win32::System::Threading::{
 pub const IPC_PIPE_NAME: &str = r"\\.\pipe\OmenMon_GUI_IPC";
 
 const PIPE_BUFFER_SIZE: u32 = 1024;
+const MAX_IPC_INSTANCES: u32 = 8;
+const MAX_IPC_REQUEST_BYTES: usize = 512;
 const IO_TIMEOUT_MS: u32 = 1000;
+const CLIENT_DRAIN_TIMEOUT_MS: u32 = 150;
+const PIPE_CONNECT_WAIT_MS: u32 = 250;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IpcCommand {
@@ -78,6 +82,15 @@ impl IpcCommand {
     }
 }
 
+/// Sanitizes untrusted client strings echoed in `ERR:` replies to prevent CRLF response splitting
+/// or unbounded log/reply expansion.
+fn sanitize_ipc_echo(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect()
+}
+
 struct OwnedHandle(HANDLE);
 
 // SAFETY: Win32 kernel pipe and event handles are process-wide and safe to move across threads.
@@ -106,9 +119,9 @@ struct IpcRuntime {
 
 /// Production Win32 Named Pipe IPC server for controlling the running GUI instance.
 ///
-/// Uses overlapped Win32 I/O without `FILE_FLAG_FIRST_PIPE_INSTANCE` recreate races,
-/// handles `ERROR_PIPE_CONNECTED`, replies `"OK\n"` / `"ERR:...\n"`, and unblocks
-/// `ConnectNamedPipe` immediately on `stop()` or `Drop`.
+/// Hardened with `PIPE_REJECT_REMOTE_CLIENTS`, bounded overlapped reads/writes (no blocking
+/// `FlushFileBuffers` deadlock against non-reading clients), `ERROR_MORE_DATA` rejection,
+/// sanitized `ERR:` replies, and immediate `stop()` cancellation via `CancelIoEx`.
 pub struct IpcServer {
     pipe_name: String,
     running: Arc<AtomicBool>,
@@ -218,20 +231,67 @@ impl Drop for IpcServer {
     }
 }
 
-/// Sends a single command line to an `IpcServer` pipe and returns its response line.
+/// Sends a single command line to an `IpcServer` pipe using `SECURITY_SQOS_PRESENT |
+/// SECURITY_ANONYMOUS` (preventing pipe-squatter impersonation) and bounded overlapped I/O.
 pub fn send_ipc_command(pipe_name: &str, cmd_str: &str) -> std::io::Result<String> {
     let full_name = normalize_pipe_name(pipe_name.to_string());
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&full_name)?;
-    let msg = format!("{}\n", cmd_str.trim());
-    file.write_all(msg.as_bytes())?;
-    file.flush()?;
+    let wide = to_wide_null(&full_name);
 
-    let mut resp = [0u8; 256];
-    let n = file.read(&mut resp)?;
-    Ok(String::from_utf8_lossy(&resp[..n]).into_owned())
+    let flags = FILE_FLAGS_AND_ATTRIBUTES(
+        FILE_FLAG_OVERLAPPED.0 | SECURITY_SQOS_PRESENT.0 | SECURITY_ANONYMOUS.0,
+    );
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0,
+            FILE_SHARE_NONE,
+            None,
+            OPEN_EXISTING,
+            flags,
+            None,
+        )
+    }
+    .map_err(|_| std::io::Error::last_os_error())?;
+
+    let pipe = OwnedHandle(handle);
+    let io_event = create_manual_reset_event()?;
+    let stop_event = create_manual_reset_event()?;
+
+    let msg = format!("{}\n", cmd_str.trim());
+    if !write_pipe_overlapped(
+        pipe.raw(),
+        io_event.raw(),
+        stop_event.raw(),
+        msg.as_bytes(),
+        IO_TIMEOUT_MS,
+    ) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "IPC write timed out or failed",
+        ));
+    }
+
+    let mut resp = [0u8; 512];
+    match read_pipe_overlapped(
+        pipe.raw(),
+        io_event.raw(),
+        stop_event.raw(),
+        &mut resp,
+        IO_TIMEOUT_MS,
+    ) {
+        ReadOutcome::Data(n) => Ok(String::from_utf8_lossy(&resp[..n]).into_owned()),
+        ReadOutcome::TooLong => Ok(String::from_utf8_lossy(&resp).into_owned()),
+        ReadOutcome::Failed => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "IPC response read timed out or failed",
+        )),
+    }
+}
+
+enum ReadOutcome {
+    Data(usize),
+    TooLong,
+    Failed,
 }
 
 fn ipc_accept_loop<F>(
@@ -245,18 +305,29 @@ fn ipc_accept_loop<F>(
     F: Fn(IpcCommand) + Send + Sync + 'static,
 {
     let mut pending_pipe = first_pipe;
+    let mut create_backoff_ms: u32 = 50;
 
     while running.load(Ordering::SeqCst) {
         let pipe = match pending_pipe.take() {
-            Some(p) => p,
+            Some(p) => {
+                create_backoff_ms = 50;
+                p
+            }
             None => match create_duplex_overlapped_pipe(pipe_name) {
-                Ok(p) => p,
+                Ok(p) => {
+                    create_backoff_ms = 50;
+                    p
+                }
                 Err(e) => {
-                    warn!("CreateNamedPipeW({}) failed: {}", pipe_name, e);
-                    let wait = unsafe { WaitForSingleObject(stop_event, 100) };
+                    warn!(
+                        "CreateNamedPipeW({}) failed ({}); backing off {}ms",
+                        pipe_name, e, create_backoff_ms
+                    );
+                    let wait = unsafe { WaitForSingleObject(stop_event, create_backoff_ms) };
                     if wait == WAIT_OBJECT_0 {
                         break;
                     }
+                    create_backoff_ms = (create_backoff_ms.saturating_mul(2)).min(500);
                     continue;
                 }
             },
@@ -306,35 +377,52 @@ fn ipc_accept_loop<F>(
             continue;
         }
 
-        let mut buffer = [0u8; 512];
-        if let Some(bytes_read) = read_pipe_overlapped(
+        let mut buffer = [0u8; MAX_IPC_REQUEST_BYTES];
+        let response = match read_pipe_overlapped(
             pipe.raw(),
             io_event.raw(),
             stop_event,
             &mut buffer,
             IO_TIMEOUT_MS,
-        ) && bytes_read > 0
-        {
-            let msg = String::from_utf8_lossy(&buffer[..bytes_read]);
-            let cmd = IpcCommand::parse(&msg);
-            debug!("Received IPC command on {}: {:?}", pipe_name, cmd);
+        ) {
+            ReadOutcome::Data(bytes_read) if bytes_read > 0 => {
+                let msg = String::from_utf8_lossy(&buffer[..bytes_read]);
+                let cmd = IpcCommand::parse(&msg);
+                debug!("Received IPC command on {}: {:?}", pipe_name, cmd);
 
-            let response = match &cmd {
-                IpcCommand::Unknown(u) => format!("ERR:unknown command: {}\n", u),
-                _ => {
-                    handler(cmd);
-                    "OK\n".to_string()
+                match &cmd {
+                    IpcCommand::Unknown(u) => {
+                        format!("ERR:unknown command: {}\n", sanitize_ipc_echo(u))
+                    }
+                    _ => {
+                        handler(cmd);
+                        "OK\n".to_string()
+                    }
                 }
-            };
+            }
+            ReadOutcome::TooLong => "ERR:command too long\n".to_string(),
+            _ => String::new(),
+        };
 
-            let _ = write_pipe_overlapped(
+        if !response.is_empty() {
+            // Bounded overlapped write only (NEVER call blocking FlushFileBuffers, which hangs
+            // indefinitely if a local client writes without reading the response!).
+            let wrote = write_pipe_overlapped(
                 pipe.raw(),
                 io_event.raw(),
+                stop_event,
                 response.as_bytes(),
                 IO_TIMEOUT_MS,
             );
-            unsafe {
-                let _ = FlushFileBuffers(pipe.raw());
+            if wrote {
+                // Wait briefly for the client to finish reading the reply and close its handle
+                // before DisconnectNamedPipe discards unread kernel pipe buffers.
+                wait_for_client_disconnect(
+                    pipe.raw(),
+                    io_event.raw(),
+                    stop_event,
+                    CLIENT_DRAIN_TIMEOUT_MS,
+                );
             }
         }
 
@@ -368,12 +456,14 @@ fn create_manual_reset_event() -> std::io::Result<OwnedHandle> {
 fn create_duplex_overlapped_pipe(pipe_name: &str) -> std::io::Result<OwnedHandle> {
     let wide = to_wide_null(pipe_name);
     let open_mode = FILE_FLAGS_AND_ATTRIBUTES(PIPE_ACCESS_DUPLEX.0 | FILE_FLAG_OVERLAPPED.0);
+    let pipe_mode =
+        PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
     let handle = unsafe {
         CreateNamedPipeW(
             PCWSTR(wide.as_ptr()),
             open_mode,
-            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
-            PIPE_UNLIMITED_INSTANCES,
+            pipe_mode,
+            MAX_IPC_INSTANCES,
             PIPE_BUFFER_SIZE,
             PIPE_BUFFER_SIZE,
             0,
@@ -392,7 +482,7 @@ fn read_pipe_overlapped(
     stop_event: HANDLE,
     buf: &mut [u8],
     timeout_ms: u32,
-) -> Option<usize> {
+) -> ReadOutcome {
     let _ = unsafe { ResetEvent(io_event) };
     let mut ov = OVERLAPPED {
         hEvent: io_event,
@@ -403,30 +493,71 @@ fn read_pipe_overlapped(
     match res {
         Ok(()) => {
             let mut n = 0u32;
-            unsafe { GetOverlappedResult(handle, &ov, &mut n, true) }
-                .ok()
-                .map(|()| n as usize)
+            match unsafe { GetOverlappedResult(handle, &ov, &mut n, true) } {
+                Ok(()) => ReadOutcome::Data(n as usize),
+                Err(e) if e.code() == ERROR_MORE_DATA.to_hresult() => ReadOutcome::TooLong,
+                Err(_) => ReadOutcome::Failed,
+            }
         }
+        Err(e) if e.code() == ERROR_MORE_DATA.to_hresult() => ReadOutcome::TooLong,
         Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
             let handles = [io_event, stop_event];
             let wait = unsafe { WaitForMultipleObjects(&handles, false, timeout_ms) };
             if wait == WAIT_OBJECT_0 {
                 let mut n = 0u32;
-                unsafe { GetOverlappedResult(handle, &ov, &mut n, false) }
-                    .ok()
-                    .map(|()| n as usize)
+                match unsafe { GetOverlappedResult(handle, &ov, &mut n, false) } {
+                    Ok(()) => ReadOutcome::Data(n as usize),
+                    Err(e) if e.code() == ERROR_MORE_DATA.to_hresult() => ReadOutcome::TooLong,
+                    Err(_) => ReadOutcome::Failed,
+                }
             } else {
                 let _ = unsafe { CancelIoEx(handle, Some(&ov)) };
                 let mut n = 0u32;
                 let _ = unsafe { GetOverlappedResult(handle, &ov, &mut n, true) };
-                None
+                ReadOutcome::Failed
             }
         }
-        Err(_) => None,
+        Err(_) => ReadOutcome::Failed,
     }
 }
 
-fn write_pipe_overlapped(handle: HANDLE, io_event: HANDLE, data: &[u8], timeout_ms: u32) -> bool {
+/// Waits up to `timeout_ms` for the client to finish reading our reply and close its handle before
+/// `DisconnectNamedPipe` tears down the pipe (which would discard unread outbound kernel buffers).
+///
+/// Legitimate clients close right after reading, completing the overlapped read immediately with
+/// `ERROR_BROKEN_PIPE` (`ReadOutcome::Failed`). Leftover inbound tail bytes (e.g., after an
+/// `ERROR_MORE_DATA` oversized request) are drained within the same bounded deadline. Stalled
+/// non-reading clients time out cleanly (or wake immediately on `stop_event`) via `CancelIoEx`.
+fn wait_for_client_disconnect(
+    handle: HANDLE,
+    io_event: HANDLE,
+    stop_event: HANDLE,
+    timeout_ms: u32,
+) {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+    let mut drain_buf = [0u8; MAX_IPC_REQUEST_BYTES];
+    for _ in 0..8 {
+        let remaining_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .min(u32::MAX as u128) as u32;
+        if remaining_ms == 0 {
+            break;
+        }
+        match read_pipe_overlapped(handle, io_event, stop_event, &mut drain_buf, remaining_ms) {
+            ReadOutcome::Failed | ReadOutcome::Data(0) => break,
+            ReadOutcome::Data(_) | ReadOutcome::TooLong => continue,
+        }
+    }
+}
+
+fn write_pipe_overlapped(
+    handle: HANDLE,
+    io_event: HANDLE,
+    stop_event: HANDLE,
+    data: &[u8],
+    timeout_ms: u32,
+) -> bool {
     let mut offset = 0usize;
     while offset < data.len() {
         let _ = unsafe { ResetEvent(io_event) };
@@ -445,7 +576,8 @@ fn write_pipe_overlapped(handle: HANDLE, io_event: HANDLE, data: &[u8], timeout_
                 written
             }
             Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
-                let wait = unsafe { WaitForSingleObject(io_event, timeout_ms) };
+                let handles = [io_event, stop_event];
+                let wait = unsafe { WaitForMultipleObjects(&handles, false, timeout_ms) };
                 if wait == WAIT_OBJECT_0 {
                     let mut written = 0u32;
                     if unsafe { GetOverlappedResult(handle, &ov, &mut written, false) }.is_err() {
@@ -476,13 +608,23 @@ pub fn send_ipc_command_with_retry(
     cmd_str: &str,
     retries: usize,
 ) -> std::io::Result<String> {
+    let full_name = normalize_pipe_name(pipe_name.to_string());
+    let wide = to_wide_null(&full_name);
     let mut last_err = None;
     for _ in 0..retries.max(1) {
-        match send_ipc_command(pipe_name, cmd_str) {
+        match send_ipc_command(&full_name, cmd_str) {
             Ok(resp) => return Ok(resp),
             Err(e) => {
+                if e.raw_os_error() == Some(ERROR_PIPE_BUSY.0 as i32) {
+                    let waited =
+                        unsafe { WaitNamedPipeW(PCWSTR(wide.as_ptr()), PIPE_CONNECT_WAIT_MS) };
+                    if !waited.as_bool() {
+                        thread::sleep(Duration::from_millis(15));
+                    }
+                } else {
+                    thread::sleep(Duration::from_millis(15));
+                }
                 last_err = Some(e);
-                thread::sleep(Duration::from_millis(15));
             }
         }
     }
@@ -492,8 +634,8 @@ pub fn send_ipc_command_with_retry(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use std::sync::atomic::AtomicU64;
-    use std::time::Instant;
 
     static IPC_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -580,10 +722,10 @@ mod tests {
             "OK\n"
         );
 
-        let err_resp = send_ipc_command_with_retry(&pipe, "bogus_cmd", 10).unwrap();
+        let err_resp = send_ipc_command_with_retry(&pipe, "bogus\r\nOK", 10).unwrap();
         assert!(
-            err_resp.starts_with("ERR:"),
-            "Expected ERR response for unknown command, got {:?}",
+            err_resp.starts_with("ERR:unknown command: ") && !err_resp[..err_resp.len() - 1].contains('\n'),
+            "Expected sanitized single-line ERR response, got {:?}",
             err_resp
         );
 
@@ -606,5 +748,51 @@ mod tests {
             t0.elapsed() < Duration::from_secs(1),
             "IpcServer::stop() must unblock ConnectNamedPipe promptly"
         );
+    }
+
+    #[test]
+    fn test_ipc_non_reading_client_never_deadlocks_server_or_stop() {
+        let pipe = unique_pipe();
+        let received = Arc::new(Mutex::new(Vec::<IpcCommand>::new()));
+        let rec_clone = Arc::clone(&received);
+
+        let server = IpcServer::with_pipe_name(&pipe, move |cmd| {
+            rec_clone.lock().unwrap().push(cmd);
+        });
+
+        // Adversarial client: writes "show\n" and keeps the handle open WITHOUT reading "OK\n".
+        let mut stalled_client = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&pipe)
+            .expect("connect stalled client");
+        stalled_client.write_all(b"show\n").expect("write show");
+
+        // Next legitimate client must still be served promptly (no FlushFileBuffers deadlock!).
+        let t_next = Instant::now();
+        let resp = send_ipc_command_with_retry(&pipe, "toggle", 25).expect("second client served");
+        assert_eq!(resp, "OK\n");
+        assert!(
+            t_next.elapsed() < Duration::from_secs(3),
+            "Server stalled behind non-reading client ({:?})",
+            t_next.elapsed()
+        );
+
+        // Oversized (>512 byte) payload gets clean ERR:command too long reply.
+        let huge = "A".repeat(600);
+        let too_long = send_ipc_command_with_retry(&pipe, &huge, 10).expect("oversized reply");
+        assert_eq!(too_long, "ERR:command too long\n");
+
+        // Server stop must finish promptly even while stalled_client stays open.
+        let t_stop = Instant::now();
+        server.stop();
+        assert!(
+            t_stop.elapsed() < Duration::from_secs(2),
+            "IpcServer::stop() deadlocked on stalled client"
+        );
+        drop(stalled_client);
+
+        let cmds = received.lock().unwrap().clone();
+        assert_eq!(cmds, vec![IpcCommand::Show, IpcCommand::Toggle]);
     }
 }

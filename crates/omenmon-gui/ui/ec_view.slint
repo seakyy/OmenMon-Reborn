@@ -25,16 +25,19 @@ export component EcRegistersView inherits VerticalLayout {
 
             HorizontalLayout {
                 alignment: space-between;
+                spacing: 8px;
                 VerticalLayout {
+                    spacing: 2px;
+                    horizontal-stretch: 1;
                     Text {
-                        text: "Live 16x16 Embedded Controller (EC) Hex Diff Grid";
+                        text: "Live 16x16 Embedded Controller (EC) Hex Map";
                         color: #f5f7fb;
                         font-size: 14px;
                         font-weight: 700;
                     }
                     Text {
                         text: root.ec-available
-                            ? "Changed bytes highlighted in amber. Click any cell to load its address. Last read: " + root.ec-last-read-str
+                            ? "Changed bytes highlight in amber. Click any cell to read its address. Last read: " + root.ec-last-read-str
                             : "EC unavailable — run as Administrator with PawnIO installed to inspect live registers.";
                         color: root.ec-available ? #9ca3af : #fbbf24;
                         font-size: 11px;
@@ -43,6 +46,7 @@ export component EcRegistersView inherits VerticalLayout {
                 }
                 AuroraButton {
                     text: "Refresh Dump";
+                    enabled: root.ec-available;
                     clicked => { root.refresh-ec-dump(); }
                 }
             }
@@ -52,6 +56,7 @@ export component EcRegistersView inherits VerticalLayout {
                 color: #7c849d;
                 font-family: "Consolas";
                 font-size: 11px;
+                wrap: word-wrap;
             }
 
             if root.ec-bytes.length == 256 : VerticalLayout {
@@ -93,7 +98,8 @@ export component EcRegistersView inherits VerticalLayout {
                         border-width: root.ec-bytes[idx].changed ? 1px : 0px;
                         border-color: #f59e0b;
                         cell-touch := TouchArea {
-                            mouse-cursor: pointer;
+                            enabled: root.ec-available;
+                            mouse-cursor: root.ec-available ? pointer : default;
                             clicked => { root.select-ec-register(idx); }
                         }
                         Text {
@@ -111,29 +117,62 @@ export component EcRegistersView inherits VerticalLayout {
         }
     }
 
-    // Guarded Manual EC Read/Write
+    // Guarded Manual EC Read/Write (split into 2 responsive rows so 880px never clips!)
     Card {
         VerticalLayout {
             padding: 14px;
             spacing: 10px;
-            Text {
-                text: "Guarded Manual EC Register Read / Write";
-                color: #f5f7fb;
-                font-size: 13px;
-                font-weight: 700;
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: 8px;
+                Text {
+                    text: "Guarded Manual EC Register Read / Write";
+                    color: #f5f7fb;
+                    font-size: 13px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: "Last read: " + root.ec-last-read-str;
+                    color: #03ef9b;
+                    font-family: "Consolas";
+                    font-size: 11px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
             }
             HorizontalLayout {
                 spacing: 8px;
-                Text { text: "Reg (hex): 0x"; color: #9ca3af; font-family: "Consolas"; font-size: 12px; vertical-alignment: center; }
-                AuroraInput { width: 64px; text <=> root.input-reg-hex; }
+                alignment: start;
+                Text { text: "Register (hex): 0x"; color: #9ca3af; font-family: "Consolas"; font-size: 12px; vertical-alignment: center; }
+                AuroraInput {
+                    width: 68px;
+                    enabled: root.ec-available;
+                    text <=> root.input-reg-hex;
+                    accepted(r) => { root.ec-read-hex(r); }
+                }
                 AuroraButton {
                     text: "Read Byte";
+                    enabled: root.ec-available;
                     clicked => { root.ec-read-hex(root.input-reg-hex); }
                 }
-                Text { text: "Val (hex): 0x"; color: #9ca3af; font-family: "Consolas"; font-size: 12px; vertical-alignment: center; }
-                AuroraInput { width: 64px; text <=> root.input-val-hex; }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                Text { text: "Write Value:    0x"; color: #9ca3af; font-family: "Consolas"; font-size: 12px; vertical-alignment: center; }
+                AuroraInput {
+                    width: 68px;
+                    enabled: root.ec-available;
+                    text <=> root.input-val-hex;
+                    accepted(v) => {
+                        if root.unlock-ec-writes && root.ec-available && !root.in-resume-grace {
+                            root.ec-write-hex(root.input-reg-hex, v);
+                        }
+                    }
+                }
                 AuroraCheckBox {
-                    text: "Unlock Write";
+                    text: "Unlock Raw Write (Advanced)";
                     checked <=> root.unlock-ec-writes;
                 }
                 AuroraButton {
@@ -152,7 +191,7 @@ export component EcRegistersView inherits VerticalLayout {
             padding: 14px;
             spacing: 8px;
             Text {
-                text: "Recent EC I/O Trace (EcTrace Ring Buffer)";
+                text: "Recent EC I/O Trace (Last 24 Operations)";
                 color: #f5f7fb;
                 font-size: 13px;
                 font-weight: 700;

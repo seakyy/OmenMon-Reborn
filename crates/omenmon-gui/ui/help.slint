@@ -1,0 +1,442 @@
+import { Card, ActionChip, AuroraButton, AuroraInput, PillBadge, HelpTopicItem, HelpBlockItem, HelpExampleItem } from "common.slint";
+
+export component HelpView inherits VerticalLayout {
+    in-out property <string> search-query: "";
+    in-out property <string> selected-category: "All";
+    in-out property <bool> raw-markdown-mode: false;
+
+    in property <[HelpTopicItem]> topics;
+    in property <string> active-topic-id: "overview";
+    in property <string> page-header: "OMENMON(1)";
+    in property <string> page-title: "OmenMon Reborn v2.0.0 Manual";
+    in property <string> page-category: "Overview";
+    in property <string> page-summary: "";
+    in property <string> page-synopsis: "";
+    in property <[HelpBlockItem]> page-blocks;
+    in property <[HelpExampleItem]> page-examples;
+    in property <[string]> page-see-also;
+    in property <string> page-markdown: "";
+
+    callback search-changed(string);
+    callback select-topic(string);
+    callback copy-text(string);
+    callback copy-full-manual();
+    callback open-about();
+
+    spacing: 14px;
+
+    // Card 1: Search Bar & Categorized Topic Navigator
+    Card {
+        VerticalLayout {
+            padding: 14px;
+            spacing: 10px;
+
+            HorizontalLayout {
+                spacing: 8px;
+                AuroraInput {
+                    placeholder-text: "Search manual: commands, flags, exit codes, PawnIO, freeze guards...";
+                    text <=> root.search-query;
+                    edited(q) => { root.search-changed(q); }
+                    accepted(q) => { root.search-changed(q); }
+                }
+                if root.search-query != "" : ActionChip {
+                    text: "Clear";
+                    clicked => {
+                        root.search-query = "";
+                        root.search-changed("");
+                    }
+                }
+                AuroraButton {
+                    text: "Copy Full Manual";
+                    clicked => { root.copy-full-manual(); }
+                }
+                AuroraButton {
+                    text: "About";
+                    clicked => { root.open-about(); }
+                }
+            }
+
+            // When NOT searching: clean category filter + tidy non-overflowing topic rows
+            if root.search-query == "" : VerticalLayout {
+                spacing: 8px;
+                HorizontalLayout {
+                    height: 28px;
+                    spacing: 6px;
+                    alignment: start;
+                    Text { text: "Browse:"; color: #9ca3af; font-size: 11px; width: 64px; vertical-alignment: center; }
+                    for cat in ["All", "Overview", "Commands", "Reference"] : ActionChip {
+                        text: cat;
+                        active: root.selected-category == cat;
+                        active-accent: #4182c9;
+                        clicked => { root.selected-category = cat; }
+                    }
+                }
+
+                // Overview & Reference row
+                if root.selected-category == "All" || root.selected-category == "Overview" || root.selected-category == "Reference" : HorizontalLayout {
+                    height: 28px;
+                    spacing: 6px;
+                    alignment: start;
+                    Text { text: "Guides:"; color: #64748b; font-family: "Consolas"; font-size: 10px; width: 64px; vertical-alignment: center; }
+                    if root.selected-category == "All" || root.selected-category == "Overview" : ActionChip {
+                        text: "overview";
+                        active: root.active-topic-id == "overview";
+                        clicked => { root.select-topic("overview"); }
+                    }
+                    if root.selected-category == "All" || root.selected-category == "Reference" : HorizontalLayout {
+                        height: 28px;
+                        spacing: 6px;
+                        for tid in ["safety", "exit-status", "files", "troubleshooting"] : ActionChip {
+                            text: tid;
+                            active: root.active-topic-id == tid;
+                            clicked => { root.select-topic(tid); }
+                        }
+                    }
+                }
+
+                // Commands row 1 (7 topics)
+                if root.selected-category == "All" || root.selected-category == "Commands" : HorizontalLayout {
+                    height: 28px;
+                    spacing: 6px;
+                    alignment: start;
+                    Text { text: "CLI (1/2):"; color: #64748b; font-family: "Consolas"; font-size: 10px; width: 64px; vertical-alignment: center; }
+                    for tid in ["bios", "fan", "ec", "ecmon", "prog", "probe", "diag"] : ActionChip {
+                        text: tid;
+                        active: root.active-topic-id == tid;
+                        clicked => { root.select-topic(tid); }
+                    }
+                }
+
+                // Commands row 2 (6 topics)
+                if root.selected-category == "All" || root.selected-category == "Commands" : HorizontalLayout {
+                    height: 28px;
+                    spacing: 6px;
+                    alignment: start;
+                    Text { text: "CLI (2/2):"; color: #64748b; font-family: "Consolas"; font-size: 10px; width: 64px; vertical-alignment: center; }
+                    for tid in ["cal", "batcare", "task", "run", "gui", "man"] : ActionChip {
+                        text: tid;
+                        active: root.active-topic-id == tid;
+                        clicked => { root.select-topic(tid); }
+                    }
+                }
+            }
+
+            // When searching: ranked matching topics + snippets
+            if root.search-query != "" : VerticalLayout {
+                spacing: 6px;
+                Text {
+                    text: root.topics.length == 0
+                        ? "No manual sections matched '" + root.search-query + "'."
+                        : root.topics.length + " matching topic(s) — click any result to read:";
+                    color: root.topics.length == 0 ? #fbbf24 : #9ca3af;
+                    font-size: 11px;
+                }
+                for hit in root.topics : Rectangle {
+                    background: hit.id == root.active-topic-id ? #03ef9b.transparentize(88%) : #151b2f;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: hit.id == root.active-topic-id ? #03ef9b : #252e4a;
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.select-topic(hit.id); }
+                    }
+                    VerticalLayout {
+                        padding: 8px;
+                        spacing: 3px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            Text { text: hit.id; color: #03ef9b; font-family: "Consolas"; font-size: 11px; font-weight: 700; vertical-alignment: center; }
+                            Text { text: hit.title; color: #f5f7fb; font-size: 12px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                            PillBadge { text: hit.category; accent: #4182c9; }
+                        }
+                        if hit.snippet != "" : Text {
+                            text: hit.snippet;
+                            color: #9ca3af;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Card 2: Structured Linux `man`-Style Document Reader
+    Card {
+        VerticalLayout {
+            padding: 18px;
+            spacing: 12px;
+
+            // Man-Page Masthead
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: 8px;
+                VerticalLayout {
+                    spacing: 4px;
+                    horizontal-stretch: 1;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        PillBadge { text: root.page-header; accent: #03ef9b; }
+                        PillBadge { text: root.page-category; accent: #4182c9; }
+                    }
+                    Text {
+                        text: root.page-title;
+                        color: #f5f7fb;
+                        font-size: 16px;
+                        font-weight: 800;
+                        wrap: word-wrap;
+                    }
+                    if root.page-summary != "" : Text {
+                        text: root.page-summary;
+                        color: #9ca3af;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: end;
+                    ActionChip {
+                        text: root.raw-markdown-mode ? "Formatted View" : "Raw Markdown";
+                        active: root.raw-markdown-mode;
+                        clicked => { root.raw-markdown-mode = !root.raw-markdown-mode; }
+                    }
+                    ActionChip {
+                        text: "Copy Page";
+                        clicked => { root.copy-text(root.page-markdown); }
+                    }
+                }
+            }
+
+            Rectangle { height: 1px; background: #232a42; }
+
+            // Raw Markdown View
+            if root.raw-markdown-mode : Rectangle {
+                background: #080b14;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: #1f2740;
+                VerticalLayout {
+                    padding: 12px;
+                    TextInput {
+                        read-only: true;
+                        wrap: word-wrap;
+                        color: #d1d5db;
+                        font-family: "Consolas";
+                        font-size: 11px;
+                        text: root.page-markdown;
+                    }
+                }
+            }
+
+            // Formatted Linux `man`-Page View
+            if !root.raw-markdown-mode : VerticalLayout {
+                spacing: 10px;
+
+                // Quick Synopsis Box with 1-click Copy
+                if root.page-synopsis != "" : Rectangle {
+                    background: #080b14;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: #232f4f;
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 6px;
+                        HorizontalLayout {
+                            alignment: space-between;
+                            Text {
+                                text: "SYNOPSIS";
+                                color: #03ef9b;
+                                font-family: "Consolas";
+                                font-size: 11px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                            ActionChip {
+                                text: "Copy";
+                                clicked => { root.copy-text(root.page-synopsis); }
+                            }
+                        }
+                        Text {
+                            text: root.page-synopsis;
+                            color: #e5e7eb;
+                            font-family: "Consolas";
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                // Quick Copy Examples Deck
+                if root.page-examples.length > 0 : VerticalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: "QUICK EXAMPLES (1-CLICK COPY)";
+                        color: #03ef9b;
+                        font-family: "Consolas";
+                        font-size: 11px;
+                        font-weight: 700;
+                    }
+                    for ex in root.page-examples : Rectangle {
+                        background: #0b1020;
+                        border-radius: 7px;
+                        border-width: 1px;
+                        border-color: #202a46;
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 6px;
+                            HorizontalLayout {
+                                alignment: space-between;
+                                spacing: 8px;
+                                Text {
+                                    text: ex.caption != "" ? ex.caption : "Example command";
+                                    color: #cbd5e1;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                    wrap: word-wrap;
+                                }
+                                ActionChip {
+                                    text: "Copy Command";
+                                    active: true;
+                                    clicked => { root.copy-text(ex.command); }
+                                }
+                            }
+                            Rectangle {
+                                background: #070a12;
+                                border-radius: 5px;
+                                VerticalLayout {
+                                    padding: 8px;
+                                    Text {
+                                        text: ex.command;
+                                        color: #03ef9b;
+                                        font-family: "Consolas";
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Rectangle { height: 1px; background: #1e263d; }
+
+                // Full Structured Manual Sections (from omenmon_core::manual::ManBlock)
+                for blk in root.page-blocks : VerticalLayout {
+                    if blk.kind == "heading" : VerticalLayout {
+                        padding-top: blk.level <= 2 ? 8px : 4px;
+                        Text {
+                            text: blk.text;
+                            color: blk.level <= 2 ? #03ef9b : #e5e7eb;
+                            font-family: blk.level <= 2 ? "Consolas" : "Segoe UI";
+                            font-size: blk.level <= 2 ? 12px : 13px;
+                            font-weight: 700;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    if blk.kind == "paragraph" : Text {
+                        text: blk.text;
+                        color: #d1d5db;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+
+                    if blk.kind == "bullet" : HorizontalLayout {
+                        padding-left: 8px;
+                        spacing: 8px;
+                        alignment: start;
+                        Text {
+                            text: "•";
+                            color: #03ef9b;
+                            font-size: 12px;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: blk.text;
+                            color: #d1d5db;
+                            font-size: 12px;
+                            horizontal-stretch: 1;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    if blk.kind == "callout" : Rectangle {
+                        background: #2b1f09;
+                        border-radius: 7px;
+                        border-width: 1px;
+                        border-color: #b45309;
+                        HorizontalLayout {
+                            padding: 10px;
+                            spacing: 10px;
+                            Rectangle {
+                                width: 3px;
+                                background: #f59e0b;
+                                border-radius: 2px;
+                            }
+                            Text {
+                                text: blk.text;
+                                color: #fde68a;
+                                font-size: 12px;
+                                horizontal-stretch: 1;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    if blk.kind == "code" : Rectangle {
+                        background: #080b14;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: #1f2740;
+                        HorizontalLayout {
+                            padding: 9px;
+                            spacing: 8px;
+                            alignment: space-between;
+                            Text {
+                                text: blk.text;
+                                color: #93c5fd;
+                                font-family: "Consolas";
+                                font-size: 11px;
+                                horizontal-stretch: 1;
+                                wrap: word-wrap;
+                            }
+                            ActionChip {
+                                text: "Copy";
+                                clicked => { root.copy-text(blk.text); }
+                            }
+                        }
+                    }
+                }
+
+                // Clickable SEE ALSO chips
+                if root.page-see-also.length > 0 : VerticalLayout {
+                    padding-top: 8px;
+                    spacing: 6px;
+                    Rectangle { height: 1px; background: #1e263d; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
+                        Text {
+                            text: "SEE ALSO:";
+                            color: #9ca3af;
+                            font-family: "Consolas";
+                            font-size: 11px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                        for ref-topic in root.page-see-also : ActionChip {
+                            text: ref-topic;
+                            active-accent: #4182c9;
+                            clicked => { root.select-topic(ref-topic); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -83,8 +83,23 @@ pub fn fan_mode_display_name(mode: FanMode) -> String {
     }
 }
 
-/// Windows power broadcast events forwarded from the hidden message-only Win32 listener
-/// into `HardwareActor`.
+/// Plain-language sensor display label for everyday users alongside canonical EC/BIOS code.
+pub fn friendly_sensor_label(raw_name: &str) -> &'static str {
+    match raw_name.trim().to_ascii_uppercase().as_str() {
+        "CPUT" => "CPU",
+        "GPTM" => "GPU",
+        "BIOS" => "Package",
+        "RTMP" => "Board",
+        "TMP1" => "Chassis",
+        "TNT2" => "Aux 2",
+        "TNT3" => "Aux 3",
+        "TNT4" => "Aux 4",
+        "TNT5" => "Aux 5",
+        _ => "Sensor",
+    }
+}
+
+/// Windows power broadcast events forwarded from the hidden Win32 listener into `HardwareActor`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerEvent {
     Suspend,
@@ -275,6 +290,7 @@ pub struct MonitorSnapshot {
     pub product_name: String,
     pub board_id: String,
     pub preset_display_name: String,
+    pub temp_policy_label: String,
     pub unknown_model: bool,
     pub is_admin: bool,
     pub ec_available: bool,
@@ -296,6 +312,7 @@ pub struct MonitorSnapshot {
     pub gpu_rpm: u16,
     pub fan_levels: (u8, u8),
     pub manual_fan_percent: u8,
+    pub manual_override_active: bool,
     pub fan_mode: String,
     pub is_fan_max: bool,
     pub is_fan_off: bool,
@@ -330,17 +347,20 @@ pub struct MonitorSnapshot {
 
     pub ec_dump: [u8; 256],
     pub ec_diff: [bool; 256],
+    pub ec_dump_seq: u64,
     pub ec_trace: Vec<EcTraceEntry>,
     pub ec_last_read: Option<(u8, u8)>,
 
     pub guards: GuardStatus,
     pub tasks: TaskStatuses,
     pub config: AppConfig,
+    pub settings_sync_seq: u64,
     pub last_warning: Option<String>,
     pub status_message: String,
     pub autocal: AutoCalProgress,
     pub diag_markdown: String,
     pub diag_title: String,
+    pub diag_is_probe: bool,
 
     pub notification_seq: u64,
     pub notification_title: String,
@@ -367,6 +387,7 @@ impl Default for MonitorSnapshot {
             product_name: "HP Omen / Victus".into(),
             board_id: "Detecting...".into(),
             preset_display_name: "Default".into(),
+            temp_policy_label: "CPU Package (EC + BIOS Peak)".into(),
             unknown_model: false,
             is_admin: false,
             ec_available: false,
@@ -386,6 +407,7 @@ impl Default for MonitorSnapshot {
             gpu_rpm: 0,
             fan_levels: (0, 0),
             manual_fan_percent: 0,
+            manual_override_active: false,
             fan_mode: "Default".into(),
             is_fan_max: false,
             is_fan_off: false,
@@ -417,16 +439,19 @@ impl Default for MonitorSnapshot {
             color_preset_names,
             ec_dump: [0u8; 256],
             ec_diff: [false; 256],
+            ec_dump_seq: 0,
             ec_trace: Vec::new(),
             ec_last_read: None,
             guards: GuardStatus::default(),
             tasks: TaskStatuses::default(),
             config: cfg,
+            settings_sync_seq: 0,
             last_warning: None,
             status_message: "Initializing hardware interface...".into(),
             autocal: AutoCalProgress::default(),
             diag_markdown: String::new(),
             diag_title: String::new(),
+            diag_is_probe: false,
             notification_seq: 0,
             notification_title: String::new(),
             notification_body: String::new(),

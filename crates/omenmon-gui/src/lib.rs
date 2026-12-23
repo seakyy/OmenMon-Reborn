@@ -1,4 +1,5 @@
 pub mod actor;
+pub mod help_model;
 pub mod ipc;
 pub mod state;
 pub mod tray;
@@ -12,6 +13,7 @@ pub mod slint_ui {
 
 #[cfg(test)]
 mod visual_tests {
+    use crate::help_model;
     use crate::slint_ui::{CurvePointItem, EcByteCell, EcTraceRow, MainWindow, SensorItem};
     use slint::platform::software_renderer::{
         MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType,
@@ -36,6 +38,8 @@ mod visual_tests {
         w.set_product_name("HP OMEN 16 (2022, i9-12900H)".into());
         w.set_board_id("8A4C".into());
         w.set_preset_display_name("Omen 16 (2022)".into());
+        w.set_temp_policy_label("CPU Package (EC + BIOS Peak)".into());
+        w.set_active_guards_summary("Glitch + AC Guard".into());
         w.set_unknown_model(false);
         w.set_is_admin(true);
         w.set_ec_available(true);
@@ -69,15 +73,15 @@ mod visual_tests {
         ])));
 
         let sensors = vec![
-            SensorItem { name: "CPUT".into(), source: "EC".into(), reg_hex: "0x57".into(), temp_str: "68°C".into(), use_flag: true, hot: false },
-            SensorItem { name: "GPTM".into(), source: "EC".into(), reg_hex: "0xB7".into(), temp_str: "61°C".into(), use_flag: true, hot: false },
-            SensorItem { name: "BIOS".into(), source: "BIOS".into(), reg_hex: "WMI".into(), temp_str: "67°C".into(), use_flag: true, hot: false },
-            SensorItem { name: "RTMP".into(), source: "EC".into(), reg_hex: "0x58".into(), temp_str: "52°C".into(), use_flag: true, hot: false },
-            SensorItem { name: "TMP1".into(), source: "EC".into(), reg_hex: "0x59".into(), temp_str: "49°C".into(), use_flag: true, hot: false },
-            SensorItem { name: "TNT2".into(), source: "EC".into(), reg_hex: "0x47".into(), temp_str: "84°C".into(), use_flag: false, hot: false },
-            SensorItem { name: "TNT3".into(), source: "EC".into(), reg_hex: "0x48".into(), temp_str: "97°C".into(), use_flag: false, hot: true },
-            SensorItem { name: "TNT4".into(), source: "EC".into(), reg_hex: "0x49".into(), temp_str: "N/A".into(), use_flag: false, hot: false },
-            SensorItem { name: "TNT5".into(), source: "EC".into(), reg_hex: "0x4B".into(), temp_str: "N/A".into(), use_flag: false, hot: false },
+            SensorItem { name: "CPUT".into(), friendly_name: "CPU".into(), source: "EC".into(), reg_hex: "0x57".into(), temp_str: "68°C".into(), use_flag: true, hot: false },
+            SensorItem { name: "GPTM".into(), friendly_name: "GPU".into(), source: "EC".into(), reg_hex: "0xB7".into(), temp_str: "61°C".into(), use_flag: true, hot: false },
+            SensorItem { name: "BIOS".into(), friendly_name: "Package".into(), source: "BIOS".into(), reg_hex: "WMI".into(), temp_str: "67°C".into(), use_flag: true, hot: false },
+            SensorItem { name: "RTMP".into(), friendly_name: "Board".into(), source: "EC".into(), reg_hex: "0x58".into(), temp_str: "52°C".into(), use_flag: true, hot: false },
+            SensorItem { name: "TMP1".into(), friendly_name: "Chassis".into(), source: "EC".into(), reg_hex: "0x59".into(), temp_str: "49°C".into(), use_flag: true, hot: false },
+            SensorItem { name: "TNT2".into(), friendly_name: "Aux 2".into(), source: "EC".into(), reg_hex: "0x47".into(), temp_str: "84°C".into(), use_flag: false, hot: false },
+            SensorItem { name: "TNT3".into(), friendly_name: "Aux 3".into(), source: "EC".into(), reg_hex: "0x48".into(), temp_str: "97°C".into(), use_flag: false, hot: true },
+            SensorItem { name: "TNT4".into(), friendly_name: "Aux 4".into(), source: "EC".into(), reg_hex: "0x49".into(), temp_str: "N/A".into(), use_flag: false, hot: false },
+            SensorItem { name: "TNT5".into(), friendly_name: "Aux 5".into(), source: "EC".into(), reg_hex: "0x4B".into(), temp_str: "N/A".into(), use_flag: false, hot: false },
         ];
         w.set_sensors(ModelRc::new(VecModel::from(sensors)));
 
@@ -94,6 +98,7 @@ mod visual_tests {
         w.set_editing_gpu_power("Maximum".into());
 
         w.set_gpu_mode("Hybrid".into());
+        w.set_gpu_mode_supported(true);
         w.set_gpu_power("Maximum".into());
         w.set_pl1_limit(65);
         w.set_pl4_limit(115);
@@ -112,6 +117,10 @@ mod visual_tests {
         w.set_zone1_color(Color::from_rgb_u8(0x41, 0x82, 0xC9));
         w.set_zone2_color(Color::from_rgb_u8(0x88, 0x04, 0xFF));
         w.set_zone3_color(Color::from_rgb_u8(0xFF, 0x2A, 0x5F));
+        w.set_selected_rgb_zone(3);
+        w.set_rgb_slider_r(0xFF);
+        w.set_rgb_slider_g(0x2A);
+        w.set_rgb_slider_b(0x5F);
         w.set_hex_input("03EF9B:4182C9:8804FF:FF2A5F".into());
         w.set_color_preset_names(ModelRc::new(VecModel::from(vec![
             SharedString::from("DefaultApp"),
@@ -148,10 +157,54 @@ mod visual_tests {
             EcTraceRow { delta: "-12 ms".into(), op: "READ".into(), reg: "0xB0".into(), val: "0x48".into() },
             EcTraceRow { delta: "-28 ms".into(), op: "WRITE".into(), reg: "0x34".into(), val: "0x22".into() },
         ])));
+
+        // Populate Help & Manual directly from canonical embedded docs/MANUAL.md
+        help_model::init_help_view(w);
+        help_model::load_help_topic(w, "fan");
+    }
+
+    fn render_and_check(
+        sw_window: &MinimalSoftwareWindow,
+        w: usize,
+        h: usize,
+        buf: &mut [PremultipliedRgbaColor],
+    ) -> (u64, Vec<u8>) {
+        sw_window.request_redraw();
+        slint::platform::update_timers_and_animations();
+        let rendered = sw_window.draw_if_needed(|renderer| {
+            renderer.render(buf, w);
+        });
+        assert!(rendered, "Slint software renderer failed to draw frame");
+
+        let mut rgba = Vec::with_capacity(w * h * 4);
+        let mut checksum = 0u64;
+        let mut non_bg_pixels = 0usize;
+        for px in buf.iter() {
+            rgba.push(px.red);
+            rgba.push(px.green);
+            rgba.push(px.blue);
+            rgba.push(255);
+            checksum = checksum
+                .wrapping_mul(31)
+                .wrapping_add(u64::from(px.red))
+                .wrapping_add(u64::from(px.green) << 8)
+                .wrapping_add(u64::from(px.blue) << 16);
+            if px.red != 0x07 || px.green != 0x09 || px.blue != 0x0f {
+                non_bg_pixels += 1;
+            }
+        }
+        assert!(
+            non_bg_pixels > 40_000,
+            "Frame rendered mostly blank ({} non-bg px at {}x{})",
+            non_bg_pixels,
+            w,
+            h
+        );
+        (checksum, rgba)
     }
 
     #[test]
-    fn test_software_renderer_all_6_tabs_render_cleanly() {
+    fn test_software_renderer_all_7_tabs_and_min_width_render_cleanly() {
         const W: usize = 1100;
         const H: usize = 720;
 
@@ -167,50 +220,23 @@ mod visual_tests {
         main_window.show().expect("Show headless window");
 
         let out_dir: Option<PathBuf> = std::env::var_os("OMENMON_SNAPSHOT_DIR").map(PathBuf::from);
-        let tabs: &[(i32, &str)] = &[
-            (0, "tab0_dashboard.png"),
-            (1, "tab1_fan_curves.png"),
-            (2, "tab2_power_gpu.png"),
-            (3, "tab3_lighting.png"),
-            (4, "tab4_ec_registers.png"),
-            (5, "tab5_settings.png"),
+        let tabs: &[(i32, bool, &str)] = &[
+            (0, false, "tab0_dashboard.png"),
+            (1, false, "tab1_fan_curves.png"),
+            (2, false, "tab2_power_gpu.png"),
+            (3, false, "tab3_lighting.png"),
+            (4, true, "tab4_ec_registers.png"),
+            (5, false, "tab5_settings.png"),
+            (6, false, "tab6_help.png"),
         ];
 
         let prev_checksum = RefCell::new(0u64);
         let mut buf = vec![PremultipliedRgbaColor::default(); W * H];
 
-        for &(tab_idx, filename) in tabs {
+        for &(tab_idx, adv_mode, filename) in tabs {
+            main_window.set_advanced_mode(adv_mode);
             main_window.set_active_tab(tab_idx);
-            sw_window.request_redraw();
-            slint::platform::update_timers_and_animations();
-            let rendered = sw_window.draw_if_needed(|renderer| {
-                renderer.render(&mut buf, W);
-            });
-            assert!(rendered, "Tab {} failed to render", tab_idx);
-
-            let mut rgba = Vec::with_capacity(W * H * 4);
-            let mut checksum = 0u64;
-            let mut non_bg_pixels = 0usize;
-            for px in &buf {
-                rgba.push(px.red);
-                rgba.push(px.green);
-                rgba.push(px.blue);
-                rgba.push(255);
-                checksum = checksum
-                    .wrapping_mul(31)
-                    .wrapping_add(u64::from(px.red))
-                    .wrapping_add(u64::from(px.green) << 8)
-                    .wrapping_add(u64::from(px.blue) << 16);
-                if px.red != 0x07 || px.green != 0x09 || px.blue != 0x0f {
-                    non_bg_pixels += 1;
-                }
-            }
-            assert!(
-                non_bg_pixels > 50_000,
-                "Tab {} rendered mostly blank ({} non-bg px)",
-                tab_idx,
-                non_bg_pixels
-            );
+            let (checksum, rgba) = render_and_check(&sw_window, W, H, &mut buf);
             assert_ne!(
                 checksum,
                 *prev_checksum.borrow(),
@@ -226,6 +252,27 @@ mod visual_tests {
                 img.save(dir.join(filename))
                     .expect("Save rendered tab PNG snapshot");
             }
+        }
+
+        // Verify Help search filtering updates topics & renders cleanly
+        help_model::update_help_search(&main_window, "freeze");
+        main_window.set_help_search_query("freeze".into());
+        main_window.set_active_tab(6);
+        let (search_checksum, _) = render_and_check(&sw_window, W, H, &mut buf);
+        assert_ne!(search_checksum, *prev_checksum.borrow());
+
+        // Verify narrow minimum window size (880x660) renders every tab cleanly without panic/clipping
+        const NW: usize = 880;
+        const NH: usize = 660;
+        sw_window.set_size(PhysicalSize::new(NW as u32, NH as u32));
+        main_window.set_help_search_query("".into());
+        help_model::update_help_search(&main_window, "");
+        help_model::load_help_topic(&main_window, "fan");
+        let mut narrow_buf = vec![PremultipliedRgbaColor::default(); NW * NH];
+        for &(tab_idx, adv_mode, _) in tabs {
+            main_window.set_advanced_mode(adv_mode);
+            main_window.set_active_tab(tab_idx);
+            let _ = render_and_check(&sw_window, NW, NH, &mut narrow_buf);
         }
     }
 }

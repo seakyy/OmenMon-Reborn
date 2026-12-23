@@ -6,36 +6,41 @@ use omenmon_core::hw::bios_types::{FanMode, GpuPowerLevel, RgbColor};
 use omenmon_core::hw::ec_trace::EcTraceOp;
 use omenmon_core::hw::traits::TaskKind;
 use omenmon_core::os::single_instance::SingleInstanceLock;
+use omenmon_core::write_crash_log;
 use omenmon_gui::actor::{copy_text_to_clipboard, ActorCommand, HardwareActor};
+use omenmon_gui::help_model;
 use omenmon_gui::ipc::{send_ipc_command_with_retry, IpcCommand, IpcServer, IPC_PIPE_NAME};
 use omenmon_gui::slint_ui::{CurvePointItem, EcByteCell, EcTraceRow, MainWindow, SensorItem};
 use omenmon_gui::state::{
-    format_color_table_hex, MonitorSnapshot, PowerEvent, SettingsUpdate, UiAction,
+    format_color_table_hex, friendly_sensor_label, MonitorSnapshot, PowerEvent, SettingsUpdate,
+    UiAction,
 };
 use omenmon_gui::tray::{SystemTray, TrayAction, TraySettingToggle};
 use omenmon_gui::tray_icon_gen::celsius_to_fahrenheit;
+#[cfg(not(debug_assertions))]
+use omenmon_gui::win32_ui::{default_gui_log_path, RotatingLogWriter};
 use omenmon_gui::win32_ui::{
     apply_dark_titlebar, find_current_thread_main_hwnd, is_valid_hwnd, pick_open_file,
     pick_save_file, trim_working_set, TrayBalloonNotifier,
 };
-use slint::{CloseRequestResponse, Color, ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{CloseRequestResponse, Color, ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     IsWindowVisible, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-    SetWindowPos, ShowWindow, TranslateMessage, HWND_MESSAGE, HWND_NOTOPMOST, HWND_TOPMOST, MSG,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_RESTORE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_DESTROY, WM_POWERBROADCAST, WM_QUIT, WNDCLASSW,
+    SetWindowPos, ShowWindow, TranslateMessage, HWND_NOTOPMOST, HWND_TOPMOST, MSG, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SW_RESTORE, SW_SHOW, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY,
+    WM_ENDSESSION, WM_POWERBROADCAST, WM_QUERYENDSESSION, WNDCLASSW, WS_OVERLAPPED,
 };
 
 const PBT_APMSUSPEND: usize = 0x0004;
@@ -51,25 +56,113 @@ thread_local! {
     static CACHED_HWND: RefCell<Option<HWND>> = const { RefCell::new(None) };
     static DARK_TITLEBAR_APPLIED: RefCell<bool> = const { RefCell::new(false) };
     static LAST_STAY_ON_TOP: RefCell<bool> = const { RefCell::new(false) };
-    static INITIAL_SETTINGS_SYNCED: RefCell<bool> = const { RefCell::new(false) };
+    static LAST_SETTINGS_SYNC_SEQ: RefCell<u64> = const { RefCell::new(0) };
+    static LAST_EC_DUMP_SEQ: RefCell<u64> = const { RefCell::new(0) };
     static UNKNOWN_MODEL_PROMPTED: RefCell<bool> = const { RefCell::new(false) };
     static LAST_NOTIFICATION_SEQ: RefCell<u64> = const { RefCell::new(0) };
     static LAST_UI_ACTION_SEQ: RefCell<u64> = const { RefCell::new(0) };
     static LAST_HEX_SYNCED: RefCell<String> = const { RefCell::new(String::new()) };
+    static TOAST_GEN: RefCell<u64> = const { RefCell::new(0) };
 }
 
 static POWER_TX: OnceLock<Sender<ActorCommand>> = OnceLock::new();
+static SHUTDOWN_COMPLETE: AtomicBool = AtomicBool::new(false);
+
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".into());
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "non-string panic payload".into()
+        };
+        let details = format!("Location: {}\nMessage: {}", loc, payload);
+        let _ = write_crash_log("omenmon-gui", &details);
+
+        // Best-effort emergency fan restore on panic so fans are never left stuck in manual/off.
+        if let Some(tx) = POWER_TX.get() {
+            let _ = tx.send(ActorCommand::Shutdown);
+        }
+    }));
+}
+
+fn init_logging() {
+    #[cfg(not(debug_assertions))]
+    {
+        let writer = RotatingLogWriter::new(default_gui_log_path());
+        let _ = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(writer)
+            .try_init();
+    }
+    #[cfg(debug_assertions)]
+    {
+        let _ = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .try_init();
+    }
+}
+
+fn parse_start_flags(args: &[String]) -> (bool, bool) {
+    let mut start_minimized = false;
+    let mut toggle_flag = false;
+
+    for (i, arg) in args.iter().enumerate().skip(1) {
+        let lower = arg.to_ascii_lowercase();
+        if matches!(lower.as_str(), "--minimize" | "-m" | "--hide" | "-minimize") {
+            start_minimized = true;
+        } else if matches!(lower.as_str(), "--toggle" | "-t" | "-toggle") {
+            toggle_flag = true;
+        } else if lower == "-run"
+            && args
+                .get(i + 1)
+                .is_some_and(|next| next.eq_ignore_ascii_case("gui"))
+        {
+            start_minimized = true;
+        }
+    }
+
+    (start_minimized, toggle_flag)
+}
 
 #[derive(Default)]
 struct CurveEditorState {
     programs: Vec<FanProgramConfig>,
     selected_name: String,
+    pending_select_name: Option<String>,
     points: Vec<FanProgramLevelConfig>,
 }
 
 impl CurveEditorState {
     fn sync_from_snapshot(&mut self, snap: &MonitorSnapshot, window: &MainWindow) {
         self.programs = snap.fan_programs.clone();
+
+        if let Some(pending) = self.pending_select_name.clone()
+            && self
+                .programs
+                .iter()
+                .any(|p| p.name.eq_ignore_ascii_case(&pending))
+        {
+            self.pending_select_name = None;
+            self.select(&pending, window);
+            return;
+        }
+
+        if self.programs.is_empty() {
+            self.selected_name.clear();
+            self.points.clear();
+            window.set_selected_program_name("".into());
+            window.set_curve_dirty(false);
+            self.push_points_to_ui(window);
+            return;
+        }
+
         let needs_select = self.selected_name.is_empty()
             || !self
                 .programs
@@ -94,8 +187,60 @@ impl CurveEditorState {
             window.set_selected_program_name(prog.name.into());
             window.set_editing_fan_mode(format!("{:?}", prog.fan_mode).into());
             window.set_editing_gpu_power(format!("{:?}", prog.gpu_power).into());
+            window.set_curve_dirty(false);
             self.push_points_to_ui(window);
         }
+    }
+
+    fn apply_template(&mut self, template: &str, ceiling: u8, window: &MainWindow) {
+        if template.eq_ignore_ascii_case("reset") {
+            let current = self.selected_name.clone();
+            self.select(&current, window);
+            return;
+        }
+
+        let c = |lvl: u8| lvl.min(ceiling);
+        let (mode, gpu_pwr, pts) = match template.to_ascii_lowercase().as_str() {
+            "quiet" => (
+                "Quiet",
+                "Minimum",
+                vec![
+                    FanProgramLevelConfig { temperature: 0, cpu_level: c(0), gpu_level: c(0) },
+                    FanProgramLevelConfig { temperature: 50, cpu_level: c(16), gpu_level: c(14) },
+                    FanProgramLevelConfig { temperature: 65, cpu_level: c(24), gpu_level: c(22) },
+                    FanProgramLevelConfig { temperature: 78, cpu_level: c(34), gpu_level: c(32) },
+                    FanProgramLevelConfig { temperature: 88, cpu_level: c(46), gpu_level: c(44) },
+                ],
+            ),
+            "performance" => (
+                "Performance",
+                "Maximum",
+                vec![
+                    FanProgramLevelConfig { temperature: 0, cpu_level: c(18), gpu_level: c(16) },
+                    FanProgramLevelConfig { temperature: 45, cpu_level: c(28), gpu_level: c(26) },
+                    FanProgramLevelConfig { temperature: 60, cpu_level: c(38), gpu_level: c(36) },
+                    FanProgramLevelConfig { temperature: 72, cpu_level: c(48), gpu_level: c(46) },
+                    FanProgramLevelConfig { temperature: 82, cpu_level: ceiling, gpu_level: ceiling },
+                ],
+            ),
+            _ => (
+                "Default",
+                "Medium",
+                vec![
+                    FanProgramLevelConfig { temperature: 0, cpu_level: c(12), gpu_level: c(10) },
+                    FanProgramLevelConfig { temperature: 50, cpu_level: c(22), gpu_level: c(20) },
+                    FanProgramLevelConfig { temperature: 65, cpu_level: c(34), gpu_level: c(32) },
+                    FanProgramLevelConfig { temperature: 78, cpu_level: c(44), gpu_level: c(42) },
+                    FanProgramLevelConfig { temperature: 88, cpu_level: ceiling, gpu_level: ceiling },
+                ],
+            ),
+        };
+
+        self.points = pts;
+        window.set_editing_fan_mode(mode.into());
+        window.set_editing_gpu_power(gpu_pwr.into());
+        window.set_curve_dirty(true);
+        self.push_points_to_ui(window);
     }
 
     fn drag_canvas(&mut self, pen_is_gpu: bool, temp_c: u8, level: u8, ceiling: u8) {
@@ -110,7 +255,6 @@ impl CurveEditorState {
             return;
         }
 
-        // Update the nearest existing stop point along the X (temperature) axis
         if let Some((best_idx, _)) = self
             .points
             .iter()
@@ -255,41 +399,60 @@ fn show_toast_and_balloon(
     window.set_toast_is_warning(is_warning);
     window.set_toast_visible(true);
 
+    let toast_gen = TOAST_GEN.with(|g| {
+        let mut cur = g.borrow_mut();
+        *cur = cur.saturating_add(1);
+        *cur
+    });
     let weak = window.as_weak();
-    let expected_body = body.to_string();
     slint::Timer::single_shot(Duration::from_secs(5), move || {
-        if let Some(w) = weak.upgrade()
-            && w.get_toast_body().as_str() == expected_body
-        {
+        let same_gen = TOAST_GEN.with(|g| *g.borrow() == toast_gen);
+        if same_gen && let Some(w) = weak.upgrade() {
             w.set_toast_visible(false);
         }
     });
 
-    BALLOON_NOTIFIER.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        if guard.is_none() {
-            *guard = TrayBalloonNotifier::new();
+    // Only raise a transient OS tray balloon when the main GUI window is hidden to tray,
+    // and auto-remove the helper icon once the toast duration expires (zero ghost icon leak).
+    let visible = WINDOW_VISIBLE.with(|v| *v.borrow());
+    if !visible && tip_duration_ms > 0 {
+        let balloon_gen = BALLOON_NOTIFIER.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            if guard.is_none() {
+                *guard = TrayBalloonNotifier::new();
+            }
+            guard
+                .as_mut()
+                .map(|notifier| notifier.notify(title, body, is_warning, tip_duration_ms))
+        });
+
+        if let Some(bg) = balloon_gen {
+            let cleanup_ms = u64::from(tip_duration_ms.clamp(3000, 10_000)) + 1000;
+            slint::Timer::single_shot(Duration::from_millis(cleanup_ms), move || {
+                BALLOON_NOTIFIER.with(|cell| {
+                    if let Some(ref mut notifier) = *cell.borrow_mut() {
+                        notifier.remove_if_generation(bg);
+                    }
+                });
+            });
         }
-        if let Some(ref mut notifier) = *guard {
-            notifier.notify(title, body, is_warning, tip_duration_ms);
-        }
-    });
+    }
 }
 
-/// Hidden message-only Win32 window receiving `WM_POWERBROADCAST` events.
+/// Hidden top-level Win32 window receiving OS broadcasts (`WM_POWERBROADCAST`,
+/// `WM_QUERYENDSESSION`, `WM_ENDSESSION`).
+///
+/// Uses a hidden top-level `WS_OVERLAPPED` window (`hwndParent = None`) rather than
+/// `HWND_MESSAGE` because Windows does NOT deliver broadcast messages to message-only windows.
 struct PowerBroadcastListener {
-    hwnd_raw: Arc<std::sync::atomic::AtomicUsize>,
-    stop: Arc<AtomicBool>,
+    hwnd_raw: usize,
     thread: Option<JoinHandle<()>>,
 }
 
 impl PowerBroadcastListener {
     fn start(tx: Sender<ActorCommand>) -> Self {
         let _ = POWER_TX.set(tx);
-        let hwnd_raw = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
-        let hwnd_clone = Arc::clone(&hwnd_raw);
-        let stop_clone = Arc::clone(&stop);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<usize>(1);
 
         let thread = std::thread::Builder::new()
             .name("omenmon-power-listener".into())
@@ -308,48 +471,46 @@ impl PowerBroadcastListener {
                     WINDOW_EX_STYLE(0),
                     class_name,
                     w!("OmenMonPowerHidden"),
-                    WINDOW_STYLE(0),
+                    WS_OVERLAPPED,
                     0,
                     0,
                     0,
                     0,
-                    Some(HWND_MESSAGE),
+                    None,
                     None,
                     Some(hinst.into()),
                     None,
                 ) else {
                     tracing::warn!("Failed to create hidden WM_POWERBROADCAST listener window");
+                    let _ = ready_tx.send(0);
                     return;
                 };
 
-                hwnd_clone.store(hwnd.0 as usize, Ordering::SeqCst);
+                let _ = ready_tx.send(hwnd.0 as usize);
 
                 let mut msg = MSG::default();
-                while !stop_clone.load(Ordering::SeqCst)
-                    && GetMessageW(&mut msg, None, 0, 0).as_bool()
-                {
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
-
-                let _ = DestroyWindow(hwnd);
             })
             .ok();
 
-        Self {
-            hwnd_raw,
-            stop,
-            thread,
-        }
+        let hwnd_raw = if thread.is_some() {
+            ready_rx.recv_timeout(Duration::from_secs(2)).unwrap_or(0)
+        } else {
+            0
+        };
+
+        Self { hwnd_raw, thread }
     }
 
     fn stop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        let raw = self.hwnd_raw.load(Ordering::SeqCst);
-        if raw != 0 {
-            let hwnd = HWND(raw as *mut std::ffi::c_void);
+        if self.hwnd_raw != 0 {
+            let hwnd = HWND(self.hwnd_raw as *mut std::ffi::c_void);
+            self.hwnd_raw = 0;
             unsafe {
-                let _ = PostMessageW(Some(hwnd), WM_QUIT, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
         }
         if let Some(handle) = self.thread.take() {
@@ -388,6 +549,32 @@ unsafe extern "system" fn power_wnd_proc(
             }
             LRESULT(1)
         }
+        WM_QUERYENDSESSION => {
+            // Allow Windows logoff/reboot promptly; actual fan-restore executes on WM_ENDSESSION.
+            LRESULT(1)
+        }
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                if let Some(tx) = POWER_TX.get() {
+                    let _ = tx.send(ActorCommand::Shutdown);
+                }
+                let _ = slint::invoke_from_event_loop(|| {
+                    let _ = slint::quit_event_loop();
+                });
+                // Give main teardown up to 2s to finish restoring fans cleanly before OS exit.
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !SHUTDOWN_COMPLETE.load(Ordering::Acquire) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            LRESULT(0)
+        }
         WM_DESTROY => {
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
@@ -418,6 +605,32 @@ fn parse_hex_u8(input: &str) -> Option<u8> {
     u8::from_str_radix(trimmed, 16).ok()
 }
 
+fn build_active_guards_summary(cfg: &AppConfig) -> String {
+    let mut parts = Vec::new();
+    if cfg.battery_glitch_guard {
+        parts.push("Glitch");
+    }
+    if cfg.ac_flicker_guard {
+        parts.push("AC");
+    }
+    if cfg.thermal_panic_enabled {
+        parts.push("Panic");
+    }
+    if parts.is_empty() {
+        "None".into()
+    } else {
+        parts.join(" + ")
+    }
+}
+
+fn sync_rgb_sliders_for_selected_zone(w: &MainWindow, snap: &MonitorSnapshot) {
+    let idx = (w.get_selected_rgb_zone().clamp(0, 3)) as usize;
+    let c = snap.color_table.zones[idx];
+    w.set_rgb_slider_r(i32::from(c.red));
+    w.set_rgb_slider_g(i32::from(c.green));
+    w.set_rgb_slider_b(i32::from(c.blue));
+}
+
 fn apply_snapshot_to_ui(
     w: &MainWindow,
     snap: &MonitorSnapshot,
@@ -430,6 +643,8 @@ fn apply_snapshot_to_ui(
     w.set_product_name(snap.product_name.clone().into());
     w.set_board_id(snap.board_id.clone().into());
     w.set_preset_display_name(snap.preset_display_name.clone().into());
+    w.set_temp_policy_label(snap.temp_policy_label.clone().into());
+    w.set_active_guards_summary(build_active_guards_summary(&snap.config).into());
     w.set_unknown_model(snap.unknown_model);
     w.set_is_admin(snap.is_admin);
     w.set_ec_available(snap.ec_available);
@@ -469,7 +684,7 @@ fn apply_snapshot_to_ui(
     w.set_gpu_rpm_str(format!("{}", snap.gpu_rpm).into());
     w.set_gpu_rpm_progress((snap.gpu_rpm as f32) / 6000.0);
 
-    // 9 temperature sensors
+    // 9 temperature sensors (with friendly names; hot only meaningful when use_flag == true)
     let sensor_items: Vec<SensorItem> = snap
         .sensors
         .iter()
@@ -480,6 +695,7 @@ fn apply_snapshot_to_ui(
             };
             SensorItem {
                 name: s.name.clone().into(),
+                friendly_name: friendly_sensor_label(&s.name).into(),
                 source: s.source.clone().into(),
                 reg_hex: if s.source == "BIOS" {
                     "WMI".into()
@@ -488,16 +704,18 @@ fn apply_snapshot_to_ui(
                 },
                 temp_str: temp_str.into(),
                 use_flag: s.use_flag,
-                hot: s.temp_c.is_some_and(|t| t >= 85),
+                hot: s.use_flag && s.temp_c.is_some_and(|t| t >= 85),
             }
         })
         .collect();
     w.set_sensors(ModelRc::new(VecModel::from(sensor_items)));
 
-    // Fan status
+    // Fan status (sync manual_fan_percent + manual_override_active cleanly!)
     w.set_current_fan_mode(snap.fan_mode.clone().into());
     w.set_is_fan_max(snap.is_fan_max);
     w.set_is_fan_off(snap.is_fan_off);
+    w.set_manual_override_active(snap.manual_override_active);
+    w.set_manual_fan_percent(i32::from(snap.manual_fan_percent));
     w.set_active_fan_program(snap.active_fan_program.clone().unwrap_or_default().into());
     let prog_names: Vec<SharedString> = snap
         .fan_program_names
@@ -537,8 +755,11 @@ fn apply_snapshot_to_ui(
             .into(),
     );
 
-    // Lighting (HP Zone 0=Right, 1=Mid, 2=Left, 3=WASD)
+    // Lighting (HP Zone 0=Right, 1=Mid, 2=Left, 3=WASD) + brightness/anim sync
     w.set_backlight_enabled(snap.backlight_enabled);
+    w.set_backlight_brightness(i32::from(snap.backlight_brightness));
+    w.set_anim_mode(i32::from(snap.kbd_anim_mode));
+    w.set_anim_speed(i32::from(snap.kbd_anim_speed));
     w.set_kbd_color_supported(snap.kbd_color_supported);
     w.set_kbd_backlight_supported(snap.kbd_backlight_supported);
     w.set_kbd_unsupported_reason(
@@ -557,6 +778,7 @@ fn apply_snapshot_to_ui(
         if *prev != live_hex {
             *prev = live_hex.clone();
             w.set_hex_input(live_hex.into());
+            sync_rgb_sliders_for_selected_zone(w, snap);
         }
     });
     let presets: Vec<SharedString> = snap
@@ -566,48 +788,62 @@ fn apply_snapshot_to_ui(
         .collect();
     w.set_color_preset_names(ModelRc::new(VecModel::from(presets)));
 
-    // EC 16x16 hex grid (only build/push when EC tab active or dump already populated)
-    let ec_cells: Vec<EcByteCell> = (0..256)
-        .map(|i| EcByteCell {
-            addr: i as i32,
-            hex: format!("{:02X}", snap.ec_dump[i]).into(),
-            changed: snap.ec_diff[i],
-        })
-        .collect();
-    w.set_ec_bytes(ModelRc::new(VecModel::from(ec_cells)));
+    // EC 16x16 hex grid — ONLY rebuild 256-cell VecModel when EC tab is active & dump changed!
+    let on_ec_tab = WINDOW_VISIBLE.with(|v| *v.borrow()) && w.get_active_tab() == 4;
+    if on_ec_tab {
+        let should_rebuild_ec = LAST_EC_DUMP_SEQ.with(|seq| {
+            let mut prev = seq.borrow_mut();
+            if snap.ec_dump_seq != *prev || w.get_ec_bytes().row_count() != 256 {
+                *prev = snap.ec_dump_seq;
+                true
+            } else {
+                false
+            }
+        });
+        if should_rebuild_ec && snap.ec_dump_seq > 0 {
+            let ec_cells: Vec<EcByteCell> = (0..256)
+                .map(|i| EcByteCell {
+                    addr: i as i32,
+                    hex: format!("{:02X}", snap.ec_dump[i]).into(),
+                    changed: snap.ec_diff[i],
+                })
+                .collect();
+            w.set_ec_bytes(ModelRc::new(VecModel::from(ec_cells)));
+        }
+
+        let newest_ts = snap.ec_trace.last().map(|e| e.timestamp_ms).unwrap_or(0) as i64;
+        let start = snap.ec_trace.len().saturating_sub(24);
+        let trace_rows: Vec<EcTraceRow> = snap.ec_trace[start..]
+            .iter()
+            .rev()
+            .map(|e| EcTraceRow {
+                delta: format!("{} ms", (e.timestamp_ms as i64) - newest_ts).into(),
+                op: match e.op {
+                    EcTraceOp::Read => "READ".into(),
+                    EcTraceOp::Write => "WRITE".into(),
+                },
+                reg: format!("0x{:02X}", e.register).into(),
+                val: format!("0x{:02X}", e.value).into(),
+            })
+            .collect();
+        w.set_ec_trace_rows(ModelRc::new(VecModel::from(trace_rows)));
+    }
     if let Some((reg, val)) = snap.ec_last_read {
         w.set_ec_last_read_str(format!("0x{:02X} = 0x{:02X} ({})", reg, val, val).into());
     }
 
-    // Recent EcTrace entries (newest 24 rows)
-    let newest_ts = snap.ec_trace.last().map(|e| e.timestamp_ms).unwrap_or(0) as i64;
-    let start = snap.ec_trace.len().saturating_sub(24);
-    let trace_rows: Vec<EcTraceRow> = snap.ec_trace[start..]
-        .iter()
-        .rev()
-        .map(|e| EcTraceRow {
-            delta: format!("{} ms", (e.timestamp_ms as i64) - newest_ts).into(),
-            op: match e.op {
-                EcTraceOp::Read => "READ".into(),
-                EcTraceOp::Write => "WRITE".into(),
-            },
-            reg: format!("0x{:02X}", e.register).into(),
-            val: format!("0x{:02X}", e.value).into(),
-        })
-        .collect();
-    w.set_ec_trace_rows(ModelRc::new(VecModel::from(trace_rows)));
-
-    // Sync editable settings text fields once on initial snapshot + booleans/chips always
-    let first_sync = INITIAL_SETTINGS_SYNCED.with(|f| {
-        let mut b = f.borrow_mut();
-        if !*b {
-            *b = true;
+    // Re-sync editable settings text fields & PL1/PL4 on initial snapshot AND after every
+    // Save / ResetSafeDefaults / PL error so clamped values ALWAYS match what is persisted!
+    let should_sync_fields = LAST_SETTINGS_SYNC_SEQ.with(|seq| {
+        let mut prev = seq.borrow_mut();
+        if snap.settings_sync_seq != *prev {
+            *prev = snap.settings_sync_seq;
             true
         } else {
             false
         }
     });
-    if first_sync {
+    if should_sync_fields {
         w.set_pl1_limit(i32::from(snap.pl1_limit));
         w.set_pl4_limit(i32::from(snap.pl4_limit));
         w.set_battery_glitch_drop_pct(format!("{}", snap.config.battery_glitch_drop_percent).into());
@@ -663,7 +899,7 @@ fn apply_snapshot_to_ui(
         w.set_diag_markdown(snap.diag_markdown.clone().into());
     }
 
-    // First-show Unknown Model Auto-Detect prompt (runs at most once per session when visible)
+    // First-show Unknown Model Auto-Detect prompt
     if snap.unknown_model
         && WINDOW_VISIBLE.with(|v| *v.borrow())
         && w.get_active_dialog() == 0
@@ -682,7 +918,7 @@ fn apply_snapshot_to_ui(
         }
     }
 
-    // Dispatch new OSD toast + tray balloon notification once per notification_seq
+    // Dispatch new OSD toast + optional background tray balloon
     if snap.notification_seq > 0 {
         let is_new = LAST_NOTIFICATION_SEQ.with(|seq| {
             let mut cur = seq.borrow_mut();
@@ -812,13 +1048,11 @@ fn trigger_browse_export_profile(name: &str, tx: &Sender<ActorCommand>) {
 }
 
 fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::INFO)
-        .init();
+    install_panic_hook();
+    init_logging();
 
     let args: Vec<String> = std::env::args().collect();
-    let start_minimized = args.iter().any(|a| a == "--minimize" || a == "-m" || a == "--hide");
-    let toggle_flag = args.iter().any(|a| a == "--toggle" || a == "-t");
+    let (start_minimized, toggle_flag) = parse_start_flags(&args);
 
     // Single-instance check using omenmon-core RAII Win32 mutex
     let _instance_lock = match SingleInstanceLock::try_acquire_gui()? {
@@ -838,6 +1072,7 @@ fn main() -> anyhow::Result<()> {
 
     // Initialize Slint MainWindow FIRST on main STA thread (before spawning MTA worker)
     let main_window = MainWindow::new()?;
+    help_model::init_help_view(&main_window);
     let initial_cfg = AppConfig::load_or_default();
 
     thread_local! {
@@ -872,10 +1107,9 @@ fn main() -> anyhow::Result<()> {
     let actor_tx = actor.sender();
     let _ = actor_tx_holder.set(actor_tx.clone());
 
-    // Sync initial visibility so hidden startup does zero unnecessary EC reads
     notify_visibility(&actor_tx, !start_minimized, 0);
 
-    // Start hidden Win32 WM_POWERBROADCAST listener
+    // Start hidden top-level Win32 WM_POWERBROADCAST / WM_ENDSESSION listener
     let mut power_listener = PowerBroadcastListener::start(actor_tx.clone());
 
     // Initialize zero-polling event-driven SystemTray on main STA thread
@@ -1049,6 +1283,15 @@ fn main() -> anyhow::Result<()> {
                         }
                     });
                 }
+                TrayAction::OpenHelp => {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(w) = weak_inner.upgrade() {
+                            w.set_active_dialog(0);
+                            w.set_active_tab(6);
+                            show_main_window(&w, &tx_inner);
+                        }
+                    });
+                }
                 TrayAction::OpenAbout => {
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(w) = weak_inner.upgrade() {
@@ -1085,7 +1328,7 @@ fn main() -> anyhow::Result<()> {
         });
     }
 
-    // Tab navigation & Esc hide-to-tray
+    // Tab navigation, Esc hide-to-tray, global warning dismiss
     {
         let tx = actor_tx.clone();
         main_window.on_active_tab_changed(move |tab| {
@@ -1102,8 +1345,14 @@ fn main() -> anyhow::Result<()> {
             }
         });
     }
+    {
+        let tx = actor_tx.clone();
+        main_window.on_clear_warning(move || {
+            let _ = tx.send(ActorCommand::ClearWarning);
+        });
+    }
 
-    // Bind Slint UI Callbacks -> ActorCommand (non-blocking)
+    // Dashboard cooling callbacks
     {
         let tx = actor_tx.clone();
         main_window.on_set_fan_mode(move |mode| {
@@ -1141,7 +1390,7 @@ fn main() -> anyhow::Result<()> {
         });
     }
 
-    // Fan Curve Editor callbacks (with dynamic fan_writable_ceiling clamping + 2D drag canvas + Win32 dialogs)
+    // Fan Curve Editor callbacks
     {
         let weak = main_window.as_weak();
         main_window.on_select_program(move |name| {
@@ -1173,6 +1422,7 @@ fn main() -> anyhow::Result<()> {
                     FanProgramLevelConfig { temperature: 85, cpu_level: ceiling, gpu_level: ceiling },
                 ],
             };
+            CURVE_STATE.with(|cs| cs.borrow_mut().pending_select_name = Some(trimmed.to_string()));
             let _ = tx.send(ActorCommand::SaveFanProgram(prog));
         });
     }
@@ -1184,18 +1434,43 @@ fn main() -> anyhow::Result<()> {
     }
     {
         let weak = main_window.as_weak();
+        main_window.on_apply_curve_template(move |tpl| {
+            if let Some(w) = weak.upgrade() {
+                let ceiling = w.get_fan_writable_ceiling().clamp(0, 55) as u8;
+                CURVE_STATE.with(|cs| cs.borrow_mut().apply_template(tpl.as_str(), ceiling, &w));
+            }
+        });
+    }
+    {
+        let weak = main_window.as_weak();
         main_window.on_update_curve_point(move |idx, temp, cpu, gpu| {
             if let Some(w) = weak.upgrade() {
                 let ceiling = w.get_fan_writable_ceiling().clamp(0, 55);
                 CURVE_STATE.with(|cs| {
                     let mut st = cs.borrow_mut();
-                    if let Some(pt) = st.points.get_mut(idx as usize) {
-                        pt.temperature = temp.clamp(0, 99) as u8;
+                    let target_idx = idx as usize;
+                    if target_idx < st.points.len() {
+                        let desired_temp = temp.clamp(0, 99) as u8;
+                        let current_temp = st.points[target_idx].temperature;
+                        let new_temp = if desired_temp != current_temp
+                            && st
+                                .points
+                                .iter()
+                                .enumerate()
+                                .any(|(i, p)| i != target_idx && p.temperature == desired_temp)
+                        {
+                            current_temp
+                        } else {
+                            desired_temp
+                        };
+                        let pt = &mut st.points[target_idx];
+                        pt.temperature = new_temp;
                         pt.cpu_level = cpu.clamp(0, ceiling) as u8;
                         pt.gpu_level = gpu.clamp(0, ceiling) as u8;
+                        st.points.sort_by_key(|p| p.temperature);
+                        w.set_curve_dirty(true);
+                        st.push_points_to_ui(&w);
                     }
-                    st.points.sort_by_key(|p| p.temperature);
-                    st.push_points_to_ui(&w);
                 });
             }
         });
@@ -1213,6 +1488,7 @@ fn main() -> anyhow::Result<()> {
                         level.clamp(0, i32::from(ceiling)) as u8,
                         ceiling,
                     );
+                    w.set_curve_dirty(true);
                     st.push_points_to_ui(&w);
                 });
             }
@@ -1220,27 +1496,46 @@ fn main() -> anyhow::Result<()> {
     }
     {
         let weak = main_window.as_weak();
-        main_window.on_add_curve_point(move |temp, cpu, gpu| {
+        main_window.on_add_curve_point_raw(move |temp_s, cpu_s, gpu_s| {
             if let Some(w) = weak.upgrade() {
-                let ceiling = w.get_fan_writable_ceiling().clamp(0, 55);
-                CURVE_STATE.with(|cs| {
-                    let mut st = cs.borrow_mut();
-                    let t = temp.clamp(0, 99) as u8;
-                    let c = cpu.clamp(0, ceiling) as u8;
-                    let g = gpu.clamp(0, ceiling) as u8;
-                    if let Some(existing) = st.points.iter_mut().find(|p| p.temperature == t) {
-                        existing.cpu_level = c;
-                        existing.gpu_level = g;
-                    } else {
-                        st.points.push(FanProgramLevelConfig {
-                            temperature: t,
-                            cpu_level: c,
-                            gpu_level: g,
+                let ceiling = w.get_fan_writable_ceiling().clamp(0, 55) as u8;
+                let parsed_t = temp_s.as_str().trim().parse::<u8>();
+                let parsed_c = cpu_s.as_str().trim().parse::<u8>();
+                let parsed_g = gpu_s.as_str().trim().parse::<u8>();
+                match (parsed_t, parsed_c, parsed_g) {
+                    (Ok(t), Ok(c), Ok(g)) if t <= 99 && c <= ceiling && g <= ceiling => {
+                        CURVE_STATE.with(|cs| {
+                            let mut st = cs.borrow_mut();
+                            if let Some(existing) =
+                                st.points.iter_mut().find(|p| p.temperature == t)
+                            {
+                                existing.cpu_level = c;
+                                existing.gpu_level = g;
+                            } else {
+                                st.points.push(FanProgramLevelConfig {
+                                    temperature: t,
+                                    cpu_level: c,
+                                    gpu_level: g,
+                                });
+                                st.points.sort_by_key(|p| p.temperature);
+                            }
+                            w.set_curve_dirty(true);
+                            st.push_points_to_ui(&w);
                         });
-                        st.points.sort_by_key(|p| p.temperature);
                     }
-                    st.push_points_to_ui(&w);
-                });
+                    _ => {
+                        show_toast_and_balloon(
+                            &w,
+                            "Invalid Curve Stop Point",
+                            &format!(
+                                "Enter valid whole numbers: Temp 0..99 °C, CPU & GPU levels 0..{}.",
+                                ceiling
+                            ),
+                            true,
+                            0,
+                        );
+                    }
+                }
             }
         });
     }
@@ -1252,6 +1547,7 @@ fn main() -> anyhow::Result<()> {
                     let mut st = cs.borrow_mut();
                     if (idx as usize) < st.points.len() && st.points.len() > 1 {
                         st.points.remove(idx as usize);
+                        w.set_curve_dirty(true);
                     }
                     st.push_points_to_ui(&w);
                 });
@@ -1259,6 +1555,7 @@ fn main() -> anyhow::Result<()> {
         });
     }
     {
+        let weak = main_window.as_weak();
         let tx = actor_tx.clone();
         main_window.on_save_selected_program(move |name, mode_str, gpu_pwr_str| {
             let levels = CURVE_STATE.with(|cs| cs.borrow().points.clone());
@@ -1269,6 +1566,9 @@ fn main() -> anyhow::Result<()> {
                     .unwrap_or(GpuPowerLevel::Medium),
                 levels,
             };
+            if let Some(w) = weak.upgrade() {
+                w.set_curve_dirty(false);
+            }
             let _ = tx.send(ActorCommand::SaveFanProgram(prog));
         });
     }
@@ -1411,6 +1711,17 @@ fn main() -> anyhow::Result<()> {
     }
     {
         let tx = actor_tx.clone();
+        main_window.on_set_all_zones_rgb(move |r, g, b| {
+            let c = RgbColor::new(
+                r.clamp(0, 255) as u8,
+                g.clamp(0, 255) as u8,
+                b.clamp(0, 255) as u8,
+            );
+            let _ = tx.send(ActorCommand::SetAllZoneColors([c; 4]));
+        });
+    }
+    {
+        let tx = actor_tx.clone();
         main_window.on_apply_hex_colors(move |hex| {
             let _ = tx.send(ActorCommand::ApplyHexColors(hex.to_string()));
         });
@@ -1452,7 +1763,7 @@ fn main() -> anyhow::Result<()> {
         });
     }
 
-    // EC Registers callbacks
+    // EC Registers callbacks (with clear inline validation toast on invalid hex!)
     {
         let tx = actor_tx.clone();
         main_window.on_refresh_ec_dump(move || {
@@ -1460,20 +1771,38 @@ fn main() -> anyhow::Result<()> {
         });
     }
     {
+        let weak = main_window.as_weak();
         let tx = actor_tx.clone();
         main_window.on_ec_read_hex(move |reg_hex| {
             if let Some(reg) = parse_hex_u8(reg_hex.as_str()) {
                 let _ = tx.send(ActorCommand::EcReadByte(reg));
+            } else if let Some(w) = weak.upgrade() {
+                show_toast_and_balloon(
+                    &w,
+                    "Invalid EC Address",
+                    "Enter a 1-byte hexadecimal register address (00 to FF).",
+                    true,
+                    0,
+                );
             }
         });
     }
     {
+        let weak = main_window.as_weak();
         let tx = actor_tx.clone();
         main_window.on_ec_write_hex(move |reg_hex, val_hex| {
             if let (Some(reg), Some(val)) =
                 (parse_hex_u8(reg_hex.as_str()), parse_hex_u8(val_hex.as_str()))
             {
                 let _ = tx.send(ActorCommand::EcWriteByte { reg, val });
+            } else if let Some(w) = weak.upgrade() {
+                show_toast_and_balloon(
+                    &w,
+                    "Invalid EC Hex Input",
+                    "Both Register and Value must be valid 1-byte hex values (00 to FF).",
+                    true,
+                    0,
+                );
             }
         });
     }
@@ -1489,7 +1818,7 @@ fn main() -> anyhow::Result<()> {
         });
     }
 
-    // Settings, Sensors & Task Scheduler callbacks
+    // Settings, Safe Defaults Reset, Sensors & Task Scheduler callbacks
     {
         let weak = main_window.as_weak();
         let tx = actor_tx.clone();
@@ -1499,6 +1828,12 @@ fn main() -> anyhow::Result<()> {
                 let patch = collect_settings_from_ui(&w, &base);
                 let _ = tx.send(ActorCommand::UpdateSettings(patch));
             }
+        });
+    }
+    {
+        let tx = actor_tx.clone();
+        main_window.on_reset_safe_defaults(move || {
+            let _ = tx.send(ActorCommand::ResetSafeDefaults);
         });
     }
     {
@@ -1532,7 +1867,48 @@ fn main() -> anyhow::Result<()> {
         });
     }
 
-    // AutoCal, AutoDetect & Diagnostics callbacks
+    // Help & Manual callbacks (purely in-memory via omenmon_core::manual — zero hardware calls!)
+    {
+        let weak = main_window.as_weak();
+        main_window.on_help_search_changed(move |query| {
+            if let Some(w) = weak.upgrade() {
+                help_model::update_help_search(&w, query.as_str());
+            }
+        });
+    }
+    {
+        let weak = main_window.as_weak();
+        main_window.on_help_select_topic(move |topic| {
+            if let Some(w) = weak.upgrade() {
+                help_model::load_help_topic(&w, topic.as_str());
+            }
+        });
+    }
+    {
+        let weak = main_window.as_weak();
+        main_window.on_help_copy_full_manual(move || {
+            if let Some(w) = weak.upgrade() {
+                match copy_text_to_clipboard(help_model::full_manual_markdown()) {
+                    Ok(()) => show_toast_and_balloon(
+                        &w,
+                        "Manual Copied",
+                        "Full OmenMon Markdown manual (18 topics) copied to clipboard.",
+                        false,
+                        0,
+                    ),
+                    Err(e) => show_toast_and_balloon(
+                        &w,
+                        "Clipboard Error",
+                        &format!("Could not copy manual: {}", e),
+                        true,
+                        0,
+                    ),
+                }
+            }
+        });
+    }
+
+    // AutoCal, AutoDetect, Diagnostics & Clipboard callbacks
     {
         let tx = actor_tx.clone();
         main_window.on_start_autocal(move || {
@@ -1575,37 +1951,68 @@ fn main() -> anyhow::Result<()> {
     {
         let tx = actor_tx.clone();
         main_window.on_browse_save_diag(move || {
+            let is_probe = LAST_SNAPSHOT.with(|s| s.borrow().diag_is_probe);
+            let default_name = if is_probe {
+                "OmenMon-Probe.md"
+            } else {
+                "OmenMon-Diag.md"
+            };
+            let dialog_title = if is_probe {
+                "Save Hardware Probe Report"
+            } else {
+                "Save Diagnostic Report"
+            };
             if let Some(path) = pick_save_file(
                 cached_main_hwnd(),
-                "Save Diagnostic Report",
-                "OmenMon-Diag.md",
+                dialog_title,
+                default_name,
                 "Markdown Report (*.md)",
                 "*.md",
                 "md",
             ) {
-                let _ = tx.send(ActorCommand::GenerateDiagReport {
-                    include_serial: false,
-                    include_ec_diff: false,
-                    copy_to_clipboard: false,
-                    save_path: Some(path),
-                });
+                let _ = tx.send(ActorCommand::SaveCurrentDiagToPath(path));
             }
         });
     }
     {
         let tx = actor_tx.clone();
         main_window.on_save_diag_file(move |path| {
-            let _ = tx.send(ActorCommand::GenerateDiagReport {
-                include_serial: false,
-                include_ec_diff: false,
-                copy_to_clipboard: false,
-                save_path: Some(PathBuf::from(path.as_str())),
-            });
+            let _ = tx.send(ActorCommand::SaveCurrentDiagToPath(PathBuf::from(
+                path.as_str(),
+            )));
         });
     }
     {
+        let weak = main_window.as_weak();
         main_window.on_copy_text(move |txt| {
-            let _ = copy_text_to_clipboard(txt.as_str());
+            if let Some(w) = weak.upgrade() {
+                if txt.trim().is_empty() {
+                    show_toast_and_balloon(
+                        &w,
+                        "Nothing to Copy",
+                        "Generate a report or select content first.",
+                        true,
+                        0,
+                    );
+                    return;
+                }
+                match copy_text_to_clipboard(txt.as_str()) {
+                    Ok(()) => show_toast_and_balloon(
+                        &w,
+                        "Copied to Clipboard",
+                        "Content copied cleanly to your clipboard.",
+                        false,
+                        0,
+                    ),
+                    Err(e) => show_toast_and_balloon(
+                        &w,
+                        "Clipboard Error",
+                        &format!("Clipboard copy failed: {}", e),
+                        true,
+                        0,
+                    ),
+                }
+            }
         });
     }
 
@@ -1665,18 +2072,17 @@ fn main() -> anyhow::Result<()> {
         })
     };
 
-    // Hidden startup: when `start_minimized` is set, DO NOT show the window (zero flash!)
     if !start_minimized {
         show_main_window(&main_window, &actor_tx);
     }
 
-    // Keep Slint event loop alive even while hidden to tray
     slint::run_event_loop_until_quit()?;
 
-    // Clean teardown in deterministic order
+    // Clean deterministic teardown (restores fans via actor.shutdown()!)
     ipc_server.stop();
-    power_listener.stop();
     actor.shutdown();
+    SHUTDOWN_COMPLETE.store(true, Ordering::Release);
+    power_listener.stop();
     BALLOON_NOTIFIER.with(|cell| {
         *cell.borrow_mut() = None;
     });
@@ -1685,4 +2091,26 @@ fn main() -> anyhow::Result<()> {
     });
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_start_flags_supports_minimize_toggle_and_run_gui() {
+        assert_eq!(parse_start_flags(&["omenmon-gui.exe".into()]), (false, false));
+        assert_eq!(
+            parse_start_flags(&["omenmon-gui.exe".into(), "--minimize".into()]),
+            (true, false)
+        );
+        assert_eq!(
+            parse_start_flags(&["omenmon-gui.exe".into(), "-Run".into(), "Gui".into()]),
+            (true, false)
+        );
+        assert_eq!(
+            parse_start_flags(&["omenmon-gui.exe".into(), "--toggle".into()]),
+            (false, true)
+        );
+    }
 }

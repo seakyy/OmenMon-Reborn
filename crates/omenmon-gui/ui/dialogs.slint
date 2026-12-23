@@ -1,5 +1,5 @@
 import { ScrollView } from "std-widgets.slint";
-import { Card, AuroraButton, AuroraInput } from "common.slint";
+import { Card, AuroraButton, AuroraCheckBox, AuroraInput } from "common.slint";
 
 export component DialogOverlays inherits Rectangle {
     // 0 = none
@@ -9,6 +9,7 @@ export component DialogOverlays inherits Rectangle {
     // 4 = HasMaxFanFreeze Safety Confirmation
     // 5 = Reboot System Confirmation
     // 6 = Unknown Model Auto-Detect Offer
+    // 7 = Reset Settings to Safe Defaults Confirmation
     in-out property <int> active-dialog: 0;
 
     // AutoCal state
@@ -23,6 +24,7 @@ export component DialogOverlays inherits Rectangle {
     // Diagnostics / Contribute modal
     in property <string> diag-title: "Diagnostics & Hardware Contribution";
     in property <string> diag-markdown: "";
+    in-out property <bool> diag-include-serial: false;
     in-out property <string> diag-save-path: "OmenMon-Diag.md";
 
     // About / Board info
@@ -41,7 +43,9 @@ export component DialogOverlays inherits Rectangle {
     callback copy-text(string);
     callback confirm-fan-max-safe();
     callback confirm-restart-system();
+    callback confirm-reset-defaults();
     callback run-autodetect();
+    callback open-help-manual();
 
     visible: root.active-dialog != 0;
     background: #000000.transparentize(30%);
@@ -62,7 +66,7 @@ export component DialogOverlays inherits Rectangle {
             HorizontalLayout {
                 alignment: space-between;
                 Text {
-                    text: "Auto-Calibration Wizard (4-Step EC Diff Sweep)";
+                    text: "Auto-Calibration Wizard (4-Step EC Sweep)";
                     color: #f5f7fb;
                     font-size: 16px;
                     font-weight: 700;
@@ -76,8 +80,8 @@ export component DialogOverlays inherits Rectangle {
 
             Text {
                 text: root.has-max-fan-freeze
-                    ? "Freeze-safe profile active: sweep steps capped strictly below 100% (0%, 30%, 70%, 95%) with automatic RAII fan state restore."
-                    : "Sweeps fans through 0%, 30%, 70%, 100% plus return-to-idle verification to detect tachometer registers & persist OmenMon-AutoCal.xml.";
+                    ? "Freeze-safe profile active: sweep steps capped strictly below 100% (0%, 30%, 70%, 95%) with automatic fan state restore."
+                    : "Sweeps fans through 0%, 30%, 70%, 100% plus return-to-idle verification to detect tachometer registers & save OmenMon-AutoCal.xml.";
                 color: #9ca3af;
                 font-size: 11px;
                 wrap: word-wrap;
@@ -103,6 +107,8 @@ export component DialogOverlays inherits Rectangle {
                     text: root.autocal-detail;
                     color: #e5e7eb;
                     font-size: 12px;
+                    horizontal-stretch: 1;
+                    wrap: word-wrap;
                 }
                 Text {
                     text: root.autocal-percent + "%";
@@ -129,7 +135,7 @@ export component DialogOverlays inherits Rectangle {
                     clicked => { root.cancel-autocal(); }
                 }
                 if root.autocal-report != "" : AuroraButton {
-                    text: "Copy Calibration Report";
+                    text: "Copy Report";
                     clicked => { root.copy-text(root.autocal-report); }
                 }
             }
@@ -165,7 +171,7 @@ export component DialogOverlays inherits Rectangle {
 
         VerticalLayout {
             padding: 20px;
-            spacing: 12px;
+            spacing: 10px;
 
             HorizontalLayout {
                 alignment: space-between;
@@ -174,6 +180,8 @@ export component DialogOverlays inherits Rectangle {
                     color: #f5f7fb;
                     font-size: 16px;
                     font-weight: 700;
+                    horizontal-stretch: 1;
+                    overflow: elide;
                 }
                 AuroraButton {
                     text: "Close";
@@ -181,26 +189,39 @@ export component DialogOverlays inherits Rectangle {
                 }
             }
 
-            Text {
-                text: "Serial numbers are redacted to [REDACTED] by default before copying or submitting to GitHub.";
-                color: #03ef9b;
-                font-size: 11px;
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: 8px;
+                Text {
+                    text: root.diag-include-serial
+                        ? "Warning: Unredacted motherboard serial will be included."
+                        : "Serial numbers and local usernames are redacted to [REDACTED] by default.";
+                    color: root.diag-include-serial ? #fbbf24 : #03ef9b;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    wrap: word-wrap;
+                }
+                AuroraCheckBox {
+                    text: "Include Serial";
+                    checked <=> root.diag-include-serial;
+                }
             }
 
             HorizontalLayout {
                 spacing: 8px;
                 alignment: start;
                 AuroraButton {
-                    text: "Generate Full Diagnostics";
+                    text: "Full Diagnostics";
                     primary: true;
-                    clicked => { root.generate-diag(false); }
+                    clicked => { root.generate-diag(root.diag-include-serial); }
                 }
                 AuroraButton {
-                    text: "Generate Contribute Probe";
-                    clicked => { root.generate-probe(false); }
+                    text: "Contribute Probe";
+                    clicked => { root.generate-probe(root.diag-include-serial); }
                 }
                 AuroraButton {
-                    text: "Copy to Clipboard";
+                    text: "Copy";
                     clicked => { root.copy-text(root.diag-markdown); }
                 }
                 AuroraButton {
@@ -223,7 +244,7 @@ export component DialogOverlays inherits Rectangle {
                             color: #d1d5db;
                             font-family: "Consolas";
                             font-size: 11px;
-                            text: root.diag-markdown == "" ? "Click Generate Full Diagnostics or Generate Contribute Probe to build a serial-redacted Markdown bundle." : root.diag-markdown;
+                            text: root.diag-markdown == "" ? "Click Full Diagnostics or Contribute Probe to generate a Markdown bundle." : root.diag-markdown;
                         }
                     }
                 }
@@ -234,6 +255,7 @@ export component DialogOverlays inherits Rectangle {
                 AuroraInput {
                     placeholder-text: "Or enter output Markdown path...";
                     text <=> root.diag-save-path;
+                    accepted(p) => { root.save-diag-file(p); }
                 }
                 AuroraButton {
                     text: "Save Path";
@@ -243,12 +265,11 @@ export component DialogOverlays inherits Rectangle {
         }
     }
 
-    // 3: About Dialog
+    // 3: About Dialog (auto-height safe for long model names)
     if root.active-dialog == 3 : Card {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
-        width: 500px;
-        height: 330px;
+        width: Math.min(520px, parent.width - 48px);
 
         VerticalLayout {
             padding: 22px;
@@ -283,6 +304,7 @@ export component DialogOverlays inherits Rectangle {
                 color: #03ef9b;
                 font-size: 12px;
                 font-weight: 700;
+                wrap: word-wrap;
             }
             Text {
                 text: "License: GPL-3.0-or-later\nOriginal OmenMon: Copyright (c) 2023-2024 Piotr Szczepanski\nOmenMon-Reborn: Copyright (c) 2026 OmenMon Contributors\nRepository: https://github.com/seakyy/OmenMon-Reborn";
@@ -301,6 +323,18 @@ export component DialogOverlays inherits Rectangle {
                 font-size: 11px;
                 wrap: word-wrap;
             }
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                AuroraButton {
+                    text: "Open Help & Manual (F1)";
+                    primary: true;
+                    clicked => {
+                        root.active-dialog = 0;
+                        root.open-help-manual();
+                    }
+                }
+            }
         }
     }
 
@@ -308,8 +342,7 @@ export component DialogOverlays inherits Rectangle {
     if root.active-dialog == 4 : Card {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
-        width: 500px;
-        height: 250px;
+        width: Math.min(520px, parent.width - 48px);
         border-color: #ea580c;
 
         VerticalLayout {
@@ -321,14 +354,14 @@ export component DialogOverlays inherits Rectangle {
                 color: #fbbf24;
                 font-size: 16px;
                 font-weight: 800;
+                wrap: word-wrap;
             }
             Text {
-                text: "Model " + root.board-id + " has a known HP firmware issue where setting fans to true 100% via BIOS SetMaxFan(true) can cause an unrecoverable Embedded Controller freeze requiring a hard reboot.\n\nOmenMon will instead engage the freeze-safe maximum ceiling (Level " + root.fan-writable-ceiling + " / 55) to keep your EC responsive.";
+                text: "Model " + root.board-id + " has a known HP firmware issue where setting fans to true 100% via BIOS Max Fan can lock the Embedded Controller until a hard reboot.\n\nOmenMon will instead engage the freeze-safe maximum ceiling (98% — Level " + root.fan-writable-ceiling + "/55) and cleanly release it when turned off.";
                 color: #e5e7eb;
                 font-size: 12px;
                 wrap: word-wrap;
             }
-            Rectangle { }
             HorizontalLayout {
                 spacing: 10px;
                 alignment: end;
@@ -352,8 +385,7 @@ export component DialogOverlays inherits Rectangle {
     if root.active-dialog == 5 : Card {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
-        width: 460px;
-        height: 210px;
+        width: Math.min(460px, parent.width - 48px);
         border-color: #4182c9;
 
         VerticalLayout {
@@ -372,7 +404,6 @@ export component DialogOverlays inherits Rectangle {
                 font-size: 12px;
                 wrap: word-wrap;
             }
-            Rectangle { }
             HorizontalLayout {
                 spacing: 10px;
                 alignment: end;
@@ -396,8 +427,7 @@ export component DialogOverlays inherits Rectangle {
     if root.active-dialog == 6 : Card {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
-        width: 540px;
-        height: 270px;
+        width: Math.min(540px, parent.width - 48px);
         border-color: #4182c9;
 
         VerticalLayout {
@@ -409,6 +439,7 @@ export component DialogOverlays inherits Rectangle {
                 color: #f5f7fb;
                 font-size: 16px;
                 font-weight: 800;
+                wrap: word-wrap;
             }
             Text {
                 text: "Motherboard " + root.board-id + " is not in the built-in OmenMon.xml database yet.\n\nYou can run a strictly read-only EC heuristic scan (zero hardware writes) to verify whether your laptop matches the standard register layout and save it automatically, or run the 4-step Auto-Calibration Wizard.";
@@ -416,7 +447,6 @@ export component DialogOverlays inherits Rectangle {
                 font-size: 12px;
                 wrap: word-wrap;
             }
-            Rectangle { }
             HorizontalLayout {
                 spacing: 8px;
                 alignment: end;
@@ -425,7 +455,7 @@ export component DialogOverlays inherits Rectangle {
                     clicked => { root.active-dialog = 0; }
                 }
                 AuroraButton {
-                    text: "Contribute Data";
+                    text: "Contribute";
                     clicked => {
                         root.active-dialog = 2;
                         root.generate-probe(false);
@@ -441,6 +471,48 @@ export component DialogOverlays inherits Rectangle {
                     clicked => {
                         root.active-dialog = 0;
                         root.run-autodetect();
+                    }
+                }
+            }
+        }
+    }
+
+    // 7: Reset Settings to Safe Defaults Confirmation Modal
+    if root.active-dialog == 7 : Card {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: Math.min(480px, parent.width - 48px);
+        border-color: #ef4444;
+
+        VerticalLayout {
+            padding: 22px;
+            spacing: 12px;
+
+            Text {
+                text: "Reset Settings to Safe Defaults?";
+                color: #f5f7fb;
+                font-size: 16px;
+                font-weight: 800;
+            }
+            Text {
+                text: "This restores recommended hardware safety guards (Battery Glitch, AC Flicker, Battery-Safe Keep-Alive), default sensor toggles (TNT2–TNT5 off), OMEN Key behavior, and UI preferences.\n\nYour built-in and detected motherboard database will be preserved.";
+                color: #d1d5db;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: end;
+                AuroraButton {
+                    text: "Cancel";
+                    clicked => { root.active-dialog = 0; }
+                }
+                AuroraButton {
+                    text: "Reset Safe Defaults";
+                    danger: true;
+                    clicked => {
+                        root.active-dialog = 0;
+                        root.confirm-reset-defaults();
                     }
                 }
             }

@@ -5,6 +5,7 @@ use crate::state::{
 };
 use omenmon_core::config::{AppConfig, FanProgramConfig, SensorSource};
 use omenmon_core::diag::{DiagEnvOptions, DiagReport, ProbeOptions, ProbeReport};
+use omenmon_core::{atomic_write_file, split_windows_args};
 use omenmon_core::guards::{
     AcTransition, ExecutionStateBackend, PowerPolicy, ThermalPanicAction,
     Win32ExecutionStateBackend, DEFAULT_RESUME_GRACE,
@@ -33,6 +34,7 @@ use omenmon_core::os::task_scheduler::Win32TaskScheduler;
 use omenmon_core::os::wmi_event::{
     is_omen_key_event, Win32WmiEventWatcher, WmiEventKind, WmiEventMultiplexer, WmiEventSource,
 };
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,7 +42,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::DataExchange::{
@@ -128,6 +130,8 @@ pub enum ActorCommand {
     },
 
     UpdateSettings(SettingsUpdate),
+    ResetSafeDefaults,
+    ClearWarning,
     SetSensorUse {
         name: String,
         enabled: bool,
@@ -168,6 +172,7 @@ pub enum ActorCommand {
         copy_to_clipboard: bool,
         save_path: Option<PathBuf>,
     },
+    SaveCurrentDiagToPath(PathBuf),
 
     ForcePoll,
     Shutdown,
@@ -297,7 +302,7 @@ impl HardwareActor {
             })
             .ok();
 
-        let worker = thread::Builder::new()
+        let worker = match thread::Builder::new()
             .name("omenmon-hw-actor".into())
             .spawn(move || {
                 let com_init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
@@ -308,14 +313,19 @@ impl HardwareActor {
                         CoUninitialize();
                     }
                 }
-            })
-            .expect("Failed to spawn HardwareActor worker thread");
+            }) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                error!("Failed to spawn HardwareActor worker thread: {}", e);
+                None
+            }
+        };
 
         Self {
             tx,
             latest,
             wmi_stop,
-            worker: Mutex::new(Some(worker)),
+            worker: Mutex::new(worker),
             wmi_bridge: Mutex::new(wmi_bridge),
         }
     }
@@ -356,7 +366,7 @@ impl HardwareActor {
                 .ok()
         };
 
-        let worker = thread::Builder::new()
+        let worker = match thread::Builder::new()
             .name("omenmon-hw-actor-test".into())
             .spawn(move || {
                 let com_init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
@@ -366,14 +376,19 @@ impl HardwareActor {
                         CoUninitialize();
                     }
                 }
-            })
-            .expect("Failed to spawn test HardwareActor worker thread");
+            }) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                error!("Failed to spawn test HardwareActor worker thread: {}", e);
+                None
+            }
+        };
 
         Self {
             tx,
             latest,
             wmi_stop,
-            worker: Mutex::new(Some(worker)),
+            worker: Mutex::new(worker),
             wmi_bridge: Mutex::new(wmi_bridge),
         }
     }
@@ -484,6 +499,7 @@ struct ActorRuntime {
     is_fan_max: bool,
     is_fan_off: bool,
     manual_fan_percent: u8,
+    manual_override_active: bool,
     gpu_mode: String,
     gpu_mode_supported: bool,
     gpu_power: String,
@@ -500,11 +516,14 @@ struct ActorRuntime {
     prev_ec_dump: Option<[u8; 256]>,
     ec_dump: [u8; 256],
     ec_diff: [bool; 256],
+    ec_dump_seq: u64,
     ec_last_read: Option<(u8, u8)>,
+    settings_sync_seq: u64,
     last_warning: Option<String>,
     status_message: String,
     diag_markdown: String,
     diag_title: String,
+    diag_is_probe: bool,
 
     notification_seq: u64,
     notification_title: String,
@@ -517,6 +536,7 @@ struct ActorRuntime {
     autocal_state: Arc<Mutex<AutoCalProgress>>,
     autocal_cancel: Arc<AtomicBool>,
     autocal_pending_reload: Arc<AtomicBool>,
+    autocal_thread: Option<JoinHandle<()>>,
 }
 
 impl ActorRuntime {
@@ -722,6 +742,7 @@ impl ActorRuntime {
             is_fan_max,
             is_fan_off: false,
             manual_fan_percent: 0,
+            manual_override_active: false,
             gpu_mode,
             gpu_mode_supported,
             gpu_power,
@@ -738,11 +759,14 @@ impl ActorRuntime {
             prev_ec_dump: None,
             ec_dump: [0u8; 256],
             ec_diff: [false; 256],
+            ec_dump_seq: 0,
             ec_last_read: None,
+            settings_sync_seq: 1,
             last_warning: None,
             status_message: initial_status,
             diag_markdown: String::new(),
             diag_title: String::new(),
+            diag_is_probe: false,
 
             notification_seq: 0,
             notification_title: String::new(),
@@ -755,6 +779,7 @@ impl ActorRuntime {
             autocal_state: Arc::new(Mutex::new(AutoCalProgress::default())),
             autocal_cancel: Arc::new(AtomicBool::new(false)),
             autocal_pending_reload: Arc::new(AtomicBool::new(false)),
+            autocal_thread: None,
         };
 
         if rt.config.auto_config {
@@ -835,6 +860,7 @@ impl ActorRuntime {
                     self.prev_ec_dump = Some(dump);
                     self.ec_dump = dump;
                     self.ec_diff = diff;
+                    self.ec_dump_seq = self.ec_dump_seq.saturating_add(1);
                 }
                 Err(e) => {
                     debug!("EC dump skipped/failed: {}", e);
@@ -977,11 +1003,15 @@ impl ActorRuntime {
         if self.config.key_custom_action.enabled
             && !self.config.key_custom_action.exec_cmd.trim().is_empty()
         {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             let cmd = self.config.key_custom_action.exec_cmd.trim();
             let args = self.config.key_custom_action.exec_args.trim();
             let mut proc = Command::new(cmd);
             if !args.is_empty() {
-                proc.args(args.split_whitespace());
+                proc.args(split_windows_args(args));
+            }
+            if self.config.key_custom_action.minimized {
+                proc.creation_flags(CREATE_NO_WINDOW);
             }
             if let Err(e) = proc.spawn() {
                 self.set_warning(format!("OMEN Key custom command failed: {}", e));
@@ -998,7 +1028,28 @@ impl ActorRuntime {
         match cmd {
             ActorCommand::Shutdown => {
                 self.autocal_cancel.store(true, Ordering::SeqCst);
+                if let Some(handle) = self.autocal_thread.take() {
+                    let _ = handle.join();
+                }
                 let _ = self.fan_runner.terminate(&self.platform);
+                if self.is_fan_max {
+                    let _ = self.platform.set_max_fan(false);
+                    if self.platform.has_max_fan_freeze() {
+                        let _ = self.platform.set_fan_levels(0xFF, 0xFF);
+                        let _ = self.platform.set_manual(false);
+                    }
+                    self.is_fan_max = false;
+                }
+                if self.is_fan_off {
+                    let _ = self.platform.set_fan_off(false);
+                    self.is_fan_off = false;
+                }
+                if self.manual_override_active {
+                    let _ = self.platform.set_fan_levels(0xFF, 0xFF);
+                    let _ = self.platform.set_manual(false);
+                    self.manual_override_active = false;
+                }
+                let _ = self.policy.on_display_wake();
                 self.fan_pipe.stop();
                 return false;
             }
@@ -1031,6 +1082,12 @@ impl ActorRuntime {
                     let _ = self.platform.set_fan_off(false);
                     self.is_fan_off = false;
                 }
+                if self.manual_override_active || self.platform.has_max_fan_freeze() {
+                    let _ = self.platform.set_fan_levels(0xFF, 0xFF);
+                    let _ = self.platform.set_manual(false);
+                }
+                self.manual_override_active = false;
+                self.manual_fan_percent = 0;
                 match self.platform.set_fan_mode(mode) {
                     Ok(()) => {
                         self.fan_mode_label = fan_mode_display_name(mode);
@@ -1072,6 +1129,11 @@ impl ActorRuntime {
                     let _ = self.platform.set_max_fan(false);
                     self.is_fan_max = false;
                 }
+                if self.is_fan_off {
+                    let _ = self.platform.set_fan_off(false);
+                    self.is_fan_off = false;
+                }
+                self.manual_override_active = false;
                 match self.fan_runner.run(&self.platform, &name, false) {
                     Ok(true) => {
                         self.status_message = format!("Active fan program: {}", name);
@@ -1118,6 +1180,10 @@ impl ActorRuntime {
                 self.clear_warning();
             }
             ActorCommand::DeleteFanProgram(name) => {
+                if self.config.fan_programs.len() <= 1 {
+                    self.set_warning("Cannot delete the last remaining fan program.");
+                    return true;
+                }
                 if self.fan_runner.is_enabled()
                     && self.fan_runner.name().eq_ignore_ascii_case(&name)
                 {
@@ -1457,21 +1523,35 @@ impl ActorRuntime {
                 }
             }
             ActorCommand::SetCpuPowerLimits { pl1, pl4 } => {
-                self.pl1_limit = pl1;
-                self.pl4_limit = pl4;
+                if pl1 > pl4 {
+                    self.set_warning(format!(
+                        "Invalid CPU power limits: Sustained PL1 ({}W) cannot exceed Peak PL4 ({}W).",
+                        pl1, pl4
+                    ));
+                    self.settings_sync_seq = self.settings_sync_seq.saturating_add(1);
+                    return true;
+                }
                 if let Some(ref bios) = self.platform.bios {
                     let r1 = bios.set_cpu_power1(pl1);
                     let r4 = bios.set_cpu_power4(pl4);
                     match (r1, r4) {
                         (Ok(()), Ok(())) => {
+                            self.pl1_limit = pl1;
+                            self.pl4_limit = pl4;
                             self.status_message =
                                 format!("Applied CPU power limits: PL1={}W, PL4={}W", pl1, pl4);
                             self.clear_warning();
                         }
                         (Err(e), _) | (_, Err(e)) => {
                             self.set_warning(format!("SetCpuPower failed: {}", e));
+                            self.settings_sync_seq = self.settings_sync_seq.saturating_add(1);
                         }
                     }
+                } else {
+                    self.pl1_limit = pl1;
+                    self.pl4_limit = pl4;
+                    self.status_message =
+                        format!("CPU power limits set to PL1={}W, PL4={}W (no BIOS interface).", pl1, pl4);
                 }
             }
             ActorCommand::SetMemoryXmp(enable) => {
@@ -1552,11 +1632,15 @@ impl ActorRuntime {
                 Err(e) => self.set_warning(format!("RestartSystem failed: {}", e)),
             },
             ActorCommand::SetDisplayOff => {
-                if self.config.display_off_keep_awake {
-                    let _ = self.policy.on_display_off();
-                }
-                if let Err(e) = self.display.set_display_off(self.config.display_off_keep_awake) {
-                    self.set_warning(format!("SetDisplayOff failed: {}", e));
+                // Delegate Modern Standby keep-awake exclusively to DisplayController::set_display_off,
+                // which owns the input-monitored ES_SYSTEM_REQUIRED lifecycle without leaking a
+                // permanent wake-lock on the hardware actor thread.
+                match self.display.set_display_off(self.config.display_off_keep_awake) {
+                    Ok(()) => {
+                        self.status_message = "Display turned off.".into();
+                        self.clear_warning();
+                    }
+                    Err(e) => self.set_warning(format!("SetDisplayOff failed: {}", e)),
                 }
             }
             ActorCommand::SetBatteryCare { limit, password } => {
@@ -1607,8 +1691,7 @@ impl ActorRuntime {
                 patch.apply_to(&mut self.config);
                 let panic_action = self.policy.update_config(&self.config);
                 if panic_action == ThermalPanicAction::Release {
-                    let _ = self.platform.set_max_fan(false);
-                    self.is_fan_max = false;
+                    self.apply_fan_max(false);
                 }
                 *self.fan_runner.config_mut() = self.config.clone();
                 self.fan_pipe.set_enabled(self.config.fan_data_pipe_server);
@@ -1616,7 +1699,43 @@ impl ActorRuntime {
                     let _ = self.fan_pipe.start_listening();
                 }
                 self.persist_config();
+                self.settings_sync_seq = self.settings_sync_seq.saturating_add(1);
                 self.status_message = "Settings saved to OmenMon.xml.".into();
+            }
+            ActorCommand::ResetSafeDefaults => {
+                self.config.reset_safe_defaults();
+                let panic_action = self.policy.update_config(&self.config);
+                if panic_action == ThermalPanicAction::Release {
+                    self.apply_fan_max(false);
+                }
+                for s in &mut self.platform.sensors {
+                    if let Some(cfg_s) = self
+                        .config
+                        .temperature_sensors
+                        .iter()
+                        .find(|cs| cs.name.eq_ignore_ascii_case(&s.name))
+                    {
+                        s.use_flag = cfg_s.use_flag;
+                    }
+                }
+                *self.fan_runner.config_mut() = self.config.clone();
+                self.fan_pipe.set_enabled(self.config.fan_data_pipe_server);
+                if self.config.fan_data_pipe_server && !self.fan_pipe.is_running() {
+                    let _ = self.fan_pipe.start_listening();
+                }
+                self.persist_config();
+                self.settings_sync_seq = self.settings_sync_seq.saturating_add(1);
+                self.clear_warning();
+                self.status_message =
+                    "Settings reset to safe defaults (motherboard database preserved).".into();
+                self.push_notification(
+                    "Settings Reset",
+                    "Safe default settings restored and saved to OmenMon.xml.",
+                    false,
+                );
+            }
+            ActorCommand::ClearWarning => {
+                self.clear_warning();
             }
             ActorCommand::SetSensorUse { name, enabled } => {
                 for s in &mut self.config.temperature_sensors {
@@ -1763,6 +1882,7 @@ impl ActorRuntime {
                 }
                 PowerEvent::Resume => {
                     let grace_secs = DEFAULT_RESUME_GRACE.as_secs();
+                    let _ = self.policy.on_display_wake();
                     self.policy.notify_resume(DEFAULT_RESUME_GRACE);
                     let _ = self.fan_runner.on_system_resume(&self.platform, grace_secs);
                     self.status_message = format!(
@@ -1841,15 +1961,21 @@ impl ActorRuntime {
                     "Diagnostic Report (Serial Redacted)".into()
                 };
                 self.diag_markdown = md.clone();
+                self.diag_is_probe = false;
                 if copy_to_clipboard {
                     if let Err(e) = copy_text_to_clipboard(&md) {
                         self.set_warning(format!("Clipboard copy failed: {}", e));
                     } else {
                         self.status_message = "Diagnostic report copied to clipboard.".into();
+                        self.push_notification(
+                            "Diagnostics Copied",
+                            "Serial-redacted diagnostic report copied to clipboard.",
+                            false,
+                        );
                     }
                 }
                 if let Some(path) = save_path {
-                    if let Err(e) = std::fs::write(&path, &md) {
+                    if let Err(e) = atomic_write_file(&path, md.as_bytes()) {
                         self.set_warning(format!(
                             "Failed to save report to {}: {}",
                             path.display(),
@@ -1858,6 +1984,11 @@ impl ActorRuntime {
                     } else {
                         self.status_message =
                             format!("Saved diagnostic report to {}", path.display());
+                        self.push_notification(
+                            "Report Saved",
+                            format!("Saved diagnostic report to {}", path.display()),
+                            false,
+                        );
                     }
                 }
             }
@@ -1882,17 +2013,27 @@ impl ActorRuntime {
                     self.clock.as_ref(),
                 );
                 let md = report.to_markdown();
-                self.diag_title = "Contribute Hardware Data (Serial Redacted)".into();
+                self.diag_title = if include_serial {
+                    "Contribute Hardware Data (Serial Included)".into()
+                } else {
+                    "Contribute Hardware Data (Serial Redacted)".into()
+                };
                 self.diag_markdown = md.clone();
+                self.diag_is_probe = true;
                 if copy_to_clipboard {
                     if let Err(e) = copy_text_to_clipboard(&md) {
                         self.set_warning(format!("Clipboard copy failed: {}", e));
                     } else {
                         self.status_message = "Hardware probe report copied to clipboard.".into();
+                        self.push_notification(
+                            "Probe Copied",
+                            "Hardware probe report copied to clipboard.",
+                            false,
+                        );
                     }
                 }
                 if let Some(path) = save_path {
-                    if let Err(e) = std::fs::write(&path, &md) {
+                    if let Err(e) = atomic_write_file(&path, md.as_bytes()) {
                         self.set_warning(format!(
                             "Failed to save probe to {}: {}",
                             path.display(),
@@ -1901,7 +2042,39 @@ impl ActorRuntime {
                     } else {
                         self.status_message =
                             format!("Saved hardware probe to {}", path.display());
+                        self.push_notification(
+                            "Probe Saved",
+                            format!("Saved hardware probe to {}", path.display()),
+                            false,
+                        );
                     }
+                }
+            }
+            ActorCommand::SaveCurrentDiagToPath(path) => {
+                if self.diag_markdown.trim().is_empty() {
+                    self.set_warning("Generate a Diagnostics or Probe report first before saving.");
+                    return true;
+                }
+                match atomic_write_file(&path, self.diag_markdown.as_bytes()) {
+                    Ok(()) => {
+                        let kind = if self.diag_is_probe {
+                            "hardware probe"
+                        } else {
+                            "diagnostic report"
+                        };
+                        self.status_message = format!("Saved {} to {}", kind, path.display());
+                        self.clear_warning();
+                        self.push_notification(
+                            "Report Saved",
+                            format!("Saved {} to {}", kind, path.display()),
+                            false,
+                        );
+                    }
+                    Err(e) => self.set_warning(format!(
+                        "Failed to save report to {}: {}",
+                        path.display(),
+                        e
+                    )),
                 }
             }
         }
@@ -1909,19 +2082,43 @@ impl ActorRuntime {
     }
 
     fn apply_fan_max(&mut self, enable: bool) {
-        if enable && self.platform.has_max_fan_freeze() {
-            if self.is_fan_off {
-                let _ = self.platform.set_fan_off(false);
-                self.is_fan_off = false;
+        if self.platform.has_max_fan_freeze() {
+            if enable {
+                if self.fan_runner.is_enabled() {
+                    let _ = self.fan_runner.terminate(&self.platform);
+                }
+                if self.is_fan_off {
+                    let _ = self.platform.set_fan_off(false);
+                    self.is_fan_off = false;
+                }
+                let ceiling = self.writable_ceiling();
+                let _ = self.platform.set_fan_levels(ceiling, ceiling);
+                self.is_fan_max = true;
+                self.manual_override_active = false;
+                self.manual_fan_percent = 100;
+                self.status_message = format!(
+                    "Safe Max Fan engaged (Level {}/55 on board {}).",
+                    ceiling, self.platform.product_id
+                );
+                self.set_warning(format!(
+                    "Board {} has known MaxFan firmware-freeze risk; capped safely to level {}/55 instead of BIOS SetMaxFan(true).",
+                    self.platform.product_id, ceiling
+                ));
+            } else {
+                // Release BOTH BIOS MaxFan and the freeze-safe manual level override so fans
+                // return to automatic firmware control instead of remaining pinned at Level 54!
+                let _ = self.platform.set_max_fan(false);
+                let _ = self.platform.set_fan_levels(0xFF, 0xFF);
+                let _ = self.platform.set_manual(false);
+                if let Some(mode) = parse_ui_fan_mode(&self.fan_mode_label) {
+                    let _ = self.platform.set_fan_mode(mode);
+                }
+                self.is_fan_max = false;
+                self.manual_override_active = false;
+                self.manual_fan_percent = 0;
+                self.clear_warning();
+                self.status_message = "Safe Max Fan released; automatic fan control restored.".into();
             }
-            let ceiling = self.writable_ceiling();
-            let _ = self.platform.set_fan_levels(ceiling, ceiling);
-            self.is_fan_max = true;
-            self.manual_fan_percent = 100;
-            self.set_warning(format!(
-                "Board {} has known MaxFan firmware-freeze risk; capped safely to level {}/55 instead of BIOS SetMaxFan(true).",
-                self.platform.product_id, ceiling
-            ));
             return;
         }
 
@@ -1933,6 +2130,12 @@ impl ActorRuntime {
         match self.platform.set_max_fan(enable) {
             Ok(()) => {
                 self.is_fan_max = enable;
+                if enable {
+                    self.manual_override_active = false;
+                    self.manual_fan_percent = 100;
+                } else {
+                    self.manual_fan_percent = 0;
+                }
                 if let Some(warn_msg) = self
                     .platform
                     .bios
@@ -1957,12 +2160,15 @@ impl ActorRuntime {
             let _ = self.fan_runner.terminate(&self.platform);
         }
         if off && self.is_fan_max {
-            let _ = self.platform.set_max_fan(false);
-            self.is_fan_max = false;
+            self.apply_fan_max(false);
         }
         match self.platform.set_fan_off(off) {
             Ok(()) => {
                 self.is_fan_off = off;
+                if off {
+                    self.manual_override_active = false;
+                    self.manual_fan_percent = 0;
+                }
                 self.status_message = format!(
                     "Fan Off switch {}",
                     if off { "engaged" } else { "released" }
@@ -1994,6 +2200,7 @@ impl ActorRuntime {
 
         match self.platform.set_fan_levels(safe_cpu, safe_gpu) {
             Ok(()) => {
+                self.manual_override_active = true;
                 self.status_message = format!(
                     "Manual fan level applied: CPU={}/{} GPU={}/{} ({}%)",
                     safe_cpu, ceiling, safe_gpu, ceiling, self.manual_fan_percent
@@ -2060,7 +2267,10 @@ impl ActorRuntime {
         sweep_cfg.fan_level_use_ec = self.config.fan_level_use_ec;
         sweep_cfg.fan_rpm_sources = Some(self.platform.fan_rpm_sources);
 
-        let _ = thread::Builder::new()
+        if let Some(prev) = self.autocal_thread.take() {
+            let _ = prev.join();
+        }
+        self.autocal_thread = thread::Builder::new()
             .name("omenmon-autocal".into())
             .spawn(move || {
                 let scanner =
@@ -2113,7 +2323,8 @@ impl ActorRuntime {
                         }
                     }
                 }
-            });
+            })
+            .ok();
     }
 
     /// Reads all active sensors in a SINGLE pass (zero redundant EC/BIOS reads per tick).
@@ -2336,11 +2547,24 @@ impl ActorRuntime {
         let color_preset_names = self.config.color_presets.keys().cloned().collect();
         let fan_program_names = self.config.fan_programs.keys().cloned().collect();
         let fan_programs = self.config.fan_programs.values().cloned().collect();
+        let temp_policy_label = match self
+            .platform
+            .preset
+            .temp_policy
+            .unwrap_or(TempPolicy::MaxOfCputAndWmi)
+        {
+            TempPolicy::EcOnly => "CPU Package (EC Sensor)".to_string(),
+            TempPolicy::BiosOnly => "CPU Package (BIOS Sensor)".to_string(),
+            TempPolicy::MaxOfCputAndWmi | TempPolicy::Default => {
+                "CPU Package (EC + BIOS Peak)".to_string()
+            }
+        };
 
         MonitorSnapshot {
             product_name: self.product_name.clone(),
             board_id,
             preset_display_name: self.platform.preset.display_name.clone(),
+            temp_policy_label,
             unknown_model,
             is_admin: self.is_admin,
             ec_available: self.platform.ec.is_some(),
@@ -2362,6 +2586,7 @@ impl ActorRuntime {
             gpu_rpm,
             fan_levels,
             manual_fan_percent: self.manual_fan_percent,
+            manual_override_active: self.manual_override_active,
             fan_mode: self.fan_mode_label.clone(),
             is_fan_max: self.is_fan_max,
             is_fan_off: self.is_fan_off,
@@ -2396,6 +2621,7 @@ impl ActorRuntime {
 
             ec_dump: self.ec_dump,
             ec_diff: self.ec_diff,
+            ec_dump_seq: self.ec_dump_seq,
             ec_trace,
             ec_last_read: self.ec_last_read,
 
@@ -2410,11 +2636,13 @@ impl ActorRuntime {
             },
             tasks: self.tasks,
             config: self.config.clone(),
+            settings_sync_seq: self.settings_sync_seq,
             last_warning: self.last_warning.clone(),
             status_message: self.status_message.clone(),
             autocal,
             diag_markdown: self.diag_markdown.clone(),
             diag_title: self.diag_title.clone(),
+            diag_is_probe: self.diag_is_probe,
 
             notification_seq: self.notification_seq,
             notification_title: self.notification_title.clone(),
@@ -3340,6 +3568,148 @@ mod tests {
         let after_probe = wait_snapshot(&snap_rx);
         assert!(after_probe.diag_markdown.contains("[REDACTED]"));
         assert!(!after_probe.diag_markdown.contains("SENSITIVE-SN-12345"));
+        assert!(after_probe.diag_is_probe);
+
+        actor.shutdown();
+    }
+
+    #[test]
+    fn test_actor_freeze_board_fan_max_off_releases_manual_level_54() {
+        let mut regs = [0u8; 256];
+        regs[0x57] = 55;
+        regs[0x62] = 0x06; // OMCC manual bit on
+        let ec = MockEc::new(regs);
+        let bios = MockBios::new("8C30"); // HasMaxFanFreeze board
+        let (snap_tx, snap_rx) = mpsc::channel();
+        let actor = HardwareActor::spawn_with_deps(
+            make_test_deps("8C30", ec.clone(), bios.clone(), None),
+            move |s| {
+                let _ = snap_tx.send(s);
+            },
+        );
+        let _init = wait_snapshot(&snap_rx);
+
+        // Engage safe Max Fan -> writes (54, 54)
+        actor.send(ActorCommand::SetFanMax(true));
+        let engaged = wait_snapshot(&snap_rx);
+        assert!(engaged.is_fan_max);
+        assert_eq!(engaged.fan_levels, (54, 54));
+
+        // Disengage safe Max Fan -> MUST release (0xFF, 0xFF) & clear OMCC manual mode!
+        actor.send(ActorCommand::SetFanMax(false));
+        let released = wait_snapshot(&snap_rx);
+        assert!(!released.is_fan_max);
+        assert_eq!(released.manual_fan_percent, 0);
+        assert_eq!(
+            bios.set_level_calls.lock().unwrap().last().copied(),
+            Some((0xFF, 0xFF))
+        );
+        assert_eq!(ec.regs.lock().unwrap()[0x62], 0x00);
+
+        actor.shutdown();
+    }
+
+    #[test]
+    fn test_actor_shutdown_restores_manual_override_and_fan_off() {
+        let mut regs = [0u8; 256];
+        regs[0x57] = 50;
+        let ec = MockEc::new(regs);
+        let bios = MockBios::new("8BCD");
+        let (snap_tx, snap_rx) = mpsc::channel();
+        let actor = HardwareActor::spawn_with_deps(
+            make_test_deps("8BCD", ec.clone(), bios.clone(), None),
+            move |s| {
+                let _ = snap_tx.send(s);
+            },
+        );
+        let _init = wait_snapshot(&snap_rx);
+
+        // Engage manual slider override (no FanProgram running)
+        actor.send(ActorCommand::SetManualFanPercent(80));
+        let after_manual = wait_snapshot(&snap_rx);
+        assert!(after_manual.manual_override_active);
+
+        // Graceful shutdown MUST restore (0xFF, 0xFF) & clear OMCC manual bit!
+        actor.shutdown();
+        assert_eq!(
+            bios.set_level_calls.lock().unwrap().last().copied(),
+            Some((0xFF, 0xFF))
+        );
+        assert_eq!(ec.regs.lock().unwrap()[0x62], 0x00);
+
+        // Second check: Shutdown while Fan Off is active MUST clear SFAN (0xF4 -> 0x00)
+        let ec2 = MockEc::new(regs);
+        let bios2 = MockBios::new("8BCD");
+        let (snap_tx2, snap_rx2) = mpsc::channel();
+        let actor2 = HardwareActor::spawn_with_deps(
+            make_test_deps("8BCD", ec2.clone(), bios2, None),
+            move |s| {
+                let _ = snap_tx2.send(s);
+            },
+        );
+        let _ = wait_snapshot(&snap_rx2);
+        actor2.send(ActorCommand::SetFanOff(true));
+        let off_snap = wait_snapshot(&snap_rx2);
+        assert!(off_snap.is_fan_off);
+        actor2.shutdown();
+        assert_eq!(ec2.regs.lock().unwrap()[0xF4], 0x00);
+    }
+
+    #[test]
+    fn test_actor_set_display_off_does_not_leak_policy_wake_lock_and_reset_safe_defaults() {
+        let dir = TempDir::new().unwrap();
+        let xml_path = dir.path().join("OmenMon.xml");
+        let ec = MockEc::new([0u8; 256]);
+        let bios = MockBios::new("8BCD");
+        let mut deps = make_test_deps("8BCD", ec, bios, Some(xml_path.clone()));
+        deps.config.thermal_panic_enabled = true;
+        deps.config.temperature_use_fahrenheit = true;
+        deps.config.battery_glitch_guard = false;
+        let model_count_before = deps.config.models.len();
+
+        let (snap_tx, snap_rx) = mpsc::channel();
+        let actor = HardwareActor::spawn_with_deps(deps, move |s| {
+            let _ = snap_tx.send(s);
+        });
+        let init = wait_snapshot(&snap_rx);
+        let seq0 = init.settings_sync_seq;
+
+        // SetDisplayOff delegates to DisplayController and must NOT leak PowerPolicy wake-lock
+        actor.send(ActorCommand::SetDisplayOff);
+        let after_disp = wait_snapshot(&snap_rx);
+        assert!(
+            !after_disp.guards.display_off_keep_awake_active,
+            "Actor thread PowerPolicy must not leak permanent ES_SYSTEM_REQUIRED on SetDisplayOff"
+        );
+
+        // PL1 > PL4 must be rejected without mutating stored limits
+        actor.send(ActorCommand::SetCpuPowerLimits { pl1: 120, pl4: 80 });
+        let after_bad_pl = wait_snapshot(&snap_rx);
+        assert!(after_bad_pl.last_warning.is_some());
+        assert_eq!(after_bad_pl.pl1_limit, init.pl1_limit);
+
+        // SaveCurrentDiagToPath saves the currently generated Probe report atomically
+        actor.send(ActorCommand::GenerateProbeReport {
+            include_serial: false,
+            copy_to_clipboard: false,
+            save_path: None,
+        });
+        let _ = wait_snapshot(&snap_rx);
+        let probe_file = dir.path().join("saved_probe.md");
+        actor.send(ActorCommand::SaveCurrentDiagToPath(probe_file.clone()));
+        let _ = wait_snapshot(&snap_rx);
+        let saved_md = std::fs::read_to_string(&probe_file).expect("saved probe file");
+        assert!(saved_md.contains("Hardware Probe"));
+
+        // ResetSafeDefaults restores defaults, preserves models DB, and increments settings_sync_seq
+        actor.send(ActorCommand::ResetSafeDefaults);
+        let after_reset = wait_snapshot(&snap_rx);
+        assert!(after_reset.settings_sync_seq > seq0);
+        assert!(!after_reset.config.thermal_panic_enabled);
+        assert!(!after_reset.config.temperature_use_fahrenheit);
+        assert!(after_reset.config.battery_glitch_guard);
+        assert_eq!(after_reset.config.models.len(), model_count_before);
+        assert!(xml_path.exists());
 
         actor.shutdown();
     }

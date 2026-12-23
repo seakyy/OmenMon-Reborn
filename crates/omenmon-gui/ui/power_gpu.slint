@@ -1,7 +1,162 @@
 import { Slider } from "std-widgets.slint";
-import { Card, ModeButton, AuroraButton, AuroraSwitch, AuroraInput } from "common.slint";
+import { Card, ModeButton, AuroraButton, AuroraSwitch, AuroraInput, PillBadge } from "common.slint";
+
+component DisplayCard inherits Card {
+    in property <int> current-refresh-hz: 60;
+    in property <int> preset-refresh-high: 165;
+    in property <int> preset-refresh-low: 60;
+
+    callback set-refresh-high();
+    callback set-refresh-low();
+    callback reload-color-settings();
+    callback set-display-off();
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+        VerticalLayout {
+            spacing: 2px;
+            Text {
+                text: "Display Refresh Rate & Color Fix";
+                color: #f5f7fb;
+                font-size: 14px;
+                font-weight: 700;
+            }
+            Text {
+                text: "Switch display speed or reload ICC colors after a GPU switch.";
+                color: #8a90a8;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+        }
+        Text {
+            text: "Current: " + root.current-refresh-hz + " Hz";
+            color: #4182c9;
+            font-family: "Consolas";
+            font-size: 12px;
+            font-weight: 600;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            ModeButton {
+                text: "High (" + root.preset-refresh-high + " Hz)";
+                subtext: "Smooth Gaming";
+                active: root.current-refresh-hz >= root.preset-refresh-high
+                    && (root.preset-refresh-high != root.preset-refresh-low || root.current-refresh-hz == root.preset-refresh-high);
+                clicked => { root.set-refresh-high(); }
+            }
+            ModeButton {
+                text: "Low (" + root.preset-refresh-low + " Hz)";
+                subtext: "Battery Saver";
+                active: root.current-refresh-hz <= root.preset-refresh-low
+                    && root.preset-refresh-high != root.preset-refresh-low;
+                clicked => { root.set-refresh-low(); }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            AuroraButton {
+                text: "Fix Display Colors";
+                clicked => { root.reload-color-settings(); }
+            }
+            AuroraButton {
+                text: "Turn Display Off";
+                clicked => { root.set-display-off(); }
+            }
+        }
+    }
+}
+
+component BatteryCareCard inherits Card {
+    in property <string> battery-care-str: "Unavailable";
+    in property <bool> battery-care-available: false;
+    in property <string> battery-care-setting-name: "";
+    in property <bool> is-adaptive-extender-only: false;
+    in-out property <string> bios-password: "";
+
+    callback set-battery-care(string, string);
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+        HorizontalLayout {
+            alignment: space-between;
+            spacing: 8px;
+            Text {
+                text: "Battery Charge Limit";
+                color: #f5f7fb;
+                font-size: 14px;
+                font-weight: 700;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+            if root.battery-care-setting-name != "" : PillBadge {
+                text: root.is-adaptive-extender-only ? "Adaptive Extender" : root.battery-care-setting-name;
+                accent: #03ef9b;
+            }
+        }
+        Text {
+            text: !root.battery-care-available
+                ? "HP BIOS battery charge limit is not exposed on this laptop."
+                : (root.is-adaptive-extender-only
+                    ? "Caps charging around 80% via HP Adaptive Battery Extender to extend battery life (50% not supported by this firmware)."
+                    : "Limits maximum battery charge in BIOS to reduce wear when plugged in.");
+            color: #8a90a8;
+            font-size: 11px;
+            wrap: word-wrap;
+        }
+        Text {
+            text: "Current BIOS Limit: " + root.battery-care-str;
+            color: root.battery-care-available ? #03ef9b : #9ca3af;
+            font-family: "Consolas";
+            font-size: 12px;
+            font-weight: 600;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            ModeButton {
+                text: "50%";
+                subtext: root.is-adaptive-extender-only ? "Unavailable" : "Storage";
+                enabled: root.battery-care-available && !root.is-adaptive-extender-only;
+                active: root.battery-care-str == "50%";
+                clicked => {
+                    root.set-battery-care("50%", root.bios-password);
+                    root.bios-password = "";
+                }
+            }
+            ModeButton {
+                text: root.is-adaptive-extender-only ? "Enable (~80%)" : "80%";
+                subtext: "Daily Longevity";
+                enabled: root.battery-care-available;
+                active: root.battery-care-str == "80%";
+                clicked => {
+                    root.set-battery-care("80%", root.bios-password);
+                    root.bios-password = "";
+                }
+            }
+            ModeButton {
+                text: root.is-adaptive-extender-only ? "Disable (100%)" : "100%";
+                subtext: "Full Charge";
+                enabled: root.battery-care-available;
+                active: root.battery-care-str == "100%";
+                clicked => {
+                    root.set-battery-care("100%", root.bios-password);
+                    root.bios-password = "";
+                }
+            }
+        }
+        AuroraInput {
+            enabled: root.battery-care-available;
+            placeholder-text: "Optional BIOS Setup Password (cleared after apply)";
+            input-type: password;
+            text <=> root.bios-password;
+        }
+    }
+}
 
 export component PowerGpuView inherits VerticalLayout {
+    in property <bool> compact-layout: false;
     in-out property <string> gpu-mode: "Hybrid";
     in property <bool> gpu-mode-supported: true;
     in-out property <string> gpu-power: "Maximum";
@@ -32,27 +187,37 @@ export component PowerGpuView inherits VerticalLayout {
 
     spacing: 14px;
 
-    // GPU Mode & GPU Power
+    // Card 1: GPU Graphics Mode & GPU Power Limit
     Card {
         VerticalLayout {
             padding: 16px;
             spacing: 12px;
             HorizontalLayout {
                 alignment: space-between;
-                Text {
-                    text: "GPU Graphics Mode (MUX / Advanced Optimus)";
-                    color: #f5f7fb;
-                    font-size: 14px;
-                    font-weight: 700;
-                    vertical-alignment: center;
+                spacing: 8px;
+                VerticalLayout {
+                    spacing: 2px;
+                    horizontal-stretch: 1;
+                    Text {
+                        text: "Graphics Mode & GPU Power";
+                        color: #f5f7fb;
+                        font-size: 14px;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: "Choose how your laptop routes graphics (MUX switch requires a reboot) and set GPU wattage boost.";
+                        color: #8a90a8;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
                 }
-                AuroraButton {
-                    text: "Reboot to Apply MUX...";
+                if root.gpu-mode-supported : AuroraButton {
+                    text: "Reboot to Apply...";
                     clicked => { root.request-reboot-confirm(); }
                 }
             }
             if !root.gpu-mode-supported : Text {
-                text: "Note: Firmware did not report hardware MUX switch support; mode changes may be ignored by BIOS.";
+                text: "Hardware MUX switch is not supported by this laptop's BIOS — graphics mode buttons are disabled.";
                 color: #fbbf24;
                 font-size: 11px;
                 wrap: word-wrap;
@@ -61,45 +226,49 @@ export component PowerGpuView inherits VerticalLayout {
                 spacing: 10px;
                 ModeButton {
                     text: "Hybrid";
-                    subtext: "iGPU + dGPU";
+                    subtext: "Battery + Gaming";
+                    enabled: root.gpu-mode-supported;
                     active: root.gpu-mode == "Hybrid";
                     clicked => { root.set-gpu-mode("Hybrid"); }
                 }
                 ModeButton {
                     text: "Discrete";
-                    subtext: "dGPU Direct";
+                    subtext: "Direct dGPU FPS";
+                    enabled: root.gpu-mode-supported;
                     active: root.gpu-mode == "Discrete";
                     clicked => { root.set-gpu-mode("Discrete"); }
                 }
                 ModeButton {
                     text: "Optimus";
-                    subtext: "Dynamic MUX";
+                    subtext: "Auto Dynamic MUX";
+                    enabled: root.gpu-mode-supported;
                     active: root.gpu-mode == "Optimus";
                     clicked => { root.set-gpu-mode("Optimus"); }
                 }
             }
             Text {
-                text: "GPU Power TGP / Dynamic Boost:";
+                text: "GPU Power Limit (Dynamic Boost)";
                 color: #9ca3af;
                 font-size: 12px;
+                font-weight: 600;
             }
             HorizontalLayout {
                 spacing: 10px;
                 ModeButton {
-                    text: "Minimum";
-                    subtext: "Base TGP";
+                    text: "Eco";
+                    subtext: "Base Power";
                     active: root.gpu-power == "Minimum";
                     clicked => { root.set-gpu-power("Minimum"); }
                 }
                 ModeButton {
-                    text: "Medium";
-                    subtext: "Custom TGP";
+                    text: "Balanced";
+                    subtext: "Medium Power";
                     active: root.gpu-power == "Medium";
                     clicked => { root.set-gpu-power("Medium"); }
                 }
                 ModeButton {
                     text: "Maximum";
-                    subtext: "TGP + PPAB";
+                    subtext: "Full Boost";
                     active: root.gpu-power == "Maximum";
                     clicked => { root.set-gpu-power("Maximum"); }
                 }
@@ -107,55 +276,75 @@ export component PowerGpuView inherits VerticalLayout {
         }
     }
 
-    // CPU Power Limits, XMP, Idle
+    // Card 2: CPU Power Limits, XMP & BIOS Idle
     Card {
         VerticalLayout {
             padding: 16px;
             spacing: 12px;
-            Text {
-                text: "CPU Power Limits, Memory XMP & BIOS Idle";
-                color: #f5f7fb;
-                font-size: 14px;
-                font-weight: 700;
+            VerticalLayout {
+                spacing: 2px;
+                Text {
+                    text: "CPU Power Limits & System Tuning";
+                    color: #f5f7fb;
+                    font-size: 14px;
+                    font-weight: 700;
+                }
+                Text {
+                    text: "Tune sustained and short burst CPU wattage ceilings (PL1 always stays <= PL4).";
+                    color: #8a90a8;
+                    font-size: 11px;
+                    wrap: word-wrap;
+                }
             }
             VerticalLayout {
                 spacing: 4px;
                 HorizontalLayout {
                     alignment: space-between;
-                    Text { text: "PL1 (Sustained Power Limit)"; color: #9ca3af; font-size: 12px; }
+                    Text { text: "Sustained CPU Power (PL1)"; color: #d1d5db; font-size: 12px; }
                     Text { text: root.pl1-limit + " W"; color: #03ef9b; font-family: "Consolas"; font-size: 12px; font-weight: 700; }
                 }
                 Slider {
                     minimum: 15;
                     maximum: 150;
                     value: root.pl1-limit;
-                    changed(v) => { root.pl1-limit = Math.round(v); }
+                    changed(v) => {
+                        root.pl1-limit = Math.round(v);
+                        if root.pl4-limit < root.pl1-limit {
+                            root.pl4-limit = root.pl1-limit;
+                        }
+                    }
                 }
             }
             VerticalLayout {
                 spacing: 4px;
                 HorizontalLayout {
                     alignment: space-between;
-                    Text { text: "PL4 (Peak Instantaneous Limit)"; color: #9ca3af; font-size: 12px; }
+                    Text { text: "Peak Burst Power (PL4)"; color: #d1d5db; font-size: 12px; }
                     Text { text: root.pl4-limit + " W"; color: #ff4d6d; font-family: "Consolas"; font-size: 12px; font-weight: 700; }
                 }
                 Slider {
                     minimum: 35;
                     maximum: 220;
                     value: root.pl4-limit;
-                    changed(v) => { root.pl4-limit = Math.round(v); }
+                    changed(v) => {
+                        root.pl4-limit = Math.round(v);
+                        if root.pl1-limit > root.pl4-limit {
+                            root.pl1-limit = root.pl4-limit;
+                        }
+                    }
                 }
             }
             HorizontalLayout {
                 spacing: 16px;
                 alignment: space-between;
                 AuroraButton {
-                    text: "Apply PL1 / PL4 via BIOS";
+                    text: "Apply CPU Power Limits";
                     primary: true;
                     clicked => { root.apply-power-limits(root.pl1-limit, root.pl4-limit); }
                 }
                 AuroraSwitch {
                     text: "Memory XMP";
+                    subtitle: "High-speed RAM profile";
                     checked <=> root.memory-xmp-enabled;
                     toggled => {
                         root.set-memory-xmp(root.memory-xmp-enabled);
@@ -163,6 +352,7 @@ export component PowerGpuView inherits VerticalLayout {
                 }
                 AuroraSwitch {
                     text: "BIOS Idle Mode";
+                    subtitle: "Lower idle power draw";
                     checked <=> root.idle-enabled;
                     toggled => {
                         root.set-idle(root.idle-enabled);
@@ -172,122 +362,46 @@ export component PowerGpuView inherits VerticalLayout {
         }
     }
 
-    // Display Refresh Rate & Battery Care
-    HorizontalLayout {
+    // Responsive bottom section: side-by-side at wide widths, stacked cleanly on compact windows
+    if !root.compact-layout : HorizontalLayout {
         spacing: 12px;
-
-        Card {
-            VerticalLayout {
-                padding: 16px;
-                spacing: 10px;
-                Text {
-                    text: "Display Refresh Rate & Color Profile";
-                    color: #f5f7fb;
-                    font-size: 14px;
-                    font-weight: 700;
-                }
-                Text {
-                    text: "Current: " + root.current-refresh-hz + " Hz";
-                    color: #4182c9;
-                    font-family: "Consolas";
-                    font-size: 12px;
-                    font-weight: 600;
-                }
-                HorizontalLayout {
-                    spacing: 8px;
-                    ModeButton {
-                        text: "High (" + root.preset-refresh-high + " Hz)";
-                        active: root.current-refresh-hz >= root.preset-refresh-high;
-                        clicked => { root.set-refresh-high(); }
-                    }
-                    ModeButton {
-                        text: "Low (" + root.preset-refresh-low + " Hz)";
-                        active: root.current-refresh-hz <= root.preset-refresh-low;
-                        clicked => { root.set-refresh-low(); }
-                    }
-                }
-                HorizontalLayout {
-                    spacing: 8px;
-                    AuroraButton {
-                        text: "Reload Color Settings (WCS)";
-                        clicked => { root.reload-color-settings(); }
-                    }
-                    AuroraButton {
-                        text: "Turn Display Off";
-                        clicked => { root.set-display-off(); }
-                    }
-                }
-            }
+        DisplayCard {
+            current-refresh-hz: root.current-refresh-hz;
+            preset-refresh-high: root.preset-refresh-high;
+            preset-refresh-low: root.preset-refresh-low;
+            set-refresh-high() => { root.set-refresh-high(); }
+            set-refresh-low() => { root.set-refresh-low(); }
+            reload-color-settings() => { root.reload-color-settings(); }
+            set-display-off() => { root.set-display-off(); }
         }
+        BatteryCareCard {
+            battery-care-str: root.battery-care-str;
+            battery-care-available: root.battery-care-available;
+            battery-care-setting-name: root.battery-care-setting-name;
+            is-adaptive-extender-only: root.is-adaptive-extender-only;
+            bios-password <=> root.bios-password;
+            set-battery-care(l, p) => { root.set-battery-care(l, p); }
+        }
+    }
 
-        Card {
-            VerticalLayout {
-                padding: 16px;
-                spacing: 10px;
-                HorizontalLayout {
-                    alignment: space-between;
-                    Text {
-                        text: "HP Battery Care Charge Limit";
-                        color: #f5f7fb;
-                        font-size: 14px;
-                        font-weight: 700;
-                        vertical-alignment: center;
-                    }
-                    if root.battery-care-setting-name != "" : Rectangle {
-                        background: #03ef9b.transparentize(86%);
-                        border-width: 1px;
-                        border-color: #03ef9b.transparentize(45%);
-                        border-radius: 4px;
-                        HorizontalLayout {
-                            padding-left: 6px;
-                            padding-right: 6px;
-                            padding-top: 2px;
-                            padding-bottom: 2px;
-                            Text {
-                                text: root.battery-care-setting-name;
-                                color: #03ef9b;
-                                font-family: "Consolas";
-                                font-size: 9px;
-                                font-weight: 700;
-                            }
-                        }
-                    }
-                }
-                Text {
-                    text: "Current BIOS Limit: " + root.battery-care-str;
-                    color: root.battery-care-available ? #03ef9b : #9ca3af;
-                    font-family: "Consolas";
-                    font-size: 12px;
-                    font-weight: 600;
-                }
-                HorizontalLayout {
-                    spacing: 8px;
-                    ModeButton {
-                        text: "50%";
-                        subtext: root.is-adaptive-extender-only ? "N/A on ABE" : "Storage";
-                        enabled: !root.is-adaptive-extender-only;
-                        active: root.battery-care-str == "50%";
-                        clicked => { root.set-battery-care("50%", root.bios-password); }
-                    }
-                    ModeButton {
-                        text: root.is-adaptive-extender-only ? "Enable (~80%)" : "80%";
-                        subtext: "Longevity";
-                        active: root.battery-care-str == "80%";
-                        clicked => { root.set-battery-care("80%", root.bios-password); }
-                    }
-                    ModeButton {
-                        text: root.is-adaptive-extender-only ? "Disable (100%)" : "100%";
-                        subtext: "Full Charge";
-                        active: root.battery-care-str == "100%";
-                        clicked => { root.set-battery-care("100%", root.bios-password); }
-                    }
-                }
-                AuroraInput {
-                    placeholder-text: "Optional BIOS Setup Password (if configured)";
-                    input-type: password;
-                    text <=> root.bios-password;
-                }
-            }
+    if root.compact-layout : VerticalLayout {
+        spacing: 12px;
+        DisplayCard {
+            current-refresh-hz: root.current-refresh-hz;
+            preset-refresh-high: root.preset-refresh-high;
+            preset-refresh-low: root.preset-refresh-low;
+            set-refresh-high() => { root.set-refresh-high(); }
+            set-refresh-low() => { root.set-refresh-low(); }
+            reload-color-settings() => { root.reload-color-settings(); }
+            set-display-off() => { root.set-display-off(); }
+        }
+        BatteryCareCard {
+            battery-care-str: root.battery-care-str;
+            battery-care-available: root.battery-care-available;
+            battery-care-setting-name: root.battery-care-setting-name;
+            is-adaptive-extender-only: root.is-adaptive-extender-only;
+            bios-password <=> root.bios-password;
+            set-battery-care(l, p) => { root.set-battery-care(l, p); }
         }
     }
 }
