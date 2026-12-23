@@ -1,18 +1,24 @@
 use crate::args::{parse_cli_bool, BiosArgs};
+use crate::commands::ec::parse_u64_literal;
 use crate::commands::CliContext;
 use crate::error::{CliError, CliResult};
 use crate::format::create_styled_table;
 use comfy_table::Cell;
 use omenmon_core::hw::bios_types::*;
+use omenmon_core::hw::fan_curve::{resolve_writable_ceiling, LEVEL_MAX_DEFAULT};
+use omenmon_core::hw::preset::PlatformPreset;
 use omenmon_core::hw::traits::{BiosClient, WmiSysInfo};
 use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
 use std::io::Write;
+use std::time::Duration;
 
 /// Resolved BIOS parameters built from modern flags and positional `ops` (fixes `too_many_arguments`).
 #[derive(Debug, Default)]
 pub struct BiosParams {
     pub fan_mode: Option<String>,
     pub fan_max: Option<bool>,
+    pub force: bool,
     pub fan_level: Option<String>,
     pub fan_table: Option<String>,
     pub gpu_mode: Option<String>,
@@ -28,11 +34,19 @@ pub struct BiosParams {
     pub queries: Vec<String>,
 }
 
+fn parse_u8_cli_value(raw: &str, label: &str) -> CliResult<u8> {
+    let parsed = parse_u64_literal(raw)
+        .map_err(|_| CliError::Usage(format!("Invalid {} value '{}' (expected 0..=255)", label, raw)))?;
+    u8::try_from(parsed)
+        .map_err(|_| CliError::Usage(format!("Invalid {} value '{}' (expected 0..=255)", label, raw)))
+}
+
 impl BiosParams {
     pub fn from_args(args: &BiosArgs) -> CliResult<Self> {
         let mut p = Self {
             fan_mode: args.fanmode.clone(),
             fan_max: args.fanmax,
+            force: args.force,
             fan_level: args.fanlevel.clone(),
             fan_table: args.fantable.clone(),
             gpu_mode: args.gpumode.clone(),
@@ -53,7 +67,9 @@ impl BiosParams {
                 let key = k.trim().to_ascii_lowercase();
                 let val = v.trim();
                 match key.as_str() {
-                    "fanmode" | "performance" => p.fan_mode = Some(val.to_string()),
+                    "fanmode" | "performance" | "performancemode" => {
+                        p.fan_mode = Some(val.to_string());
+                    }
                     "fanmax" | "maxfan" => {
                         p.fan_max = Some(parse_cli_bool(val).map_err(CliError::Usage)?);
                     }
@@ -67,22 +83,13 @@ impl BiosParams {
                     "color" | "colortable" => p.color = Some(val.to_string()),
                     "anim" | "animtable" => p.anim = Some(val.to_string()),
                     "cpu:pl1" | "pl1" => {
-                        p.pl1 = Some(val.parse::<u8>().map_err(|_| {
-                            CliError::Usage(format!("Invalid CPU PL1 value '{}' (expected 0..=255)", val))
-                        })?);
+                        p.pl1 = Some(parse_u8_cli_value(val, "CPU PL1")?);
                     }
                     "cpu:pl4" | "pl4" => {
-                        p.pl4 = Some(val.parse::<u8>().map_err(|_| {
-                            CliError::Usage(format!("Invalid CPU PL4 value '{}' (expected 0..=255)", val))
-                        })?);
+                        p.pl4 = Some(parse_u8_cli_value(val, "CPU PL4")?);
                     }
                     "cpu:plgpu" | "plgpu" => {
-                        p.plgpu = Some(val.parse::<u8>().map_err(|_| {
-                            CliError::Usage(format!(
-                                "Invalid CPU PLGPU value '{}' (expected 0..=255)",
-                                val
-                            ))
-                        })?);
+                        p.plgpu = Some(parse_u8_cli_value(val, "CPU PLGPU")?);
                     }
                     "xmp" | "memoryxmp" => {
                         p.xmp = Some(parse_cli_bool(val).map_err(CliError::Usage)?);
@@ -123,6 +130,18 @@ impl BiosParams {
     }
 }
 
+fn resolve_preset_for_board(ctx: &CliContext, board_id: &str) -> PlatformPreset {
+    if let Some(found) = ctx.config.find_model(board_id) {
+        found.clone()
+    } else {
+        let mut preset = PlatformPreset::default_2022();
+        if !board_id.trim().is_empty() {
+            preset.product_id = board_id.trim().to_string();
+        }
+        preset
+    }
+}
+
 pub fn execute_bios_command(ctx: &mut CliContext, args: &BiosArgs) -> CliResult<Value> {
     let params = BiosParams::from_args(args)?;
 
@@ -130,7 +149,7 @@ pub fn execute_bios_command(ctx: &mut CliContext, args: &BiosArgs) -> CliResult<
     let parsed_fan_mode = match &params.fan_mode {
         Some(s) => Some(FanMode::parse_str(s).ok_or_else(|| {
             CliError::Usage(format!(
-                "Unknown fan mode '{}'. Valid modes: default, performance, cool, quiet, l0..l8",
+                "Unknown fan mode '{}'. Valid modes: default, performance, cool, quiet, boot, eco, l0..l8",
                 s
             ))
         })?),
@@ -163,7 +182,7 @@ pub fn execute_bios_command(ctx: &mut CliContext, args: &BiosArgs) -> CliResult<
         None => None,
     };
     let parsed_color_table = match &params.color {
-        Some(s) => Some(parse_color_table(s)?),
+        Some(s) => Some(parse_color_table(s, &ctx.config.color_presets)?),
         None => None,
     };
     let parsed_anim_table = match &params.anim {
@@ -177,11 +196,59 @@ pub fn execute_bios_command(ctx: &mut CliContext, args: &BiosArgs) -> CliResult<
     }
 
     let bios = ctx.bios().ok_or_else(|| {
-        CliError::Bios(
-            "Error connecting to BIOS WMI interface. Running as Administrator is required for low-level WMI BIOS methods.".into(),
-        )
+        let detail = ctx
+            .bios_init_error()
+            .map(|e| format!(" ({})", e))
+            .unwrap_or_default();
+        CliError::Bios(format!(
+            "Error connecting to BIOS WMI interface{}. Running as Administrator is required for low-level WMI BIOS methods.",
+            detail
+        ))
     })?;
     let wmi = ctx.wmi();
+
+    let board_id = wmi
+        .as_ref()
+        .and_then(|w| w.get_baseboard().ok())
+        .map(|b| b.product)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| bios.board_id().to_string());
+    let preset = resolve_preset_for_board(ctx, &board_id);
+
+    // Enforce board-aware writable fan ceiling before issuing any hardware writes
+    if let Some((f1, f2)) = parsed_fan_level {
+        let configured_max = ctx.config.fan_level_max.min(LEVEL_MAX_DEFAULT as u16) as u8;
+        let ceiling = resolve_writable_ceiling(&preset, configured_max);
+        if f1 > ceiling || f2 > ceiling {
+            return Err(CliError::Usage(format!(
+                "Fan level ({}, {}) out of bounds: valid range for board '{}' is 0..={} (0.0..={:.1} krpm)",
+                f1,
+                f2,
+                board_id,
+                ceiling,
+                f64::from(ceiling) / 10.0
+            )));
+        }
+    }
+
+    // Enforce/warn HasMaxFanFreeze safety guard on affected boards when enabling Max Fan
+    let mut freeze_warning: Option<String> = None;
+    if params.fan_max == Some(true) && preset.has_max_fan_freeze() {
+        let configured_max = ctx.config.fan_level_max.min(LEVEL_MAX_DEFAULT as u16) as u8;
+        let ceiling = resolve_writable_ceiling(&preset, configured_max);
+        let msg = format!(
+            "Board '{}' is on the HasMaxFanFreeze list: enabling 100% max fan can lock the EC fan controller until reboot (safe manual ceiling is {}).",
+            board_id, ceiling
+        );
+        if !params.force {
+            return Err(CliError::Usage(format!(
+                "{} Pass --force to override.",
+                msg
+            )));
+        }
+        writeln!(ctx.err, "WARNING: {} Proceeding because --force was set.", msg)?;
+        freeze_warning = Some(msg);
+    }
 
     let mut applied = Map::new();
 
@@ -234,7 +301,9 @@ pub fn execute_bios_command(ctx: &mut CliContext, args: &BiosArgs) -> CliResult<
     }
 
     if let Some(level) = parsed_gpu_power {
-        bios.set_gpu_power_level(level)?;
+        let power = GpuPowerData::from_level(level);
+        let interval = Duration::from_millis(u64::from(ctx.config.gpu_power_set_interval));
+        bios.set_gpu_power_with_interval(&power, interval)?;
         applied.insert("gpu_power".into(), json!(format!("{:?}", level)));
         if !ctx.json {
             writeln!(ctx.out, "GPU power level set to {:?}.", level)?;
@@ -338,6 +407,7 @@ pub fn execute_bios_command(ctx: &mut CliContext, args: &BiosArgs) -> CliResult<
             "applied": Value::Object(applied),
             "queried": Value::Object(queried),
             "last_warning": warning,
+            "freeze_warning": freeze_warning,
         }));
     }
 
@@ -345,6 +415,7 @@ pub fn execute_bios_command(ctx: &mut CliContext, args: &BiosArgs) -> CliResult<
         return Ok(json!({
             "applied": Value::Object(applied),
             "last_warning": warning,
+            "freeze_warning": freeze_warning,
         }));
     }
 
@@ -360,24 +431,32 @@ fn parse_fan_level_pair(s: &str) -> CliResult<(u8, u8)> {
             s
         )));
     }
-    let f1 = parts[0].trim().parse::<u8>().map_err(|_| {
-        CliError::Usage(format!("Invalid CPU fan level '{}' (expected 0..=255)", parts[0].trim()))
-    })?;
-    let f2 = parts[1].trim().parse::<u8>().map_err(|_| {
-        CliError::Usage(format!("Invalid GPU fan level '{}' (expected 0..=255)", parts[1].trim()))
-    })?;
+    let f1 = parse_u8_cli_value(parts[0].trim(), "CPU fan level")?;
+    let f2 = parse_u8_cli_value(parts[1].trim(), "GPU fan level")?;
     Ok((f1, f2))
 }
 
-/// Validates ALL 4 RGB zones (or 1 uniform color) strictly — never silently drops bad input.
-fn parse_color_table(hex_str: &str) -> CliResult<ColorTable> {
-    let parts: Vec<&str> = hex_str.split(':').collect();
+/// Resolves a named preset from `<ColorPresets>` (with `_` -> ` ` fallback) or parses
+/// a single `RRGGBB` / 4-zone `Z1:Z2:Z3:Z4` hex color table strictly.
+pub(crate) fn parse_color_table(
+    input: &str,
+    presets: &BTreeMap<String, String>,
+) -> CliResult<ColorTable> {
+    let trimmed = input.trim();
+    let spaced = trimmed.replace('_', " ");
+    let resolved = presets
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(trimmed) || k.eq_ignore_ascii_case(&spaced))
+        .map(|(_, v)| v.as_str())
+        .unwrap_or(trimmed);
+
+    let parts: Vec<&str> = resolved.split(':').collect();
     let mut table = ColorTable::default();
     if parts.len() == 1 {
         let c = RgbColor::from_hex(parts[0]).ok_or_else(|| {
             CliError::Usage(format!(
-                "Invalid hex color '{}'. Expected 6-digit RRGGBB (e.g. FF8800)",
-                parts[0]
+                "Invalid hex color or preset '{}'. Expected preset name, 6-digit RRGGBB (e.g. FF8800), or 'Z1:Z2:Z3:Z4'",
+                input
             ))
         })?;
         table.zones = [c; 4];
@@ -396,8 +475,8 @@ fn parse_color_table(hex_str: &str) -> CliResult<ColorTable> {
         Ok(table)
     } else {
         Err(CliError::Usage(format!(
-            "Invalid color format '{}'. Expected 'RRGGBB' or 4 colon-separated zones 'Z1:Z2:Z3:Z4'",
-            hex_str
+            "Invalid color format '{}'. Expected preset name, 'RRGGBB', or 4 colon-separated zones 'Z1:Z2:Z3:Z4'",
+            input
         )))
     }
 }
@@ -437,44 +516,59 @@ fn parse_anim_table(hex_str: &str) -> CliResult<AnimTable> {
     Ok(AnimTable::from_bytes(&bytes))
 }
 
-fn parse_fan_table(raw: &str) -> CliResult<FanTable> {
-    let trimmed = raw.trim();
-    if let Some((count_str, rows_str)) = trimmed.split_once(':') {
-        let fan_count = count_str.trim().parse::<u8>().map_err(|_| {
-            CliError::Usage(format!("Invalid fan_count '{}' in fantable", count_str.trim()))
-        })?;
-        let mut levels = Vec::new();
-        for entry in rows_str.split(';').filter(|e| !e.trim().is_empty()) {
-            let nums: Vec<&str> = entry.split(',').collect();
-            if nums.len() != 3 {
-                return Err(CliError::Usage(format!(
-                    "Invalid fantable entry '{}': expected 'fan1,fan2,temp'",
-                    entry
-                )));
-            }
-            let fan1_level = nums[0].trim().parse::<u8>().map_err(|_| {
-                CliError::Usage(format!("Invalid fan1 level in fantable entry '{}'", entry))
-            })?;
-            let fan2_level = nums[1].trim().parse::<u8>().map_err(|_| {
-                CliError::Usage(format!("Invalid fan2 level in fantable entry '{}'", entry))
-            })?;
-            let temperature = nums[2].trim().parse::<u8>().map_err(|_| {
-                CliError::Usage(format!("Invalid temperature in fantable entry '{}'", entry))
-            })?;
-            levels.push(FanLevel {
-                fan1_level,
-                fan2_level,
-                temperature,
-            });
-        }
-        if levels.len() > 42 {
+fn parse_fan_table_triples<'a>(entries: impl Iterator<Item = &'a str>) -> CliResult<Vec<FanLevel>> {
+    let mut levels = Vec::new();
+    for entry in entries.filter(|e| !e.trim().is_empty()) {
+        let nums: Vec<&str> = entry.split(',').collect();
+        if nums.len() != 3 {
             return Err(CliError::Usage(format!(
-                "Fan table has {} entries (max 42)",
-                levels.len()
+                "Invalid fantable entry '{}': expected 'fan1,fan2,temp'",
+                entry
             )));
         }
+        let fan1_level = parse_u8_cli_value(nums[0].trim(), "fan1 level in fantable")?;
+        let fan2_level = parse_u8_cli_value(nums[1].trim(), "fan2 level in fantable")?;
+        let temperature = parse_u8_cli_value(nums[2].trim(), "temperature in fantable")?;
+        levels.push(FanLevel {
+            fan1_level,
+            fan2_level,
+            temperature,
+        });
+    }
+    if levels.is_empty() {
+        return Err(CliError::Usage(
+            "Fan table must contain at least one 'fan1,fan2,temp' entry".into(),
+        ));
+    }
+    if levels.len() > 42 {
+        return Err(CliError::Usage(format!(
+            "Fan table has {} entries (max 42)",
+            levels.len()
+        )));
+    }
+    Ok(levels)
+}
+
+fn parse_fan_table(raw: &str) -> CliResult<FanTable> {
+    let trimmed = raw.trim();
+    if trimmed.contains(',') {
+        // Distinguish modern `<fanCount>:<f1,f2,temp>;...` vs C# `<f1,f2,temp>[:<f1,f2,temp>...]`
+        if let Some((head, tail)) = trimmed.split_once(':')
+            && !head.contains(',')
+        {
+            let fan_count = parse_u8_cli_value(head.trim(), "fan_count in fantable")?;
+            let levels = parse_fan_table_triples(tail.split([';', ':']))?;
+            return Ok(FanTable {
+                fan_count,
+                level_count: levels.len() as u8,
+                levels,
+            });
+        }
+
+        // C# v1.6.2 format: `f1,f2,temp[:f1,f2,temp...]` (or semicolon-separated triples)
+        let levels = parse_fan_table_triples(trimmed.split([':', ';']))?;
         return Ok(FanTable {
-            fan_count,
+            fan_count: 2,
             level_count: levels.len() as u8,
             levels,
         });
@@ -491,7 +585,7 @@ fn parse_fan_table(raw: &str) -> CliResult<FanTable> {
         .unwrap_or(&cleaned);
     if stripped.len() < 4 || !stripped.len().is_multiple_of(2) || stripped.len() > 256 {
         return Err(CliError::Usage(format!(
-            "Invalid fantable '{}'. Expected 'fanCount:f1,f2,temp;...' or hex bytes",
+            "Invalid fantable '{}'. Expected 'f1,f2,temp:...', 'fanCount:f1,f2,temp;...', or hex bytes",
             raw
         )));
     }
@@ -573,12 +667,20 @@ fn query_single_field(
         "anim" | "animtable" => {
             let v = bios.get_anim_table()?;
             let hex: String = v.raw.iter().map(|b| format!("{:02X}", b)).collect();
-            Ok(("anim_table", json!({ "bytes": v.raw.len(), "hex": hex }), format!("{} bytes ({}...)", v.raw.len(), &hex[..hex.len().min(32)])))
+            Ok((
+                "anim_table",
+                json!({ "bytes": v.raw.len(), "hex": hex }),
+                format!("{} bytes ({}...)", v.raw.len(), &hex[..hex.len().min(32)]),
+            ))
         }
         "backlight" | "hasbacklight" => {
             let supported = bios.has_backlight()?;
             let state = bios.get_backlight().ok();
-            let disp = format!("Supported: {}, State: {:?}", supported, state.unwrap_or(Backlight::Off));
+            let disp = format!(
+                "Supported: {}, State: {:?}",
+                supported,
+                state.unwrap_or(Backlight::Off)
+            );
             Ok(("backlight", json!({ "supported": supported, "state": state }), disp))
         }
         "board" | "baseboard" => {
@@ -610,7 +712,17 @@ fn query_single_field(
         }
         "fanlevel" => {
             let (f1, f2) = bios.get_fan_level()?;
-            Ok(("fan_level", json!([f1, f2]), format!("CPU: 0x{:02X} ({:.1} krpm), GPU: 0x{:02X} ({:.1} krpm)", f1, f1 as f64 / 10.0, f2, f2 as f64 / 10.0)))
+            Ok((
+                "fan_level",
+                json!([f1, f2]),
+                format!(
+                    "CPU: 0x{:02X} ({:.1} krpm), GPU: 0x{:02X} ({:.1} krpm)",
+                    f1,
+                    f64::from(f1) / 10.0,
+                    f2,
+                    f64::from(f2) / 10.0
+                ),
+            ))
         }
         "fanmax" | "maxfan" => {
             let v = bios.get_max_fan()?;
@@ -625,7 +737,11 @@ fn query_single_field(
             let v = bios.get_fan_type()?;
             let f1 = fan_type_nibble_name(v & 0x0F);
             let f2 = fan_type_nibble_name(v >> 4);
-            Ok(("fan_type", json!({ "raw": v, "fan1": f1, "fan2": f2 }), format!("0x{:02X} (Fan1={}, Fan2={})", v, f1, f2)))
+            Ok((
+                "fan_type",
+                json!({ "raw": v, "fan1": f1, "fan2": f2 }),
+                format!("0x{:02X} (Fan1={}, Fan2={})", v, f1, f2),
+            ))
         }
         "gpumode" => {
             let v = bios.get_gpu_mode()?;
@@ -653,7 +769,11 @@ fn query_single_field(
         }
         "kbdtype" => {
             let v = bios.get_kbd_type()?;
-            Ok(("kbd_type", serde_json::to_value(v)?, format!("{:?} (0x{:02X})", v, v as u8)))
+            Ok((
+                "kbd_type",
+                serde_json::to_value(v)?,
+                format!("{:?} (0x{:02X})", v, v as u8),
+            ))
         }
         "system" | "systemdata" => {
             let v = bios.get_system_data()?;
@@ -755,9 +875,9 @@ fn query_full_bios_status(
             Cell::new(format!(
                 "CPU: 0x{:02X} ({:.1} krpm), GPU: 0x{:02X} ({:.1} krpm)",
                 f1,
-                f1 as f64 / 10.0,
+                f64::from(f1) / 10.0,
                 f2,
-                f2 as f64 / 10.0
+                f64::from(f2) / 10.0
             )),
             Cell::new("Current active speed setpoints"),
         ]);
@@ -996,12 +1116,17 @@ mod tests {
         let bios = MockBios::new("8BCD");
         let out = SharedBuffer::new();
         let err = SharedBuffer::new();
+        let cfg = omenmon_core::config::AppConfig {
+            gpu_power_set_interval: 350,
+            ..Default::default()
+        };
         let mut ctx = CliContext::mock(
             MockTaskBackend::new(),
             Box::new(out.clone()),
             Box::new(err),
         )
         .with_bios(Some(bios.clone()))
+        .with_config(cfg)
         .with_json(true);
 
         let args = BiosArgs {
@@ -1019,9 +1144,110 @@ mod tests {
         assert_eq!(val["applied"]["cpu_plgpu"], 55);
         assert_eq!(val["queried"]["adapter"], "MeetsRequirement");
         assert_eq!(bios.gpu_power.lock().unwrap().ppab, 1);
+        assert_eq!(
+            *bios.last_gpu_power_interval.lock().unwrap(),
+            Some(Duration::from_millis(350))
+        );
         assert_eq!(bios.cpu_power_calls.lock().unwrap()[0].limit_with_gpu, 55);
         assert_eq!(bios.anim_table.lock().unwrap().raw[0], 0xDE);
         assert_eq!(bios.fan_table.lock().unwrap().level_count, 2);
+    }
+
+    #[test]
+    fn test_bios_performancemode_color_preset_and_csharp_fantable() {
+        let bios = MockBios::new("8BCD");
+        let mut ctx = CliContext::mock(
+            MockTaskBackend::new(),
+            Box::new(SharedBuffer::new()),
+            Box::new(SharedBuffer::new()),
+        )
+        .with_bios(Some(bios.clone()))
+        .with_json(true);
+
+        let args = BiosArgs {
+            ops: vec![
+                "performancemode=performance".into(),
+                "color=All_Amber".into(),
+                "fantable=20,20,40:35,40,65:50,52,85".into(),
+            ],
+            ..Default::default()
+        };
+        let val = execute_bios_command(&mut ctx, &args).unwrap();
+        assert_eq!(val["applied"]["fan_mode"], "Performance");
+        assert_eq!(*bios.fan_mode.lock().unwrap(), FanMode::Performance);
+
+        let ct = bios.color_table.lock().unwrap().clone();
+        assert_eq!(ct.zones[0], RgbColor::new(0xFF, 0x88, 0x00));
+        assert_eq!(ct.zones[3], RgbColor::new(0xFF, 0x88, 0x00));
+
+        let ft = bios.fan_table.lock().unwrap().clone();
+        assert_eq!(ft.fan_count, 2);
+        assert_eq!(ft.level_count, 3);
+        assert_eq!(ft.levels[1], FanLevel { fan1_level: 35, fan2_level: 40, temperature: 65 });
+    }
+
+    #[test]
+    fn test_bios_fanlevel_ceiling_and_freeze_board_fanmax_guard() {
+        let bios = MockBios::new("8D3F"); // HasMaxFanFreeze board (ceiling = 54)
+        let err_buf = SharedBuffer::new();
+        let mut ctx = CliContext::mock(
+            MockTaskBackend::new(),
+            Box::new(SharedBuffer::new()),
+            Box::new(err_buf.clone()),
+        )
+        .with_bios(Some(bios.clone()))
+        .with_json(true);
+
+        // Fan level 55 rejected on freeze board 8D3F
+        let e_lvl = execute_bios_command(
+            &mut ctx,
+            &BiosArgs {
+                fanlevel: Some("55,40".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(e_lvl.to_string().contains("0..=54"));
+
+        // Fan max true blocked without --force
+        let e_max = execute_bios_command(
+            &mut ctx,
+            &BiosArgs {
+                fanmax: Some(true),
+                force: false,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(e_max.to_string().contains("HasMaxFanFreeze"));
+        assert!(e_max.to_string().contains("--force"));
+        assert!(!*bios.max_fan.lock().unwrap());
+
+        // Fan max false always allowed without --force
+        execute_bios_command(
+            &mut ctx,
+            &BiosArgs {
+                fanmax: Some(false),
+                force: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Fan max true succeeds with --force and emits warning
+        let forced = execute_bios_command(
+            &mut ctx,
+            &BiosArgs {
+                fanmax: Some(true),
+                force: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(forced["applied"]["fan_max"], true);
+        assert!(forced["freeze_warning"].as_str().unwrap().contains("8D3F"));
+        assert!(err_buf.as_string().contains("WARNING:"));
+        assert!(*bios.max_fan.lock().unwrap());
     }
 
     #[test]

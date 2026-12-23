@@ -8,12 +8,24 @@ use omenmon_core::hw::fan_curve::{resolve_writable_ceiling, LEVEL_MAX_DEFAULT};
 use serde_json::{json, Map, Value};
 use std::io::Write;
 
+fn celsius_to_fahrenheit(temp_c: u8) -> i32 {
+    ((f64::from(temp_c) * 9.0 / 5.0) + 32.0).round() as i32
+}
+
+fn format_temperature(temp_c: u8, use_fahrenheit: bool) -> String {
+    if use_fahrenheit {
+        format!("{} °F", celsius_to_fahrenheit(temp_c))
+    } else {
+        format!("{} °C", temp_c)
+    }
+}
+
 pub fn execute_fan_command(ctx: &mut CliContext, args: &FanArgs) -> CliResult<Value> {
     // Parse mode and level syntax before touching hardware
     let parsed_mode = match &args.mode {
         Some(mode_str) => Some(FanMode::parse_str(mode_str).ok_or_else(|| {
             CliError::Usage(format!(
-                "Unknown fan mode '{}'. Valid modes: default, performance, cool, quiet, l0..l8",
+                "Unknown fan mode '{}'. Valid modes: default, performance, cool, quiet, boot, eco, l0..l8",
                 mode_str
             ))
         })?),
@@ -26,25 +38,51 @@ pub fn execute_fan_command(ctx: &mut CliContext, args: &FanArgs) -> CliResult<Va
     };
 
     let mut platform = ctx.build_platform();
+    let bios_init_error = platform
+        .bios_init_error()
+        .or_else(|| ctx.bios_init_error())
+        .map(str::to_string);
+    let ec_init_error = platform
+        .ec_init_error()
+        .or_else(|| ctx.ec_init_error())
+        .map(str::to_string);
+
+    let configured_max = ctx.config.fan_level_max.min(LEVEL_MAX_DEFAULT as u16) as u8;
+    let ceiling = resolve_writable_ceiling(&platform.preset, configured_max);
 
     // Strict --level bounds validation against resolved board/config ceiling (0..=55, or 0..=54 on freeze boards)
     let parsed_level = if let Some((l0, l1)) = parsed_level_raw {
-        let configured_max = ctx.config.fan_level_max.min(LEVEL_MAX_DEFAULT as u16) as u8;
-        let ceiling = resolve_writable_ceiling(&platform.preset, configured_max);
-        if l0 > ceiling as u16 || l1 > ceiling as u16 {
+        if l0 > u16::from(ceiling) || l1 > u16::from(ceiling) {
             return Err(CliError::Usage(format!(
                 "Fan level ({}, {}) out of bounds: valid range for board '{}' is 0..={} (0.0..={:.1} krpm)",
                 l0,
                 l1,
                 platform.product_id,
                 ceiling,
-                ceiling as f64 / 10.0
+                f64::from(ceiling) / 10.0
             )));
         }
         Some((l0 as u8, l1 as u8))
     } else {
         None
     };
+
+    // Enforce/warn HasMaxFanFreeze safety guard before issuing set_max_fan(true)
+    let mut freeze_warning: Option<String> = None;
+    if args.max == Some(true) && platform.has_max_fan_freeze() {
+        let msg = format!(
+            "Board '{}' is on the HasMaxFanFreeze list: enabling 100% max fan can lock the EC fan controller until reboot (safe manual ceiling is {}).",
+            platform.product_id, ceiling
+        );
+        if !args.force {
+            return Err(CliError::Usage(format!(
+                "{} Pass --force to override.",
+                msg
+            )));
+        }
+        writeln!(ctx.err, "WARNING: {} Proceeding because --force was set.", msg)?;
+        freeze_warning = Some(msg);
+    }
 
     let mut applied = Map::new();
 
@@ -96,14 +134,15 @@ pub fn execute_fan_command(ctx: &mut CliContext, args: &FanArgs) -> CliResult<Va
                 ctx.out,
                 "Fan levels updated: CPU={} ({:.1} krpm), GPU={} ({:.1} krpm).",
                 f1,
-                f1 as f64 / 10.0,
+                f64::from(f1) / 10.0,
                 f2,
-                f2 as f64 / 10.0
+                f64::from(f2) / 10.0
             )?;
         }
     }
 
     // Display live fan status
+    let use_f = ctx.config.temperature_use_fahrenheit;
     let cpu_temp = platform.get_cpu_temperature();
     let gpu_temp_raw = platform.get_gpu_temperature();
     let gpu_observed = platform.has_observed_gpu_temperature();
@@ -115,29 +154,41 @@ pub fn execute_fan_command(ctx: &mut CliContext, args: &FanArgs) -> CliResult<Va
 
     let (fan0_rpm, fan1_rpm) = platform.get_fan_speeds();
     let (fan0_lvl, fan1_lvl) = platform.get_fan_levels();
-    let fan0_krpm = (fan0_lvl as f64) / 10.0;
-    let fan1_krpm = (fan1_lvl as f64) / 10.0;
+    let fan0_krpm = f64::from(fan0_lvl) / 10.0;
+    let fan1_krpm = f64::from(fan1_lvl) / 10.0;
 
     let fan_mode = platform.get_fan_mode().ok().map(|m| format!("{:?}", m));
     let manual_mode = platform.get_manual().ok();
     let countdown_secs = platform.get_countdown().ok();
-    let max_fan = platform
-        .bios
-        .as_ref()
-        .and_then(|b| b.get_max_fan().ok());
+    let max_fan = platform.get_max_fan().ok();
 
     if !ctx.json {
+        if platform.bios.is_none()
+            && let Some(ref err) = bios_init_error
+        {
+            writeln!(ctx.err, "Note: BIOS WMI interface unavailable ({}).", err)?;
+        }
+        if platform.ec.is_none()
+            && let Some(ref err) = ec_init_error
+        {
+            writeln!(
+                ctx.err,
+                "Note: Embedded Controller unavailable ({}). Ensure PawnIO is installed and run as Administrator.",
+                err
+            )?;
+        }
+
         let mut table = create_styled_table(&["Component", "RPM", "Speed Level", "Temperature"]);
 
         table.add_row(vec![
             Cell::new("Fan 1 (CPU)"),
             Cell::new(format!("{} RPM", fan0_rpm)),
             Cell::new(format!("0x{:02X} ({:.1} krpm)", fan0_lvl, fan0_krpm)),
-            Cell::new(format!("{} °C", cpu_temp)),
+            Cell::new(format_temperature(cpu_temp, use_f)),
         ]);
 
         let gpu_temp_display = match gpu_temp_opt {
-            Some(t) => format!("{} °C", t),
+            Some(t) => format_temperature(t, use_f),
             None => "N/A".to_string(),
         };
         table.add_row(vec![
@@ -174,9 +225,15 @@ pub fn execute_fan_command(ctx: &mut CliContext, args: &FanArgs) -> CliResult<Va
         "manual_mode": manual_mode,
         "max_fan": max_fan,
         "countdown_secs": countdown_secs,
+        "temperature_unit": if use_f { "F" } else { "C" },
         "cpu_temp_c": cpu_temp,
+        "cpu_temp_f": celsius_to_fahrenheit(cpu_temp),
         "gpu_temp_c": gpu_temp_opt,
+        "gpu_temp_f": gpu_temp_opt.map(celsius_to_fahrenheit),
         "gpu_temp_observed": gpu_observed,
+        "bios_init_error": bios_init_error,
+        "ec_init_error": ec_init_error,
+        "freeze_warning": freeze_warning,
         "fans": {
             "cpu": {
                 "rpm": fan0_rpm,
@@ -316,6 +373,103 @@ mod tests {
         )
         .unwrap_err();
         assert!(err56.to_string().contains("out of bounds"));
+    }
+
+    #[test]
+    fn test_fan_max_freeze_guard_and_force_override() {
+        let ec = MockEc::new([0u8; 256]);
+        let bios = MockBios::new("8C30"); // HasMaxFanFreeze board
+        let wmi = MockWmi::new("8C30", "SER");
+        let err_buf = SharedBuffer::new();
+        let mut ctx = CliContext::mock(
+            MockTaskBackend::new(),
+            Box::new(SharedBuffer::new()),
+            Box::new(err_buf.clone()),
+        )
+        .with_bios(Some(bios.clone()))
+        .with_ec(Some(ec))
+        .with_wmi(Some(wmi))
+        .with_json(true);
+
+        // Blocked without --force
+        let err = execute_fan_command(
+            &mut ctx,
+            &FanArgs {
+                max: Some(true),
+                force: false,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("HasMaxFanFreeze"));
+        assert!(!*bios.max_fan.lock().unwrap());
+
+        // Allowed with --force (emits warning)
+        let val = execute_fan_command(
+            &mut ctx,
+            &FanArgs {
+                max: Some(true),
+                force: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(val["applied"]["max_fan"], true);
+        assert!(val["freeze_warning"].as_str().unwrap().contains("8C30"));
+        assert!(err_buf.as_string().contains("WARNING:"));
+        assert!(*bios.max_fan.lock().unwrap());
+    }
+
+    #[test]
+    fn test_fan_fahrenheit_display_and_init_errors_surfaced() {
+        let mut regs = [0u8; 256];
+        regs[0x57] = 60; // 60 C = 140 F
+        regs[0xB7] = 50; // 50 C = 122 F
+        let ec = MockEc::new(regs);
+        let bios = MockBios::new("8BCD");
+        let wmi = MockWmi::new("8BCD", "SER");
+        let out = SharedBuffer::new();
+        let cfg = omenmon_core::config::AppConfig {
+            temperature_use_fahrenheit: true,
+            ..Default::default()
+        };
+
+        let mut ctx = CliContext::mock(
+            MockTaskBackend::new(),
+            Box::new(out.clone()),
+            Box::new(SharedBuffer::new()),
+        )
+        .with_bios(Some(bios))
+        .with_ec(Some(ec))
+        .with_wmi(Some(wmi))
+        .with_config(cfg);
+
+        let val = execute_fan_command(&mut ctx, &FanArgs::default()).unwrap();
+        let text = out.as_string();
+        assert!(text.contains("140 °F"), "stdout={}", text);
+        assert!(text.contains("122 °F"), "stdout={}", text);
+        assert_eq!(val["temperature_unit"], "F");
+        assert_eq!(val["cpu_temp_f"], 140);
+        assert_eq!(val["gpu_temp_f"], 122);
+
+        // Missing EC & BIOS surfaces init errors clearly
+        let err_out = SharedBuffer::new();
+        let mut ctx_no_hw = CliContext::mock(
+            MockTaskBackend::new(),
+            Box::new(SharedBuffer::new()),
+            Box::new(err_out.clone()),
+        )
+        .with_init_errors(
+            Some("WMI access denied"),
+            Some("PawnIOLib.dll not found"),
+        );
+
+        let val_no_hw = execute_fan_command(&mut ctx_no_hw, &FanArgs::default()).unwrap();
+        let stderr_str = err_out.as_string();
+        assert!(stderr_str.contains("WMI access denied"));
+        assert!(stderr_str.contains("PawnIOLib.dll not found"));
+        assert_eq!(val_no_hw["bios_init_error"], "WMI access denied");
+        assert_eq!(val_no_hw["ec_init_error"], "PawnIOLib.dll not found");
     }
 
     #[test]

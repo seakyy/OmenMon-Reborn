@@ -1,12 +1,126 @@
 use crate::args::{GuiArgs, RunArgs};
-use crate::commands::{gui, prog, CliContext};
+use crate::commands::bios::parse_color_table;
+use crate::commands::gui::{self, IpcSendStatus};
+use crate::commands::{prog, CliContext};
 use crate::error::{CliError, CliResult};
-use omenmon_core::hw::bios_types::{ColorTable, RgbColor};
-use omenmon_core::os::display::{DisplayController, Win32DisplayController};
+use omenmon_core::config::AppConfig;
+use omenmon_core::hw::bios_types::ColorTable;
+use omenmon_core::os::display::{reload_color_settings, DisplayController, Win32DisplayController};
+use omenmon_core::os::single_instance::{RebootOnceLock, LOCK_NAME_MUX};
 use omenmon_core::os::wmi_event::{read_nv_mux_state, NvMuxState};
 use serde_json::{json, Value};
 use std::io::Write;
+use std::os::windows::process::CommandExt;
 use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::System::Services::{
+    CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
+    StartServiceW, SC_MANAGER_CONNECT, SERVICE_CONTROL_STOP, SERVICE_QUERY_STATUS, SERVICE_START,
+    SERVICE_STATUS, SERVICE_STOP, SERVICE_STOPPED,
+};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_USER};
+
+/// Win32 Explorer graceful shell restart message matching C# `Os.WM_SHELL_RESTART`.
+const WM_SHELL_RESTART: u32 = WM_USER + 0x01B4;
+
+/// Mockable OS operations for `-Run Mux` (NVIDIA Advanced Optimus fix).
+pub trait MuxOps: Send + Sync {
+    fn read_mux_state(&self) -> Option<NvMuxState>;
+    fn check_and_mark_once(&self) -> CliResult<bool>;
+    fn reload_color_settings(&self) -> CliResult<()>;
+    fn restart_shell(&self) -> CliResult<()>;
+    fn restart_nv_display_service(&self) -> CliResult<()>;
+    fn apply_refresh_rate(&self, cfg: &AppConfig, state: NvMuxState) -> Option<u32>;
+}
+
+pub struct Win32MuxOps;
+
+impl MuxOps for Win32MuxOps {
+    fn read_mux_state(&self) -> Option<NvMuxState> {
+        read_nv_mux_state()
+    }
+
+    fn check_and_mark_once(&self) -> CliResult<bool> {
+        let lock = RebootOnceLock::check_and_mark(LOCK_NAME_MUX)?;
+        Ok(lock.is_first_time())
+    }
+
+    fn reload_color_settings(&self) -> CliResult<()> {
+        reload_color_settings()?;
+        Ok(())
+    }
+
+    fn restart_shell(&self) -> CliResult<()> {
+        unsafe {
+            let hwnd = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null())
+                .map_err(|e| CliError::Task(format!("Shell_TrayWnd lookup failed: {}", e)))?;
+            if hwnd.is_invalid() || hwnd.0.is_null() {
+                return Err(CliError::Task("Shell_TrayWnd handle not found".into()));
+            }
+            PostMessageW(Some(hwnd), WM_SHELL_RESTART, WPARAM(0), LPARAM(0))
+                .map_err(|e| CliError::Task(format!("PostMessageW(WM_SHELL_RESTART) failed: {}", e)))?;
+        }
+        Ok(())
+    }
+
+    fn restart_nv_display_service(&self) -> CliResult<()> {
+        unsafe {
+            let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT)
+                .map_err(|e| CliError::Task(format!("OpenSCManagerW failed: {}", e)))?;
+            let svc_res = OpenServiceW(
+                scm,
+                w!("NVDisplay.ContainerLocalSystem"),
+                SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS,
+            );
+            let svc = match svc_res {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = CloseServiceHandle(scm);
+                    return Err(CliError::Task(format!(
+                        "OpenServiceW(NVDisplay.ContainerLocalSystem) failed: {}",
+                        e
+                    )));
+                }
+            };
+
+            let mut status = SERVICE_STATUS::default();
+            let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut status);
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if QueryServiceStatus(svc, &mut status).is_ok()
+                    && status.dwCurrentState == SERVICE_STOPPED
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+
+            let start_res = StartServiceW(svc, None);
+            let _ = CloseServiceHandle(svc);
+            let _ = CloseServiceHandle(scm);
+
+            start_res.map_err(|e| {
+                CliError::Task(format!(
+                    "StartServiceW(NVDisplay.ContainerLocalSystem) failed: {}",
+                    e
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
+    fn apply_refresh_rate(&self, cfg: &AppConfig, state: NvMuxState) -> Option<u32> {
+        let display = Win32DisplayController::new();
+        match state {
+            NvMuxState::Discrete => display.set_refresh_rate_high(cfg).ok(),
+            NvMuxState::Optimus => display.set_refresh_rate_low(cfg).ok(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeadlessTask {
@@ -34,10 +148,11 @@ impl HeadlessTask {
 pub fn execute_run_command(ctx: &mut CliContext, args: &RunArgs) -> CliResult<Value> {
     let task = HeadlessTask::parse(&args.task)?;
     match task {
+        // C# v1.6.2 parity: startup logon autorun launches/wakes GUI minimized to tray.
         HeadlessTask::Gui => gui::execute_gui_command(
             ctx,
             &GuiArgs {
-                show: true,
+                minimize: true,
                 ..Default::default()
             },
         ),
@@ -68,19 +183,121 @@ pub fn execute_run_command(ctx: &mut CliContext, args: &RunArgs) -> CliResult<Va
     }
 }
 
+/// Executes the configured OMEN Key action strictly in `OmenMon.xml` / C# priority order:
+/// 1. `KeyToggleColorPreset` (delegates to running GUI via IPC if active, else cycles BIOS presets)
+/// 2. `KeyToggleFanProgram` (delegates to running GUI via IPC if active, else activates/toggles program)
+/// 3. `KeyCustomAction` (runs configured command)
+/// 4. Default fallback: toggle GUI visibility
 fn run_omen_key_action(ctx: &mut CliContext) -> CliResult<Value> {
-    // Priority 1: Custom executable action from OmenMon.xml
+    // Priority 1: Cycle keyboard RGB color presets
+    if ctx.config.key_toggle_color_preset && !ctx.config.color_presets.is_empty() {
+        if matches!(
+            gui::send_ipc_command(&ctx.gui_pipe_name, "key"),
+            Ok(IpcSendStatus::AckOk)
+        ) {
+            if !ctx.json {
+                writeln!(ctx.out, "Delegated Omen Key color preset cycle to running GUI.")?;
+            }
+            return Ok(json!({
+                "task": "Key",
+                "action": "color_preset",
+                "delegated_to_gui": true,
+            }));
+        }
+
+        let bios = ctx.bios().ok_or_else(|| {
+            CliError::Bios("BIOS interface unavailable for keyboard color preset toggle".into())
+        })?;
+
+        let presets: Vec<(String, ColorTable)> = ctx
+            .config
+            .color_presets
+            .iter()
+            .filter_map(|(name, hex)| {
+                parse_color_table(hex, &ctx.config.color_presets)
+                    .ok()
+                    .map(|tbl| (name.clone(), tbl))
+            })
+            .collect();
+
+        if presets.is_empty() {
+            return Err(CliError::Config(
+                "No valid keyboard color presets configured in OmenMon.xml".into(),
+            ));
+        }
+
+        let current_idx = bios.get_color_table().ok().and_then(|cur| {
+            presets
+                .iter()
+                .position(|(_, tbl)| tbl.zones == cur.zones)
+        });
+        let next_idx = match current_idx {
+            Some(idx) => (idx + 1) % presets.len(),
+            None => 0,
+        };
+        let (preset_name, next_table) = &presets[next_idx];
+        bios.set_color_table(next_table)?;
+
+        if !ctx.json {
+            writeln!(ctx.out, "Applied color preset '{}'.", preset_name)?;
+        }
+        return Ok(json!({
+            "task": "Key",
+            "action": "color_preset",
+            "delegated_to_gui": false,
+            "preset": preset_name,
+            "preset_index": next_idx,
+        }));
+    }
+
+    // Priority 2: Toggle / cycle fan program
+    if ctx.config.key_toggle_fan_program && !ctx.config.fan_programs.is_empty() {
+        if matches!(
+            gui::send_ipc_command(&ctx.gui_pipe_name, "key"),
+            Ok(IpcSendStatus::AckOk)
+        ) {
+            if !ctx.json {
+                writeln!(ctx.out, "Delegated Omen Key fan program toggle to running GUI.")?;
+            }
+            return Ok(json!({
+                "task": "Key",
+                "action": "fan_program",
+                "delegated_to_gui": true,
+            }));
+        }
+
+        let target = if !ctx.config.fan_program_default.trim().is_empty() {
+            ctx.config.fan_program_default.clone()
+        } else {
+            ctx.config
+                .fan_programs
+                .keys()
+                .next()
+                .cloned()
+                .unwrap_or_default()
+        };
+        return prog::activate_program(ctx, &target);
+    }
+
+    // Priority 3: Custom executable action from OmenMon.xml
     if ctx.config.key_custom_action.enabled
         && !ctx.config.key_custom_action.exec_cmd.trim().is_empty()
     {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let cmd_str = ctx.config.key_custom_action.exec_cmd.trim().to_string();
         let args_str = ctx.config.key_custom_action.exec_args.trim().to_string();
         let mut proc = Command::new(&cmd_str);
         if !args_str.is_empty() {
             proc.args(args_str.split_whitespace());
         }
+        if ctx.config.key_custom_action.minimized {
+            proc.creation_flags(CREATE_NO_WINDOW);
+        }
         proc.spawn().map_err(|e| {
-            CliError::Task(format!("Failed to launch custom Omen Key command '{}': {}", cmd_str, e))
+            CliError::Task(format!(
+                "Failed to launch custom Omen Key command '{}': {}",
+                cmd_str, e
+            ))
         })?;
         if !ctx.json {
             writeln!(ctx.out, "Executed custom Omen Key action: {}", cmd_str)?;
@@ -92,45 +309,7 @@ fn run_omen_key_action(ctx: &mut CliContext) -> CliResult<Value> {
         }));
     }
 
-    // Priority 2: Cycle keyboard RGB color preset via BIOS
-    if ctx.config.key_toggle_color_preset && !ctx.config.color_presets.is_empty() {
-        let bios = ctx.bios().ok_or_else(|| {
-            CliError::Bios("BIOS interface unavailable for keyboard color preset toggle".into())
-        })?;
-        let (preset_name, preset_hex) = ctx
-            .config
-            .color_presets
-            .iter()
-            .next()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .unwrap();
-        let parts: Vec<&str> = preset_hex.split(':').collect();
-        if parts.len() == 4 {
-            let mut table = ColorTable::default();
-            for (i, p) in parts.iter().enumerate() {
-                if let Some(c) = RgbColor::from_hex(p) {
-                    table.zones[i] = c;
-                }
-            }
-            bios.set_color_table(&table)?;
-        }
-        if !ctx.json {
-            writeln!(ctx.out, "Applied color preset '{}'.", preset_name)?;
-        }
-        return Ok(json!({
-            "task": "Key",
-            "action": "color_preset",
-            "preset": preset_name,
-        }));
-    }
-
-    // Priority 3: Toggle default fan program
-    if ctx.config.key_toggle_fan_program && !ctx.config.fan_program_default.trim().is_empty() {
-        let name = ctx.config.fan_program_default.clone();
-        return prog::activate_program(ctx, &name);
-    }
-
-    // Default fallback: toggle GUI visibility
+    // Priority 4 (default fallback): toggle GUI visibility
     gui::execute_gui_command(
         ctx,
         &GuiArgs {
@@ -141,29 +320,47 @@ fn run_omen_key_action(ctx: &mut CliContext) -> CliResult<Value> {
 }
 
 fn run_mux_refresh_action(ctx: &mut CliContext) -> CliResult<Value> {
-    let mux_state = read_nv_mux_state();
-    let applied_hz = match mux_state {
-        Some(NvMuxState::Discrete) => {
-            let display = Win32DisplayController::new();
-            display.set_refresh_rate_high(&ctx.config).ok()
+    let ops: Arc<dyn MuxOps> = ctx
+        .mux_ops
+        .clone()
+        .unwrap_or_else(|| Arc::new(Win32MuxOps));
+
+    let mux_state = ops.read_mux_state();
+    let applied_hz = mux_state.and_then(|s| ops.apply_refresh_rate(&ctx.config, s));
+
+    let mut first_run_this_boot = false;
+    let mut color_reloaded = false;
+    let mut shell_restarted = false;
+    let mut nv_service_restarted = false;
+
+    // C# CliOpTask.cs parity: on Discrete GPU mode, apply the once-per-boot Advanced Optimus
+    // fix (RebootOnceLock -> WCS color reload -> Explorer restart -> NVDisplay service restart).
+    if mux_state == Some(NvMuxState::Discrete) {
+        first_run_this_boot = ops.check_and_mark_once()?;
+        if first_run_this_boot {
+            color_reloaded = ops.reload_color_settings().is_ok();
+            shell_restarted = ops.restart_shell().is_ok();
+            nv_service_restarted = ops.restart_nv_display_service().is_ok();
         }
-        Some(NvMuxState::Optimus) => {
-            let display = Win32DisplayController::new();
-            display.set_refresh_rate_low(&ctx.config).ok()
-        }
-        None => None,
-    };
+    }
 
     if !ctx.json {
         match mux_state {
             Some(state) => {
                 writeln!(
                     ctx.out,
-                    "NVIDIA Advanced Optimus Mux state: {:?} (refresh rate applied: {})",
+                    "NVIDIA Advanced Optimus Mux state: {:?} (refresh rate: {}, once-per-boot fix: {})",
                     state,
                     applied_hz
                         .map(|hz| format!("{} Hz", hz))
-                        .unwrap_or_else(|| "unchanged".into())
+                        .unwrap_or_else(|| "unchanged".into()),
+                    if state != NvMuxState::Discrete {
+                        "not required"
+                    } else if first_run_this_boot {
+                        "applied"
+                    } else {
+                        "already applied this boot"
+                    }
                 )?;
             }
             None => {
@@ -179,6 +376,10 @@ fn run_mux_refresh_action(ctx: &mut CliContext) -> CliResult<Value> {
         "task": "Mux",
         "mux_state": mux_state,
         "applied_refresh_rate_hz": applied_hz,
+        "first_run_this_boot": first_run_this_boot,
+        "color_reloaded": color_reloaded,
+        "shell_restarted": shell_restarted,
+        "nv_service_restarted": nv_service_restarted,
     }))
 }
 
@@ -188,6 +389,58 @@ mod tests {
     use crate::commands::mocks::{
         InstantClock, MockBios, MockEc, MockTaskBackend, MockWmi, SharedBuffer,
     };
+    use omenmon_core::hw::bios_types::RgbColor;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use tempfile::TempDir;
+    use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows::Win32::Storage::FileSystem::{
+        FlushFileBuffers, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES,
+    };
+    use windows::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_MESSAGE,
+        PIPE_TYPE_MESSAGE, PIPE_WAIT,
+    };
+
+    static RUN_PIPE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct MockMuxOps {
+        state: Option<NvMuxState>,
+        lock_dir: PathBuf,
+        color_calls: AtomicUsize,
+        shell_calls: AtomicUsize,
+        service_calls: AtomicUsize,
+    }
+
+    impl MuxOps for MockMuxOps {
+        fn read_mux_state(&self) -> Option<NvMuxState> {
+            self.state
+        }
+        fn check_and_mark_once(&self) -> CliResult<bool> {
+            let lock = RebootOnceLock::check_and_mark_in_dir(&self.lock_dir, LOCK_NAME_MUX, false)?;
+            Ok(lock.is_first_time())
+        }
+        fn reload_color_settings(&self) -> CliResult<()> {
+            self.color_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn restart_shell(&self) -> CliResult<()> {
+            self.shell_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn restart_nv_display_service(&self) -> CliResult<()> {
+            self.service_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn apply_refresh_rate(&self, cfg: &AppConfig, state: NvMuxState) -> Option<u32> {
+            Some(match state {
+                NvMuxState::Discrete => u32::from(cfg.preset_refresh_rate_high),
+                NvMuxState::Optimus => u32::from(cfg.preset_refresh_rate_low),
+            })
+        }
+    }
 
     #[test]
     fn test_run_invalid_task_returns_exit_code_4() {
@@ -235,9 +488,125 @@ mod tests {
     }
 
     #[test]
-    fn test_run_key_color_preset_toggle() {
+    fn test_run_key_priority_and_color_preset_cycling() {
         let bios = MockBios::new("8BCD");
-        let cfg = omenmon_core::config::AppConfig {
+        let mut presets = BTreeMap::new();
+        presets.insert("Alpha".into(), "FF0000:FF0000:FF0000:FF0000".into());
+        presets.insert("Beta".into(), "00FF00:00FF00:00FF00:00FF00".into());
+        presets.insert("Gamma".into(), "0000FF:0000FF:0000FF:0000FF".into());
+
+        // Even with ALL THREE flags enabled, KeyToggleColorPreset MUST win (OmenMon.xml priority 1)
+        let mut cfg = AppConfig {
+            key_toggle_color_preset: true,
+            key_toggle_fan_program: true,
+            color_presets: presets,
+            ..Default::default()
+        };
+        cfg.key_custom_action.enabled = true;
+        cfg.key_custom_action.exec_cmd = "nonexistent_should_not_run.exe".into();
+
+        let mut ctx = CliContext::mock(
+            MockTaskBackend::new(),
+            Box::new(SharedBuffer::new()),
+            Box::new(SharedBuffer::new()),
+        )
+        .with_bios(Some(bios.clone()))
+        .with_config(cfg)
+        .with_gui_pipe_name(r"\\.\pipe\OmenMon_Nonexistent_Test_Pipe_XYZ")
+        .with_json(true);
+
+        let r1 = execute_run_command(&mut ctx, &RunArgs { task: "Key".into(), args: Vec::new() }).unwrap();
+        assert_eq!(r1["action"], "color_preset");
+        assert_eq!(r1["preset"], "Alpha");
+        assert_eq!(bios.color_table.lock().unwrap().zones[0], RgbColor::new(255, 0, 0));
+
+        let r2 = execute_run_command(&mut ctx, &RunArgs { task: "Key".into(), args: Vec::new() }).unwrap();
+        assert_eq!(r2["preset"], "Beta");
+        assert_eq!(bios.color_table.lock().unwrap().zones[0], RgbColor::new(0, 255, 0));
+
+        let r3 = execute_run_command(&mut ctx, &RunArgs { task: "Key".into(), args: Vec::new() }).unwrap();
+        assert_eq!(r3["preset"], "Gamma");
+
+        // Wraps back around to Alpha
+        let r4 = execute_run_command(&mut ctx, &RunArgs { task: "Key".into(), args: Vec::new() }).unwrap();
+        assert_eq!(r4["preset"], "Alpha");
+
+        // When color toggle is disabled, KeyToggleFanProgram takes priority over KeyCustomAction
+        let mut regs = [0u8; 256];
+        regs[0x57] = 55;
+        let mut cfg2 = AppConfig {
+            key_toggle_color_preset: false,
+            key_toggle_fan_program: true,
+            ..Default::default()
+        };
+        cfg2.key_custom_action.enabled = true;
+        cfg2.key_custom_action.exec_cmd = "nonexistent_should_not_run.exe".into();
+
+        let mut ctx2 = CliContext::mock(
+            MockTaskBackend::new(),
+            Box::new(SharedBuffer::new()),
+            Box::new(SharedBuffer::new()),
+        )
+        .with_bios(Some(bios))
+        .with_ec(Some(MockEc::new(regs)))
+        .with_wmi(Some(MockWmi::new("8BCD", "SER")))
+        .with_config(cfg2)
+        .with_gui_pipe_name(r"\\.\pipe\OmenMon_Nonexistent_Test_Pipe_XYZ")
+        .with_clock(InstantClock::new())
+        .with_json(true);
+
+        let r_fan = execute_run_command(&mut ctx2, &RunArgs { task: "Key".into(), args: Vec::new() }).unwrap();
+        assert_eq!(r_fan["program"], "Power");
+    }
+
+    #[test]
+    fn test_run_gui_minimizes_and_key_delegates_to_running_gui_ipc() {
+        let id = RUN_PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pipe_name = format!(r"\\.\pipe\OmenMon_RunTest_{}_{}", std::process::id(), id);
+        let srv_pipe = pipe_name.clone();
+        let received = Arc::new(Mutex::new(Vec::<String>::new()));
+        let rx_clone = Arc::clone(&received);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+
+        let server = std::thread::spawn(move || {
+            let wide: Vec<u16> = srv_pipe.encode_utf16().chain(std::iter::once(0)).collect();
+            let handle = unsafe {
+                CreateNamedPipeW(
+                    PCWSTR(wide.as_ptr()),
+                    FILE_FLAGS_AND_ATTRIBUTES(0x0000_0003),
+                    PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+                    1,
+                    512,
+                    512,
+                    0,
+                    None,
+                )
+            };
+            assert_ne!(handle, INVALID_HANDLE_VALUE);
+            let _ = ready_tx.send(());
+
+            for _ in 0..2 {
+                let _ = unsafe { ConnectNamedPipe(handle, None) };
+                let mut buf = [0u8; 128];
+                let mut read = 0u32;
+                let ok = unsafe { ReadFile(handle, Some(&mut buf), Some(&mut read), None).is_ok() };
+                if ok && read > 0 {
+                    rx_clone
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&buf[..read as usize]).trim().to_string());
+                    let mut written = 0u32;
+                    let _ = unsafe { WriteFile(handle, Some(b"OK\n"), Some(&mut written), None) };
+                    let _ = unsafe { FlushFileBuffers(handle) };
+                }
+                let _ = unsafe { DisconnectNamedPipe(handle) };
+            }
+            let _ = unsafe { CloseHandle(handle) };
+        });
+
+        ready_rx.recv().unwrap();
+
+        let cfg = AppConfig {
             key_toggle_color_preset: true,
             ..Default::default()
         };
@@ -246,18 +615,55 @@ mod tests {
             Box::new(SharedBuffer::new()),
             Box::new(SharedBuffer::new()),
         )
-        .with_bios(Some(bios))
         .with_config(cfg)
+        .with_gui_pipe_name(&pipe_name)
         .with_json(true);
 
-        let val = execute_run_command(
-            &mut ctx,
-            &RunArgs {
-                task: "Key".into(),
-                args: Vec::new(),
-            },
+        let v_gui = execute_run_command(&mut ctx, &RunArgs { task: "Gui".into(), args: Vec::new() }).unwrap();
+        assert_eq!(v_gui["command"], "minimize");
+
+        let v_key = execute_run_command(&mut ctx, &RunArgs { task: "Key".into(), args: Vec::new() }).unwrap();
+        assert_eq!(v_key["delegated_to_gui"], true);
+
+        server.join().unwrap();
+        assert_eq!(*received.lock().unwrap(), vec!["minimize", "key"]);
+    }
+
+    #[test]
+    fn test_run_mux_discrete_reboot_once_lock_and_optimus_noop() {
+        let dir = TempDir::new().unwrap();
+        let ops = Arc::new(MockMuxOps {
+            state: Some(NvMuxState::Discrete),
+            lock_dir: dir.path().to_path_buf(),
+            color_calls: AtomicUsize::new(0),
+            shell_calls: AtomicUsize::new(0),
+            service_calls: AtomicUsize::new(0),
+        });
+
+        let mut ctx = CliContext::mock(
+            MockTaskBackend::new(),
+            Box::new(SharedBuffer::new()),
+            Box::new(SharedBuffer::new()),
         )
-        .unwrap();
-        assert_eq!(val["action"], "color_preset");
+        .with_mux_ops(ops.clone())
+        .with_json(true);
+
+        // First run in Discrete executes color reload + shell restart + NVDisplay restart
+        let first = execute_run_command(&mut ctx, &RunArgs { task: "Mux".into(), args: Vec::new() }).unwrap();
+        assert_eq!(first["first_run_this_boot"], true);
+        assert_eq!(first["color_reloaded"], true);
+        assert_eq!(first["shell_restarted"], true);
+        assert_eq!(first["nv_service_restarted"], true);
+        assert_eq!(ops.color_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ops.shell_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ops.service_calls.load(Ordering::SeqCst), 1);
+
+        // Second run in the same boot skips the once-per-boot fix
+        let second = execute_run_command(&mut ctx, &RunArgs { task: "Mux".into(), args: Vec::new() }).unwrap();
+        assert_eq!(second["first_run_this_boot"], false);
+        assert_eq!(second["color_reloaded"], false);
+        assert_eq!(ops.color_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ops.shell_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ops.service_calls.load(Ordering::SeqCst), 1);
     }
 }

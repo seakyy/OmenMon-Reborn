@@ -11,18 +11,21 @@ pub mod prog;
 pub mod run;
 pub mod task;
 
+use crate::commands::run::MuxOps;
+use crate::ctrlc::CtrlCGuard;
 use crate::error::{CliError, CliResult};
 use omenmon_core::config::AppConfig;
 use omenmon_core::hw::autocal::AutoCalStore;
 use omenmon_core::hw::battery_care::{BatteryCareClient, WmiBatteryCareClient};
 use omenmon_core::hw::bios::BiosSession;
-use omenmon_core::hw::ec::EmbeddedController;
+use omenmon_core::hw::ec::{EcTimingConfig, EmbeddedController};
 use omenmon_core::hw::platform::Platform;
 use omenmon_core::hw::traits::{BiosClient, Clock, EcIo, SystemClock, TaskSchedulerBackend, WmiSysInfo};
 use omenmon_core::hw::wmi_info::WmiInfo;
 use omenmon_core::os::task_scheduler::Win32TaskScheduler;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 enum LazySlot<T> {
@@ -52,11 +55,16 @@ impl<T: Clone> LazySlot<T> {
 pub struct CliContext {
     bios: LazySlot<Arc<dyn BiosClient>>,
     bios_live: bool,
+    bios_init_error: Option<String>,
     ec: LazySlot<Arc<dyn EcIo>>,
+    ec_live: bool,
+    ec_init_error: Option<String>,
     wmi: LazySlot<Arc<dyn WmiSysInfo>>,
     tasks: Option<Arc<dyn TaskSchedulerBackend>>,
     tasks_live: bool,
     battery_care: LazySlot<Arc<dyn BatteryCareClient>>,
+    pub mux_ops: Option<Arc<dyn MuxOps>>,
+    pub cancel_flag: Option<Arc<AtomicBool>>,
     pub clock: Arc<dyn Clock>,
     pub config: AppConfig,
     pub config_path: Option<PathBuf>,
@@ -76,11 +84,10 @@ impl CliContext {
         Self {
             bios: LazySlot::Resolved(None),
             bios_live: true,
-            ec: LazySlot::Live(|| {
-                EmbeddedController::open()
-                    .ok()
-                    .map(|e| Arc::new(e) as Arc<dyn EcIo>)
-            }),
+            bios_init_error: None,
+            ec: LazySlot::Resolved(None),
+            ec_live: true,
+            ec_init_error: None,
             wmi: LazySlot::Live(|| {
                 WmiInfo::connect()
                     .ok()
@@ -93,6 +100,8 @@ impl CliContext {
                     .ok()
                     .map(|b| Arc::new(b) as Arc<dyn BatteryCareClient>)
             }),
+            mux_ops: None,
+            cancel_flag: None,
             clock: Arc::new(SystemClock),
             config: AppConfig::load_or_default(),
             config_path: AppConfig::default_xml_path(),
@@ -116,11 +125,16 @@ impl CliContext {
         Self {
             bios: LazySlot::Resolved(None),
             bios_live: false,
+            bios_init_error: None,
             ec: LazySlot::Resolved(None),
+            ec_live: false,
+            ec_init_error: None,
             wmi: LazySlot::Resolved(None),
             tasks: Some(tasks),
             tasks_live: false,
             battery_care: LazySlot::Resolved(None),
+            mux_ops: None,
+            cancel_flag: None,
             clock: Arc::new(SystemClock),
             config: AppConfig::default(),
             config_path: None,
@@ -144,6 +158,30 @@ impl CliContext {
     #[cfg(test)]
     pub fn with_ec(mut self, ec: Option<Arc<dyn EcIo>>) -> Self {
         self.ec = LazySlot::Resolved(ec);
+        self.ec_live = false;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_init_errors(
+        mut self,
+        bios_err: Option<impl Into<String>>,
+        ec_err: Option<impl Into<String>>,
+    ) -> Self {
+        self.bios_init_error = bios_err.map(Into::into);
+        self.ec_init_error = ec_err.map(Into::into);
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_cancel_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.cancel_flag = Some(flag);
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_mux_ops(mut self, ops: Arc<dyn MuxOps>) -> Self {
+        self.mux_ops = Some(ops);
         self
     }
 
@@ -208,16 +246,59 @@ impl CliContext {
                 .map(|b| b.product)
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "?".to_string());
-            let connected = BiosSession::connect_with_board_id(&board_id)
-                .ok()
-                .map(|b| Arc::new(b) as Arc<dyn BiosClient>);
+            let connected = match BiosSession::connect_with_board_id(&board_id) {
+                Ok(b) => {
+                    self.bios_init_error = None;
+                    Some(Arc::new(b) as Arc<dyn BiosClient>)
+                }
+                Err(e) => {
+                    self.bios_init_error = Some(e.to_string());
+                    None
+                }
+            };
             self.bios = LazySlot::Resolved(connected);
         }
         self.bios.get()
     }
 
     pub fn ec(&mut self) -> Option<Arc<dyn EcIo>> {
+        if self.ec_live {
+            self.ec_live = false;
+            let timing = EcTimingConfig::from_app_config(&self.config);
+            let connected = match EmbeddedController::open_with_timing(timing) {
+                Ok(e) => {
+                    self.ec_init_error = None;
+                    Some(Arc::new(e) as Arc<dyn EcIo>)
+                }
+                Err(e) => {
+                    self.ec_init_error = Some(e.to_string());
+                    None
+                }
+            };
+            self.ec = LazySlot::Resolved(connected);
+        }
         self.ec.get()
+    }
+
+    pub fn bios_init_error(&self) -> Option<&str> {
+        self.bios_init_error.as_deref()
+    }
+
+    pub fn ec_init_error(&self) -> Option<&str> {
+        self.ec_init_error.as_deref()
+    }
+
+    /// Returns a cancellation flag and optional RAII Win32 Ctrl+C handler guard.
+    /// When `self.cancel_flag` is injected (in unit tests), returns it directly without
+    /// registering a process-wide console handler.
+    pub fn install_cancel_handler(&self) -> (Arc<AtomicBool>, Option<CtrlCGuard>) {
+        if let Some(ref flag) = self.cancel_flag {
+            (Arc::clone(flag), None)
+        } else {
+            let flag = Arc::new(AtomicBool::new(false));
+            let guard = CtrlCGuard::install(Arc::clone(&flag));
+            (flag, Some(guard))
+        }
     }
 
     pub fn battery_care(&mut self) -> Option<Arc<dyn BatteryCareClient>> {
@@ -403,6 +484,7 @@ pub mod mocks {
         pub max_fan: Mutex<bool>,
         pub gpu_mode: Mutex<GpuMode>,
         pub gpu_power: Mutex<GpuPowerData>,
+        pub last_gpu_power_interval: Mutex<Option<Duration>>,
         pub backlight: Mutex<Backlight>,
         pub color_table: Mutex<ColorTable>,
         pub anim_table: Mutex<AnimTable>,
@@ -424,6 +506,7 @@ pub mod mocks {
                 max_fan: Mutex::new(false),
                 gpu_mode: Mutex::new(GpuMode::Hybrid),
                 gpu_power: Mutex::new(GpuPowerData::from_level(GpuPowerLevel::Medium)),
+                last_gpu_power_interval: Mutex::new(None),
                 backlight: Mutex::new(Backlight::On),
                 color_table: Mutex::new(ColorTable::default()),
                 anim_table: Mutex::new(AnimTable::default()),
@@ -528,6 +611,15 @@ pub mod mocks {
         fn set_gpu_power(&self, power: &GpuPowerData) -> BiosResult<()> {
             *self.gpu_power.lock().unwrap() = *power;
             Ok(())
+        }
+
+        fn set_gpu_power_with_interval(
+            &self,
+            power: &GpuPowerData,
+            interval: Duration,
+        ) -> BiosResult<()> {
+            *self.last_gpu_power_interval.lock().unwrap() = Some(interval);
+            self.set_gpu_power(power)
         }
 
         fn get_gpu_mode(&self) -> BiosResult<GpuMode> {

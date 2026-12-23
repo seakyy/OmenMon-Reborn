@@ -13,16 +13,24 @@ use std::time::Duration;
 
 pub fn execute_cal_command(ctx: &mut CliContext, args: &CalArgs) -> CliResult<Value> {
     let ec = ctx.ec().ok_or_else(|| {
-        CliError::Ec(
-            "Embedded Controller unavailable. Ensure PawnIO is installed and run as Administrator."
-                .into(),
-        )
+        let detail = ctx
+            .ec_init_error()
+            .map(|e| format!(" ({})", e))
+            .unwrap_or_default();
+        CliError::Ec(format!(
+            "Embedded Controller unavailable{}. Ensure PawnIO is installed and run as Administrator.",
+            detail
+        ))
     })?;
     let bios = ctx.bios().ok_or_else(|| {
-        CliError::Bios(
-            "BIOS WMI interface unavailable. Running as Administrator is required for auto-calibration."
-                .into(),
-        )
+        let detail = ctx
+            .bios_init_error()
+            .map(|e| format!(" ({})", e))
+            .unwrap_or_default();
+        CliError::Bios(format!(
+            "BIOS WMI interface unavailable{}. Running as Administrator is required for auto-calibration.",
+            detail
+        ))
     })?;
 
     let platform = ctx.build_platform();
@@ -42,11 +50,15 @@ pub fn execute_cal_command(ctx: &mut CliContext, args: &CalArgs) -> CliResult<Va
     let scanner = EcDiffScanner::new(ec, bios, ctx.clock.clone(), &platform.preset)
         .with_config(sweep_cfg);
 
+    // Wire Ctrl+C console handler -> AtomicBool cancel token so mid-sweep interrupts
+    // cleanly run EcDiffScanner's RAII FanStateGuard teardown and restore fan state.
+    let (cancel, _ctrlc_guard) = ctx.install_cancel_handler();
+
     let mut progress_cb = |phase: &str, detail: &str, pct: u8| {
         let _ = writeln!(ctx.err, "[cal {:>3}%] ({}) {}", pct, phase, detail);
     };
 
-    let mut outcome = scanner.run_sweep(None, Some(&mut progress_cb))?;
+    let mut outcome = scanner.run_sweep(Some(cancel.as_ref()), Some(&mut progress_cb))?;
 
     let mut persisted_path: Option<String> = None;
     let mut persist_status = "skipped".to_string();
@@ -121,18 +133,28 @@ mod tests {
     use omenmon_core::error::EcResult;
     use omenmon_core::hw::ec_trace::EcTraceEntry;
     use omenmon_core::hw::traits::EcIo;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use tempfile::TempDir;
 
     /// Synthetic EC whose LE16 tachometer registers 0x70 / 0x72 track fan rate register 0x2C.
     struct SynthCalEc {
         regs: Mutex<[u8; 256]>,
+        cancel_on_rate_write: Option<Arc<AtomicBool>>,
     }
 
     impl SynthCalEc {
         fn new() -> Arc<Self> {
             Arc::new(Self {
                 regs: Mutex::new([0u8; 256]),
+                cancel_on_rate_write: None,
+            })
+        }
+
+        fn with_cancel_trigger(flag: Arc<AtomicBool>) -> Arc<Self> {
+            Arc::new(Self {
+                regs: Mutex::new([0u8; 256]),
+                cancel_on_rate_write: Some(flag),
             })
         }
     }
@@ -149,6 +171,11 @@ mod tests {
             let mut g = self.regs.lock().unwrap();
             g[reg as usize] = val;
             if reg == 0x2C || reg == 0x3A {
+                if let Some(ref flag) = self.cancel_on_rate_write
+                    && val > 0
+                {
+                    flag.store(true, Ordering::SeqCst);
+                }
                 let rpm_cpu: u16 = 1200 + (val as u16) * 40;
                 let rpm_gpu: u16 = 1100 + (val as u16) * 38;
                 g[0x70] = (rpm_cpu & 0xFF) as u8;
@@ -211,5 +238,50 @@ mod tests {
         assert_eq!(val["persist_status"], "saved");
         assert!(save_path.exists());
         assert!(out.as_string().contains("# OmenMon Auto-Calibration Report"));
+    }
+
+    #[test]
+    fn test_cal_ctrlc_cancellation_restores_fan_state_and_skips_save() {
+        let dir = TempDir::new().unwrap();
+        let save_path = dir.path().join(AUTOCAL_FILENAME);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let ec = SynthCalEc::with_cancel_trigger(Arc::clone(&cancel_flag));
+        let bios = MockBios::new("8BCD");
+        let wmi = MockWmi::new("8BCD", "SER");
+
+        // Prior state: auto mode (manual_reg == 0x00)
+        assert_eq!(ec.regs.lock().unwrap()[0x62], 0x00);
+
+        let mut ctx = CliContext::mock(
+            MockTaskBackend::new(),
+            Box::new(SharedBuffer::new()),
+            Box::new(SharedBuffer::new()),
+        )
+        .with_ec(Some(ec.clone()))
+        .with_bios(Some(bios.clone()))
+        .with_wmi(Some(wmi))
+        .with_cancel_flag(cancel_flag)
+        .with_clock(InstantClock::new())
+        .with_autocal_path(Some(save_path.clone()));
+
+        let err = execute_cal_command(
+            &mut ctx,
+            &CalArgs {
+                save: None,
+                no_save: false,
+                settle_ms: Some(1000),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("cancel"),
+            "err={}",
+            err
+        );
+        // RAII FanStateGuard restored manual mode OFF and released BIOS fan levels to 0xFF
+        assert_eq!(ec.regs.lock().unwrap()[0x62], 0x00);
+        assert_eq!(*bios.fan_levels.lock().unwrap(), (0xFF, 0xFF));
+        assert!(!save_path.exists());
     }
 }

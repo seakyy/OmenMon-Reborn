@@ -73,7 +73,7 @@ pub enum Commands {
 
 #[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
 pub struct BiosArgs {
-    /// Fan performance mode (default, performance, cool, quiet)
+    /// Fan performance mode (default, performance, cool, quiet, boot, eco, l0..l8)
     #[arg(long)]
     pub fanmode: Option<String>,
 
@@ -81,11 +81,15 @@ pub struct BiosArgs {
     #[arg(long, value_parser = parse_cli_bool)]
     pub fanmax: Option<bool>,
 
+    /// Bypass HasMaxFanFreeze safety guard when enabling max fan on affected boards
+    #[arg(long)]
+    pub force: bool,
+
     /// Set fan speed level as 'cpu,gpu' (e.g. '35,40')
     #[arg(long)]
     pub fanlevel: Option<String>,
 
-    /// Set BIOS fan table (format: 'fanCount:f1,f2,temp;...' or hex bytes)
+    /// Set BIOS fan table ('f1,f2,temp:...' or 'fanCount:f1,f2,temp;...' or hex bytes)
     #[arg(long)]
     pub fantable: Option<String>,
 
@@ -101,7 +105,7 @@ pub struct BiosArgs {
     #[arg(long, value_parser = parse_cli_bool)]
     pub backlight: Option<bool>,
 
-    /// Set keyboard RGB color (e.g. 'FF8800' or 'FF0000:00FF00:0000FF:FFFFFF')
+    /// Set keyboard RGB color (preset name, 'RRGGBB', or 'Z1:Z2:Z3:Z4')
     #[arg(long)]
     pub color: Option<String>,
 
@@ -135,7 +139,7 @@ pub struct BiosArgs {
 
 #[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
 pub struct EcArgs {
-    /// Register addresses in hex/dec (e.g. '0x57') or assignments ('0x62=0x06', '0xB0:w')
+    /// Register addresses/names (e.g. '0x57', 'CPUT', 'RPM1(2)') or assignments ('0x62=0x06', 'OMCC=0b110')
     pub ops: Vec<String>,
 
     /// Treat register read/write as 16-bit word (two consecutive registers)
@@ -143,35 +147,41 @@ pub struct EcArgs {
     pub word: bool,
 }
 
-#[derive(Args, Debug, Clone, PartialEq, Eq)]
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
 pub struct EcmonArgs {
-    /// Polling interval in milliseconds
-    #[arg(short, long, default_value = "1000")]
-    pub interval: u64,
+    /// Polling interval in milliseconds (defaults to <EcMonInterval> in OmenMon.xml)
+    #[arg(short, long)]
+    pub interval: Option<u64>,
 
     /// Optional number of polling iterations before exiting
     #[arg(short, long)]
     pub count: Option<u64>,
-}
 
-impl Default for EcmonArgs {
-    fn default() -> Self {
-        Self {
-            interval: 1000,
-            count: None,
-        }
-    }
+    /// Optional timeout in seconds before exiting cleanly
+    #[arg(short, long)]
+    pub timeout: Option<u64>,
+
+    /// Save changed-register report to file upon exit or Ctrl+C
+    #[arg(short, long)]
+    pub save: Option<String>,
+
+    /// Optional positional report output filename (C# `-EcMon [FileName]` syntax)
+    pub file: Option<String>,
 }
 
 #[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
 pub struct FanArgs {
-    /// Set fan performance mode (default, performance, cool, quiet)
+    /// Set fan performance mode (default, performance, cool, quiet, boot, eco, l0..l8)
     #[arg(short, long)]
     pub mode: Option<String>,
 
     /// Toggle maximum fan speed (on/off, true/false)
     #[arg(long, value_parser = parse_cli_bool)]
     pub max: Option<bool>,
+
+    /// Bypass HasMaxFanFreeze safety guard when enabling max fan on affected boards
+    #[arg(long)]
+    pub force: bool,
 
     /// Switch fans off/on (SFAN)
     #[arg(long = "off", alias = "fanoff", value_parser = parse_cli_bool)]
@@ -254,6 +264,10 @@ impl Default for DiagArgs {
 pub struct ProgArgs {
     /// Action or program name: 'list', 'activate <NAME>', 'import <PATH>', 'export <NAME> <PATH>', or '<NAME>'
     pub args: Vec<String>,
+
+    /// Apply a single fan-program update tick and exit immediately instead of running continuously
+    #[arg(long)]
+    pub once: bool,
 }
 
 #[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
@@ -392,6 +406,13 @@ fn is_legacy_standalone_alias(verb: &str) -> bool {
     matches!(verb, "fanmode" | "fanmax" | "fanoff" | "fanlevel" | "gpupower")
 }
 
+fn is_help_token(token: &str) -> bool {
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "--help" | "-h" | "-?" | "-help" | "-usage" | "--usage"
+    )
+}
+
 fn is_global_json_flag(token: &str) -> bool {
     token == "-j" || token == "--json" || token.eq_ignore_ascii_case("-json")
 }
@@ -416,12 +437,15 @@ fn normalize_subcommand_flag(verb: &str, token: &str) -> Option<String> {
         ("probe" | "diag", "withserial") => "--with-serial",
         ("probe" | "diag", "ecdiff") => "--ec-diff",
         ("probe" | "diag", "diffms") => "--diff-ms",
-        ("probe" | "diag" | "cal", "save") => "--save",
+        ("probe" | "diag" | "cal" | "ecmon", "save") => "--save",
         ("cal", "nosave") => "--no-save",
         ("cal", "settlems") => "--settle-ms",
         ("ec", "word") => "--word",
         ("ecmon", "interval") => "--interval",
         ("ecmon", "count") => "--count",
+        ("ecmon", "timeout") => "--timeout",
+        ("prog", "once") => "--once",
+        ("bios" | "fan", "force") => "--force",
         ("batcare", "password") => "--password",
         ("batcare", "legacy") => "--legacy",
         ("batcare", "list") => "--list",
@@ -516,18 +540,23 @@ where
 
     let tail = &raw[1..];
 
-    // If asking for top-level or single-verb help/version, normalize single-dash verb and let clap render it.
+    // If asking for top-level or single-verb help/version (including C# -?, -Help, -Usage, --usage),
+    // normalize legacy verb + help aliases and let clap render help cleanly with exit 0.
     let has_help_or_version = tail
         .iter()
-        .any(|t| matches!(t.as_str(), "--help" | "-h" | "--version" | "-V"));
+        .any(|t| is_help_token(t) || matches!(t.as_str(), "--version" | "-V"));
     if has_help_or_version {
         let mut norm = Vec::with_capacity(raw.len());
         norm.push(bin);
-        for (idx, tok) in tail.iter().enumerate() {
-            if idx == 0
+        let mut normalized_verb = false;
+        for tok in tail {
+            if is_help_token(tok) {
+                norm.push("--help".to_string());
+            } else if !normalized_verb
                 && let Some((verb, None)) = classify_legacy_verb(tok)
                 && !is_legacy_standalone_alias(verb)
             {
+                normalized_verb = true;
                 norm.push(verb.to_string());
             } else {
                 norm.push(tok.clone());
@@ -653,8 +682,14 @@ where
         if let Some(val) = inline_val {
             argv.push(val);
         }
-        // Special-case `-EcMon 500` positional interval shorthand
-        if verb == "ecmon" && seg_args.len() == 1 && !seg_args[0].starts_with('-') {
+        // Special-case `-EcMon 500` purely numeric positional interval shorthand,
+        // while keeping C# `-EcMon report.txt` filenames routed to positional `file`.
+        if verb == "ecmon"
+            && seg_args.len() == 1
+            && !seg_args[0].starts_with('-')
+            && !seg_args[0].is_empty()
+            && seg_args[0].chars().all(|c| c.is_ascii_digit())
+        {
             argv.push("--interval".to_string());
             argv.push(seg_args[0].clone());
         } else {
@@ -812,12 +847,81 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_ecmon_shorthand_interval() {
+    fn test_parse_ecmon_shorthand_interval_and_filename() {
         let inv = expect_run(&["omenmon", "-EcMon", "500"]);
         assert_eq!(inv.commands.len(), 1);
         match &inv.commands[0] {
-            Commands::Ecmon(e) => assert_eq!(e.interval, 500),
+            Commands::Ecmon(e) => {
+                assert_eq!(e.interval, Some(500));
+                assert_eq!(e.file, None);
+            }
             other => panic!("Expected Ecmon, got {:?}", other),
+        }
+
+        let inv_file = expect_run(&["omenmon", "-EcMon", "ec_report.txt"]);
+        assert_eq!(inv_file.commands.len(), 1);
+        match &inv_file.commands[0] {
+            Commands::Ecmon(e) => {
+                assert_eq!(e.interval, None);
+                assert_eq!(e.file.as_deref(), Some("ec_report.txt"));
+            }
+            other => panic!("Expected Ecmon, got {:?}", other),
+        }
+
+        let inv_flags = expect_run(&["omenmon", "-EcMon", "-Timeout", "10", "-Save", "out.log"]);
+        match &inv_flags.commands[0] {
+            Commands::Ecmon(e) => {
+                assert_eq!(e.timeout, Some(10));
+                assert_eq!(e.save.as_deref(), Some("out.log"));
+            }
+            other => panic!("Expected Ecmon, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_parse_legacy_help_and_usage_tokens() {
+        for tok in ["-?", "-h", "-H", "-Help", "-help", "-Usage", "-usage", "--usage"] {
+            match parse_invocation(["omenmon", tok]) {
+                ParseOutcome::ClapExit(e) => {
+                    assert_eq!(e.exit_code(), 0, "Expected exit 0 help for '{}'", tok);
+                }
+                ParseOutcome::Run(inv) => panic!("Expected help exit for '{}', got {:?}", tok, inv),
+            }
+        }
+
+        for pair in [
+            &["omenmon", "-Bios", "-?"][..],
+            &["omenmon", "-Ec", "-Help"][..],
+            &["omenmon", "prog", "--usage"][..],
+            &["omenmon", "-v", "-Fan", "-Usage"][..],
+        ] {
+            match parse_invocation(pair.iter().copied()) {
+                ParseOutcome::ClapExit(e) => {
+                    assert_eq!(e.exit_code(), 0, "Expected exit 0 help for {:?}", pair);
+                }
+                ParseOutcome::Run(inv) => panic!("Expected help exit for {:?}, got {:?}", pair, inv),
+            }
+        }
+    }
+
+    #[test]
+    fn test_parse_prog_once_and_force_flags() {
+        let inv = expect_run(&["omenmon", "-Prog", "Power", "-Once"]);
+        match &inv.commands[0] {
+            Commands::Prog(p) => {
+                assert_eq!(p.args, vec!["Power"]);
+                assert!(p.once);
+            }
+            other => panic!("Expected Prog, got {:?}", other),
+        }
+
+        let inv_force = expect_run(&["omenmon", "bios", "--fanmax", "true", "--force"]);
+        match &inv_force.commands[0] {
+            Commands::Bios(b) => {
+                assert_eq!(b.fanmax, Some(true));
+                assert!(b.force);
+            }
+            other => panic!("Expected Bios, got {:?}", other),
         }
     }
 }

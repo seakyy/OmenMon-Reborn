@@ -1,5 +1,6 @@
 mod args;
 mod commands;
+mod ctrlc;
 mod error;
 mod format;
 
