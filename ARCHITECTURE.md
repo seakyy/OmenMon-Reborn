@@ -1,92 +1,86 @@
 # OmenMon-Reborn: Architecture Notes
 
-This document explains the design decisions behind **OmenMon-Reborn**. It is aimed at contributors and anyone reviewing the code.
+This document explains the architectural design of **OmenMon-Reborn v2.0.0** (pure Rust). It is aimed at contributors, reviewers, and maintainers.
 
 ---
 
-## v2.0.0 Rust Rewrite — Workspace & HAL Trait Boundaries
+## 1. v2.0.0 Pure-Rust 4-Crate Workspace & HAL Trait Boundaries
 
-On branch `v2.0.0`, OmenMon-Reborn is structured as a 4-member synchronous Rust workspace (`crates/omenmon-core`, `crates/omenmon-cli`, `crates/omenmon-gui`, `crates/omenmon-e2e`):
+OmenMon-Reborn v2.0.0 is structured as a 4-member synchronous Rust workspace (`Cargo.toml`, `Cargo.lock`) targeting native Windows x64 with zero `.NET` dependency and zero outbound network telemetry:
 
-- **Testable Hardware Abstraction Layer (`omenmon-core::hw::traits`)**: All hardware and OS interfaces (`EcIo`, `BiosClient`, `WmiSysInfo`, `PowerStatusSource`, `Clock`, `TaskSchedulerBackend`) sit behind object-safe traits, with lower-level `EcPortIo`, `EcLockBackend`, and `BiosTransport` injection points for deterministic mock testing without live EC writes or elevated privileges.
-- **Safety & Error Semantics**: EC driver I/O errors propagate cleanly without phantom trace writes; `read_word` enforces consecutive identical reads (`EcError::TornRead` vs `WaitTimeout`); `write_word` holds `EC_LOCAL_LOCK` + `Global\Access_EC` atomically; `8E41` (Transcend 14) firmware-freeze skips, readback warnings, `TNT2–5` exclusion, and zero outbound network telemetry are preserved.
-- **Status & Roadmap**: See [`docs/V2_STATUS.md`](docs/V2_STATUS.md) for the complete M1 implementation record, improvements over C# v1.x, and the M2–M6 / E2E roadmap.
+- **`crates/omenmon-core`** — Hardware Abstraction Layer (HAL), PawnIO kernel driver interface, ACPI EC controller & trace ring buffer, WMI BIOS (`hpqBIntM`) & Battery Care (`root\HP\InstrumentedBIOS`) clients, XXE-safe `OmenMon.xml` / `OmenMon-AutoCal.xml` engines, `Platform` & `AutoDetector`, `FanCurve` & `FanProgramRunner`, `EcDiffScanner`, unified `PowerPolicy` safety guards, overlapped Win32 `FanDataPipeServer`, OS services (`display`, `single_instance`, `task_scheduler`, `wmi_event`), and `ProbeReport` / `DiagReport` builders.
+- **`crates/omenmon-cli`** — Native CLI binary (`omenmon.exe`) with chainable legacy (`-Bios`, `-Ec`, `-EcMon`, `-Fan`, `-Prog`, `-Task`, `-Run`, `-Probe`, `-Diag`, `-Cal`, `-Gui`, `-BatCare`) and `clap` subcommands, global `--json`, C# v1.6.2 exit codes (`0`–`4`), Ctrl+C RAII hardware teardown, and injectable HAL contexts.
+- **`crates/omenmon-gui`** — Native Slint desktop GUI (`omenmon-gui.exe` + `omenmon_gui` library target) with a dedicated MTA `HardwareActor`, overlapped duplex Win32 `IpcServer` (`\\.\pipe\OmenMon_GUI_IPC`), dynamic `IoMon.ttf` + `ab_glyph` RGBA tray badge, dynamic `muda` system tray menu, Win32 DWM dark titlebar & native file pickers (`comdlg32`), and modular Slint UI views (`ui/{main,common,dashboard,fan_curves,power_gpu,lighting,ec_view,settings,dialogs}.slint`).
+- **`crates/omenmon-e2e`** — Opaque-box 5-tier end-to-end verification harness (`tests/tier1_features.rs` through `tests/tier5_adversarial.rs`) exercising real production engines, Win32 named pipes, and strictly allowlisted `omenmon.exe` subprocesses without live physical EC writes.
 
----
+### Testable HAL Trait Boundaries (`crates/omenmon-core/src/hw/traits.rs`)
 
-## Phase 3 — Dynamic Model Database
+All hardware and OS interactions sit behind object-safe Rust traits:
+- `EcIo` (`read_byte`, `read_word`, `write_byte`, `write_word`, `dump`, `trace_snapshot`, `is_in_resume_grace`, `notify_resume`, `lock_timeout_count`) with lower-level `EcPortIo` & `EcLockBackend` injection in `hw/ec.rs`.
+- `BiosClient` (`board_id`, `send_raw`, `last_warning`, and typed BIOS operations) with `BiosTransport` injection in `hw/bios.rs`.
+- `WmiSysInfo`, `BatteryCareClient` (`BatteryCareTransport`), `DisplayController`, `PowerStatusSource`, `ExecutionStateBackend`, `Clock`, `TaskSchedulerBackend` (`SchtasksRunner`), and `WmiSubscriptionBackend`.
 
-### The original flaw
-
-`Hardware/Platform.cs` contained a hardcoded `switch` on the WMI baseboard `Product` string (e.g. `"8A14"`). Every unrecognised device fell through to `default`, silently inheriting the 2022/2023 Omen 16 EC register layout. When those addresses were wrong for the actual hardware — different fan setpoint registers, different RPM word locations — the result ranged from incorrect temperature readings to fans permanently stuck at full speed (GitHub issues #57, #81, #122, and others).
-
-### The new architecture
-
-Three additions fix this:
-
-**`Hardware/PlatformPreset`** is a plain data class that names every EC register the fan subsystem needs: level setpoints (`SRP1`/`SRP2`), rate read/write registers (`XGS*`/`XSS*`), speed word registers (`RPM1`/`RPM3`), and the four control registers (`XFCD`, `OMCC`, `HPCM`, `SFAN`). `PlatformPreset.Default` holds the confirmed 2022/2023 values and is always available as a compile-time fallback — no XML required.
-
-**`Config.Models`** (`Library/ConfigData.cs`) is a `Dictionary<string, PlatformPreset>` populated at startup from the `<Models>` section of `OmenMon.xml`. The XML schema mirrors the C# fields one-for-one, using decimal register values so they can be hand-edited without a hex calculator. `Config.SaveModel()` writes a preset back to XML through the existing `Config.Save()` path, so auto-detected entries are persisted automatically.
-
-**`Platform.InitFans()`** (`Hardware/Platform.cs`) now does a single dictionary lookup:
-
-```csharp
-PlatformPreset preset = Config.Models.ContainsKey(product)
-    ? Config.Models[product]
-    : PlatformPreset.Default;
-```
-
-All `FanArray` and `EcComponent` objects are then constructed from the preset's fields. The hardcoded `switch` is gone entirely. David's confirmed `8A14` device hits the `Default` path and behaves identically to before; a different device can now have its own entry in XML without any code change.
+See [`docs/V2_STATUS.md`](docs/V2_STATUS.md) for the full milestone-by-milestone implementation ledger.
 
 ---
 
-## Phase 4 — Critical Bug Fixes
+## 2. Embedded Controller, PawnIO & BIOS Safety Architecture
 
-### TNT sensor isolation
+### PawnIO & EC Controller (`hw/pawnio.rs`, `hw/ec_mutex.rs`, `hw/ec.rs`, `hw/ec_trace.rs`)
+- **Signed Kernel I/O**: `PawnIoDriver` resolves `PawnIOLib.dll` (`sidecar -> HKLM\SOFTWARE\PawnIO\InstallDir (REG_SZ/REG_EXPAND_SZ validated) -> Program Files`), embeds `Resources/LpcACPIEC.bin` via `include_bytes!` (with sidecar override), checks `return_size >= out_array.len()`, and releases the DLL deterministically via `FreeLibrary` on error and in `Drop`.
+- **Cross-Process Mutex Synchronization**: `EcMutex` coordinates `Global\Access_EC` via `CreateMutexW` + `OpenMutexW(SYNCHRONIZE)` fallback (emitting `tracing::warn!` if degraded to local `Access_EC`), handles `WAIT_ABANDONED`, and supports thread-local `EcQuietGuard`.
+- **EC Protocol Hardening**:
+  - Immediate error propagation on `read_io_port`/`write_io_port` failures (zero phantom `EcTrace` writes).
+  - Strict `0xFF` word boundary guard (`EcError::InvalidRegister`) preventing `0xFF -> 0x00` wraparound in `read_word`/`write_word`.
+  - Consecutive-identical torn-read verification (`EcError::TornRead` vs `WaitTimeout`), single-lock atomic `write_word`, graduated backoff (`spin_loop -> yield_now -> sleep(1ms)`), 1024-entry `EcTrace` ring buffer, and 15-second wake-from-sleep `ResumeGracePeriod`.
 
-EC registers `TNT2`–`TNT5` (0x47–0x4B) are auxiliary probes whose values are unreliable across models — on many devices they report 84 °C or 97 °C constantly, driving fan curves to maximum. They are now **disabled by default** (`Use = false`) in `ConfigData.TemperatureSensor`. They remain declared and visible in the GUI so users can verify what their hardware actually reports, but they no longer contribute to the maximum-temperature calculation that controls fan programs. Users who confirm the sensors are valid on their device can re-enable them in `OmenMon.xml`.
-
-### HVCI driver hint
-
-`Driver/Ring0.cs` already emitted a message when the WinRing0 kernel driver failed to load. The EC snapshot path in `CliOpProbe.cs` echoes that message including the phrase *"HVCI (Memory Integrity) active"*, directing users to the Windows Security → Core Isolation page — the most common cause of driver load failure on modern systems.
-
----
-
-## Phase 5 — Smart Fallback (Heuristic Auto-Detector)
-
-### Why read-only matters
-
-The EC is a real microcontroller managing battery charging, thermal throttling, and power rails. Writing to an unknown register can permanently latch a fan off, corrupt a thermal threshold, or trigger a hardware protection mode. **`Hardware/AutoDetector`** therefore performs a full 256-byte read-only dump and makes its decision purely from the values it observes.
-
-### Detection logic
-
-The standard 2022+ Omen EC layout is characterised by two invariants that hold at any normal operating temperature and fan speed:
-
-| Register | Address | Expected range |
-|----------|---------|----------------|
-| `CPUT`   | `0x57`  | 20–95 °C       |
-| `RPM1`   | `0xB0`  | 0–7000 rpm     |
-
-If both conditions are met, the device is mapped to `PlatformPreset.Default` (i.e. it uses the same register layout as the confirmed 2022/2023 hardware). The result is stored in `Config.Models` and written to `OmenMon.xml` via `Config.SaveModel()`. On the next launch, `Platform.InitFans()` finds the entry in the dictionary and the auto-detect prompt never fires again.
-
-If neither condition is met — for example, if `CPUT` at `0x57` reads zero or above 95 °C, or `RPM1` reads an implausible value — `DetectHeuristic` returns `null`. The GUI then directs the user to the **"Auto-Calibrate & Diagnose..."** tray menu item, which runs an active 4-step fan stress sweep (`CliOpCalibration.cs` → `EcDiffScanner.cs`) to identify the correct RPM registers heuristically and apply them to the live session. The wizard supports three encodings — 16-bit little-endian, period-encoded 8-bit, and direct-multiplier 8-bit — and persists its result to a sidecar `OmenMon-AutoCal.xml` that's reloaded on the next launch via `AutoCal.Load()` in `Platform.InitFans()`. A Markdown report is copied to the clipboard so the user can also share the result upstream for inclusion in `OmenMon.xml`'s `<Models>` block.
-
-### Integration point
-
-The prompt appears in `GuiFormMain.CheckUnknownModel()`, wired to the form's `Shown` event so it fires once after the window is fully rendered. The `Shown` event is unsubscribed immediately so the method runs at most once per session.
+### WMI BIOS (`hw/bios.rs`, `hw/bios_types.rs`)
+- **Serialized COM/WMI Execution**: `WmiBiosTransport` dynamically discovers `hpqBIntM` (`SELECT __RELPATH, InstanceName FROM hpqBIntM`), serializes all calls under `BIOS_LOCK`, guards `SAFEARRAY` extraction against null/empty buffers, propagates all `Put()` errors, and wraps every `VARIANT` in an RAII `VariantGuard` (`VariantClear` on every exit path).
+- **Transcend 14 (`8E41`) Freeze Guards**: Skips all 12 SMM-freeze-prone BIOS calls on `8E41` with zero WMI transport traffic.
+- **Readback & Capability Guards**: `set_max_fan` and `set_fan_table` verify readback with independent warning channels (`last_warning()`); `has_backlight()` / `has_kbd_color_support()` exclude `KbdType::PerKeyRgb` (`3`) and soft-failed (`rc != 0`) payloads; `set_gpu_power_with_interval` preserves `peak_temperature` (default `0x57` = 87 °C) and honors `AppConfig.gpu_power_set_interval`.
 
 ---
 
-## Phase 6 — Community Database Contributor
+## 3. Dynamic Model Database & XXE-Safe Configuration (`config/{mod,models,xml_schema}.rs`)
 
-### Probe logic reuse
+### Historical Context & Design
+Earlier OmenMon versions hardcoded a single baseboard `switch` that fell through to the 2022 layout for unrecognized laptops—causing broken temperature readings or stuck 100% fans on newer boards.
 
-`App/Cli/CliOpProbe.cs` was originally written as a pure CLI operation: it built a Markdown string, printed it to the console, and wrote it to a file. The key change for Phase 6 is exposing `CliOp.ProbeGetMarkdown(bool includeEcDiff)` as an `internal static` method that returns the string without any file or console side-effects (at least in GUI mode, where `Console.WriteLine` is a no-op).
+### Rust v2.0.0 Implementation
+- **`PlatformPreset` (`hw/preset.rs`)**: Encapsulates all EC fan setpoints (`fan_level_reg0/1`), rate read/write registers (`fan_rate_read_reg0/1`, `fan_rate_write_reg0/1`), tachometer registers (`fan_speed_reg0/1`), control bytes (`countdown_reg`, `manual_reg`, `manual_value_on/off`, `mode_reg`, `fan_off_reg`), temperature registers (`temp_cpu_reg`, `temp_gpu_reg`), and optional `DeviceProfile` attributes (`rpm_encoding`, `max_fan_level_safe`, `single_fan`, `temp_policy`, `capabilities`).
+- **`OmenMon.xml` (`config/xml_schema.rs`, `config/models.rs`)**: Parsed and serialized with XXE-safe `quick-xml` (`Event::DocType` and truncated/unclosed XML explicitly rejected). Embeds all **69** confirmed `<Model>` entries via `include_str!("../../OmenMon.xml")` and loads side-by-side `<exe_dir>/OmenMon.xml` shared between `omenmon.exe` and `omenmon-gui.exe` (with legacy `omenmon.toml` migration when XML is absent).
+- **Atomic Persistence & Localization (`config/mod.rs`)**: `AppConfig::save_to_path`, `export_fan_program`, and `AutoCalStore::save_to_path` write via sibling temp-file + `sync_all` + `rename` (`atomic_write_bytes`). `AppConfig::message()` resolves `<Messages>` overrides with built-in English fallbacks.
+- **Resolution Order (`hw/platform.rs`)**: `Platform::from_config_and_interfaces` resolves `OmenMon.xml` DB (case-insensitive) -> read-only `AutoDetector` -> `PlatformPreset::default_2022()`, overlaid with `OmenMon-AutoCal.xml` and the **61** curated `KnownBoards` mappings (`hw/autocal.rs`).
 
-The `includeEcDiff` flag avoids the 5-second wait for a second EC snapshot when called from the GUI — the single-snapshot output is already sufficient to identify the device and its register layout.
+---
 
-### GUI surface
+## 4. Critical Safety Invariants & Thermal Policies
 
-`GuiMenu.EventActionContribute` calls `ProbeGetMarkdown(includeEcDiff: false)`, places the result on the system clipboard, and opens the GitHub new-issue URL in the default browser via `Process.Start`. The full operation is synchronous and completes in under a second. The user pastes the clipboard content directly into the GitHub issue body — no file management, no copy-pasting from a terminal.
+- **TNT2–TNT5 Sensor Isolation**: Auxiliary EC sensors `TNT2`–`TNT5` (`0x47`–`0x4B`) default to `Use="false"` in `OmenMon.xml` so bogus 84–97 °C readings cannot pin fan curves, while remaining visible in UI/diagnostics and persisting `Use="true"` across save/reload if explicitly opted in by the user.
+- **CPU & GPU Temperature Policies (`hw/platform.rs`)**:
+  - `get_cpu_temperature()` implements `MaxOfCputAndWmi` (preventing stuck ASCII-byte CPUT readings from under-cooling).
+  - `get_gpu_temperature()` enforces a strict sticky `GPTM` latch without CPU fallback when the dGPU is parked.
+- **RPM Encoding & Plausibility Bounds (`hw/platform.rs`)**: Supports all 4 HP RPM encodings (`LittleEndian16`, `DirectMultiplier8`, `PeriodEncoded8`, `BiosLevelMirror`), enforces `DEFAULT_MAX_BELIEVABLE_RPM` (`8000`) on raw LE16 reads, and never falls back to LE16 when `DirectMultiplier8` byte reads fail.
+- **23-Board `HasMaxFanFreeze` Ceiling (`hw/preset.rs`, `hw/fan_curve.rs`)**: `resolve_writable_ceiling` caps writable fan levels to `54` on all 23 freeze-prone boards across `FanCurve`, `FanProgramRunner`, CLI `bios`/`fan`, GUI manual slider / 2D curve canvas, and `EcDiffScanner`.
+- **Unified `PowerPolicy` (`guards/{policy,battery,power}.rs`)**: Coordinates `BatteryGlitchGuard`, `AcFlickerGuard`, `ThermalPanicGuard`, `DisplayOffKeepAwakeGuard` (via shared `CoordinatedExecHub` calling `SetLastError(0)` before `SetThreadExecutionState`), `BiosHeartbeatPauseOnBattery`, and `ResumeGracePeriod`.
 
-This design keeps the application itself strictly offline (no outbound connections are initiated by OmenMon), while still making it trivial for a non-technical user to contribute their hardware data.
+---
+
+## 5. Smart Fallback: Read-Only `AutoDetector` & Freeze-Safe `EcDiffScanner`
+
+- **Read-Only `AutoDetector` (`hw/autodetector.rs`)**: Unknown motherboards are probed strictly read-only via a single `ec.dump()` (zero EC or BIOS writes). Plausible `CPUT` (`0x57`, 20–95 °C) and `RPM1` (`0xB0`, 0–7000 RPM) signatures map cleanly to `PlatformPreset::default_2022()` or `default_2023()` and can be persisted to `OmenMon.xml` via `detect_and_persist`.
+- **Freeze-Safe Auto-Calibration (`hw/ec_diff_scanner.rs`)**: When a board uses non-standard tachometer registers, `EcDiffScanner` runs a 4-step sweep capped at `FREEZE_SAFE_TOP_PERCENT` (`95%`, never calling `set_max_fan(true)` on freeze boards), excludes all 10 `WRITE_REGISTERS`, executes a return-to-idle verification pass to reject monotonic counters, guarantees hardware restoration via RAII `FanStateGuard` (including on Ctrl+C cancellation in `omenmon cal` or UI cancel), and saves validated offsets to `OmenMon-AutoCal.xml` (with self-healing deletion on ProductId/native-offset collision).
+
+---
+
+## 6. Concurrency, IPC, Diagnostics & Community Contributions
+
+- **MTA `HardwareActor` (`crates/omenmon-gui/src/actor.rs`)**: All WMI/EC/BIOS/Pipe I/O runs on a dedicated COM-MTA background thread communicating with the Slint STA UI via `mpsc::Sender<ActorCommand>` and `slint::invoke_from_event_loop`. Low-EC-footprint polling skips `ec.dump()` unless the window is visible on the EC Registers tab (and performs 0 EC reads when hidden with dynamic icon/program/pipe/panic disabled).
+- **Overlapped Win32 Named Pipes (`omenmon-core/src/ipc/pipe.rs`, `omenmon-gui/src/ipc.rs`)**:
+  - `\\.\pipe\OmenMon_FanData`: Multi-client line-delimited JSON fan RPM stream (`{"cpu":<u32>,"gpu":<u32>}\n`) with bounded write timeouts and stalled-client pruning.
+  - `\\.\pipe\OmenMon_GUI_IPC`: Persistent overlapped duplex command pipe (`show`, `hide`, `toggle`, `minimize`, `quit`, `key`, `fanmode=<mode>`, `fanmax=<bool>`) returning `OK\n` or `ERR:<reason>\n`.
+- **OS Event Integration (`omenmon-core/src/os/{task_scheduler,wmi_event,display,single_instance}.rs`)**:
+  - `SingleInstanceGuard` (`Global\OmenMon_GUI_Mutex`) prevents duplicate GUI processes unconditionally.
+  - `Win32TaskScheduler` coordinates Task Scheduler XML v1.2 tasks (`OmenMon`, `OmenMon Key`, `OmenMon Mux`) alongside permanent `root\subscription` WMI event subscriptions (`__EventFilter`, `CommandLineEventConsumer`, `__FilterToConsumerBinding`) for `Key` and `Mux`.
+  - `DisplayController` handles refresh rates, `DisplayOffKeepAwake`, `mscms.dll` color-profile reload (`reload_color_settings`), and privileged system reboot (`restart_system`).
+- **Offline Diagnostics & Community Contributions (`omenmon-core/src/diag.rs`)**: `ProbeReport` and `DiagReport` generate structured Markdown and JSON reports with baseboard serial redaction (`[REDACTED]` by default, opt-in `--with-serial`), well-known EC register plausibility checks, and clipboard / native Save-As export in GUI—keeping OmenMon strictly offline with zero outbound connections.

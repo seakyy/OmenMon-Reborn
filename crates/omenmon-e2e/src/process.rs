@@ -42,6 +42,8 @@ impl ProcessRunner {
                 && !lower.starts_with("--bogus")
                 && lower != "foo=true"
                 && lower != "gui=notabool"
+                && lower != "0x57=0x100"
+                && lower != "0x57=1=2"
             {
                 return Err(format!(
                     "Blocked potential mutating CLI argument containing '=': {}",
@@ -56,7 +58,7 @@ impl ProcessRunner {
         if args.len() == 1
             && matches!(
                 first.as_str(),
-                "--help" | "-h" | "-?" | "--usage" | "--version" | "-v"
+                "--help" | "-h" | "-?" | "-help" | "-usage" | "--usage" | "--version" | "-v"
             )
         {
             if args[0] == "-v" {
@@ -65,14 +67,22 @@ impl ProcessRunner {
             return Ok(());
         }
 
-        // 2. Any subcommand followed by `--help` or `-h`
+        // 2. Any subcommand followed by `--help` or `-h` (optionally preceded by `-v`/`--verbose`)
         let known_subcommands = [
             "bios", "-bios", "ec", "-ec", "ecmon", "-ecmon", "fan", "-fan", "probe", "-probe",
             "diag", "-diag", "gui", "-gui", "prog", "-prog", "task", "-task", "cal", "-cal",
+            "run", "-run", "batcare", "-batcare",
         ];
         if args.len() == 2
             && known_subcommands.contains(&first.as_str())
             && matches!(args[1], "--help" | "-h")
+        {
+            return Ok(());
+        }
+        if args.len() == 3
+            && matches!(first.as_str(), "-v" | "--verbose")
+            && known_subcommands.contains(&args[1].to_ascii_lowercase().as_str())
+            && matches!(args[2], "--help" | "-h")
         {
             return Ok(());
         }
@@ -96,12 +106,21 @@ impl ProcessRunner {
             return Ok(());
         }
 
-        // 4. Safe read-only list/query or expected-error validation arguments
+        // 4. Safe read-only list/query or expected-error pre-hardware validation arguments
         if args == ["--bogus-flag"]
             || args == ["-BogusVerb"]
             || args == ["unknown_subcmd"]
             || args == ["bios", "--pl1", "notanumber"]
+            || args == ["bios", "--fanlevel", "35,abc"]
+            || args == ["bios", "--fanmode", "nonexistent"]
+            || args == ["bios", "--color", "FF0000:00FF00"]
+            || args == ["ec", "0x100"]
+            || args == ["ec", "999999"]
+            || args == ["ec", "0xFF", "--word"]
+            || args == ["ec", "0x57=0x100"]
+            || args == ["ec", "0x57=1=2"]
             || args == ["ecmon", "--interval", "notanumber"]
+            || args == ["ecmon", "--interval", "0"]
             || args == ["fan", "--max", "notabool"]
             || args == ["-Run", "InvalidTask"]
             || args == ["run", "InvalidTask"]

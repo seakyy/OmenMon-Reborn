@@ -126,15 +126,30 @@ Defined object-safe trait boundaries for 100% deterministic mock testing without
 - Added Tier 5 adversarial & production-engine E2E suite (`crates/omenmon-e2e/tests/tier5_adversarial.rs`, **11 tests**) covering M3 engines, M5 headless `HardwareActor` & `IoMon.ttf` rasterization, malformed/XXE/truncated XML fuzzing, extreme temperature/duration bounds, and concurrent pipe/IPC storms.
 - Cleared all workspace clippy and manifest warnings (`cargo clippy --workspace --all-targets --offline --locked -- -D warnings` exits `0` with **0 warnings**) and removed legacy root `BatteryManager.cs`.
 
-### 3.5 Final Release Gate Verification Summary (`v2.0.0`)
-- `cargo build --workspace --offline --locked`: **PASS** (0 warnings)
-- `cargo build --release --workspace --offline --locked`: **PASS** (0 warnings)
+### 3.5 Post-M6 Final Hardening & Full Parity (`omenmon-core`, `omenmon-cli`, `omenmon-gui`, `omenmon-e2e`)
+- **Core Hardening (`omenmon-core`):**
+  - `config/xml_schema.rs` & `config/mod.rs`: Persisted explicit `Use="true"` for opted-in `TNT2`–`TNT5` and `BIOS` across XML roundtrips; aligned `default_temperature_sensors()` (`BIOS` `use_flag = true`); converted `AppConfig::save_to_path`, `export_fan_program`, and `AutoCalStore::save_to_path` to atomic sibling-temp + `sync_all` + `rename` writes; added `AppConfig::message()` localization lookup with English fallbacks (`default_message`).
+  - `os/display.rs`, `os/wmi_event.rs`, `os/task_scheduler.rs`: Cleared `SetLastError(0)` before `SetThreadExecutionState`; added `mscms.dll` `reload_color_settings()` and privileged `restart_system()`; implemented permanent `root\subscription` WMI event subscriptions (`WmiSubscriptionBackend` / `Win32WmiSubscriptionBackend`) coordinated by `Win32TaskScheduler` for `Key`/`Mux` tasks.
+  - `hw/battery_care.rs`: Added full `Adaptive Battery Extender` (`Enable`/`Disable`, `CurrentValue`, rejecting unsupported `50%`) alongside `Battery Care Function` (`50%`/`80%`/`100%`) and 3-variant legacy `hpqBIntM` `0x24` fallback.
+  - `hw/ec.rs`, `hw/bios.rs`, `hw/platform.rs`, `hw/pawnio.rs`, `hw/ec_mutex.rs`: Rejected `0xFF` word ops with `EcError::InvalidRegister`; propagated all COM `Put()` errors + RAII `VariantGuard` + excluded `KbdType::PerKeyRgb` (`3`) from backlight/color support + added `set_gpu_power_with_interval` + guarded `rc != 0` soft-fail payloads; added `get_fan_rates`/`set_fan_rates`/`get_fan_off`/`get_max_fan`/`is_gpu_mode_supported`/`bios_init_error`/`ec_init_error`, prevented `DirectMultiplier8` -> LE16 fallback, and enforced `DEFAULT_MAX_BELIEVABLE_RPM = 8_000`; validated `REG_SZ`/`REG_EXPAND_SZ`, `return_size >= out_array.len()`, and `Global\Access_EC` fallback warnings.
+- **CLI & Packaging Hardening (`omenmon-cli`):**
+  - Normalized legacy `-?`, `-Help`, `-Usage`, `--usage` tokens; added C# `reg(2)` word notation, 65 named EC registers, and `0b...` literals with pre-hardware bounds enforcement (BUG-07); added `performancemode=` alias, `color_presets` lookup, C# `f1,f2,temp:f1,f2,temp` fan tables, `resolve_writable_ceiling`, `HasMaxFanFreeze` guard (`--force` opt-in), and `set_gpu_power_with_interval`.
+  - Added `ecmon` config-default interval, `--timeout`, `--save` + Ctrl+C report flush; added `prog` continuous loop + `--once` + Ctrl+C RAII restore + `_` -> ` ` names; fixed `-Run Key` priority (`KeyToggleColorPreset > KeyToggleFanProgram > KeyCustomAction > GUI`) with GUI IPC delegation, `-Run Gui` minimized launch, and complete `-Run Mux` (`RebootOnceLock`, color reload, Explorer/NVDisplay refresh); wired Ctrl+C cancellation in `cal`; honored Fahrenheit in `fan`; hardened `build.rs` with `cargo:rerun-if-changed`, release compile-failure check, and GPL-3.0 metadata.
+- **GUI Hardening & Visual Polish (`omenmon-gui`):**
+  - Fixed `parse_ui_fan_mode("Quiet") -> FanMode::Quiet`; enforced single-pass low-EC-footprint polling and tab-gated `ec.dump()` (0 EC reads when hidden with dynamic icon/program/pipe/panic disabled); added live tray submenu rebuild on CRUD plus Display/Fan-Profile/Task-Scheduler tray actions; removed `FindWindowW` (BUG-14) in favor of `EnumThreadWindows(GetCurrentThreadId())` cached `HWND`, DWM dark titlebar, and `EmptyWorkingSet` trim on hide.
+  - Added interactive 2D drag-to-edit fan curve canvas with `fan_writable_ceiling` clamping and native Win32 `comdlg32` file pickers; added 4-zone keyboard preview, hex input, Color Preset Save/Delete CRUD, and unsupported-RGB disable banner; exposed Power/GPU/Display/ABE/Settings/OMEN Key controls, `WmiEventWatcher` + `IpcCommand::OmenKey` (`"key"`), OSD/balloon notifications, Unknown Model `AutoDetector` modal, `HasMaxFanFreeze` confirmation modal, zero-emoji Aurora dark custom controls, `Esc`/`F1` shortcuts, and `ec-bytes.length == 256` grid bounds guard.
+- **E2E Regression Expansion & Documentation Hygiene (`omenmon-e2e`, Docs):**
+  - Expanded Tier 5 (`tier5_adversarial.rs`) with 8 additional Post-M6 Core/CLI/GUI regression tests (`t5_012`–`t5_019`, 19 Tier 5 tests total) and added `crates/omenmon-e2e/TEST_READY.md`.
+  - Updated `get-started.md`, `ARCHITECTURE.md`, `Resources/PAWN_BUILD.md`, `PRE_RELEASE_TEST_REPORT.md` (BUG-01–BUG-15 Final Resolution Matrix), `CHANGELOG.md`, and `docs/V2_STATUS.md`.
+
+### 3.6 Final Release Gate Verification Summary (`v2.0.0`)
+- `cargo build --offline --locked -p omenmon-cli`: **PASS** (0 warnings)
 - `cargo clippy --workspace --all-targets --offline --locked -- -D warnings`: **PASS** (0 warnings)
-- `cargo test --workspace --offline --locked --no-fail-fast`: **PASS — 390 passed, 0 failed, 3 ignored** (0 doc-test failures):
-  - `omenmon-core` unit: **147 passed, 0 failed, 3 ignored** (live-hardware `#[ignore]`d)
-  - `omenmon-cli` unit: **39 passed, 0 failed**
-  - `omenmon-gui` unit: **11 passed, 0 failed**
-  - `omenmon-e2e` (Tiers 1–5): **193 passed, 0 failed** (`lib` 1, `tier1_features` 75, `tier2_boundaries` 75, `tier3_pairwise` 16, `tier4_scenarios` 15, `tier5_adversarial` 11)
+- `cargo test --workspace --offline --locked --no-fail-fast`: **PASS — 438 passed, 0 failed, 3 ignored** (0 doc-test failures):
+  - `omenmon-core` unit: **163 passed, 0 failed, 3 ignored** (live-hardware `#[ignore]`d)
+  - `omenmon-cli` unit: **53 passed, 0 failed**
+  - `omenmon-gui` unit: **21 passed, 0 failed**
+  - `omenmon-e2e` (Tiers 1–5): **201 passed, 0 failed** (`lib` 1, `tier1_features` 75, `tier2_boundaries` 75, `tier3_pairwise` 16, `tier4_scenarios` 15, `tier5_adversarial` 19)
 - Outbound network telemetry: **none** (verified by `t4_005_workspace_zero_outbound_network_telemetry_audit`).
 
 ---

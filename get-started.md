@@ -1,8 +1,8 @@
 # OmenMon Reborn (Rust v2.0.0) — Getting Started Guide
 
-Welcome to **OmenMon Reborn v2.0.0**, a complete rewrite of the HP Omen & Victus hardware monitoring and fan control suite in modern Rust.
+Welcome to **OmenMon Reborn v2.0.0**, a complete native Rust rewrite of the HP Omen & Victus hardware monitoring and fan control suite.
 
-OmenMon Reborn provides fine-grained control over HP cooling profiles, CPU power limits (PL1/PL4), GPU MUX switching, 4-zone RGB keyboard lighting, and Embedded Controller (EC) direct register monitoring—all with native performance, zero telemetry, and robust safety guards.
+OmenMon Reborn provides fine-grained control over HP cooling profiles, custom fan curves, CPU power limits (PL1/PL4), GPU MUX switching, HP Battery Care / Adaptive Battery Extender, 4-zone RGB keyboard lighting, Windows Task Scheduler & OMEN Key automation, and Embedded Controller (EC) direct register monitoring—with native performance, zero outbound telemetry, and production hardware safety guards.
 
 ---
 
@@ -12,19 +12,20 @@ OmenMon Reborn provides fine-grained control over HP cooling profiles, CPU power
 3. [CLI Reference (`omenmon.exe`)](#cli-reference-omenmonexe)
    - [Basic System Status](#1-basic-system-status)
    - [BIOS Configuration (`bios`)](#2-bios-configuration-bios)
-   - [Fan Control (`fan`)](#3-fan-control-fan)
-   - [Embedded Controller Registers (`ec` & `ecmon`)](#4-embedded-controller-registers-ec--ecmon)
-   - [Hardware Probing & Diagnostics (`probe` & `diag`)](#5-hardware-probing--diagnostics-probe--diag)
-   - [Controlling the GUI from CLI (`gui`)](#6-controlling-the-gui-from-cli-gui)
-   - [JSON Scripting Mode (`--json`)](#7-json-scripting-mode---json)
+   - [Fan Control (`fan`) & Fan Programs (`prog`)](#3-fan-control-fan--fan-programs-prog)
+   - [Embedded Controller Registers (`ec`, `ecmon`, `cal`)](#4-embedded-controller-registers-ec-ecmon-cal)
+   - [Battery Care (`batcare`), Tasks (`task`) & Headless Triggers (`run`)](#5-battery-care-batcare-tasks-task--headless-triggers-run)
+   - [Hardware Probing & Diagnostics (`probe` & `diag`)](#6-hardware-probing--diagnostics-probe--diag)
+   - [Controlling the GUI from CLI (`gui`)](#7-controlling-the-gui-from-cli-gui)
+   - [JSON Scripting Mode (`--json`) & Exit Codes](#8-json-scripting-mode---json--exit-codes)
 4. [GUI & System Tray Reference (`omenmon-gui.exe`)](#gui--system-tray-reference-omenmon-guiexe)
    - [Dashboard View](#dashboard-view)
-   - [Interactive Fan Curve Editor](#interactive-fan-curve-editor)
-   - [Power Limits & GPU MUX Switching](#power-limits--gpu-mux-switching)
+   - [Interactive 2D Fan Curve Editor](#interactive-2d-fan-curve-editor)
+   - [Power Limits, GPU MUX, Display & Battery Care](#power-limits-gpu-mux-display--battery-care)
    - [4-Zone RGB Keyboard Lighting](#4-zone-rgb-keyboard-lighting)
    - [EC Register Inspector](#ec-register-inspector)
-   - [Settings & Safety Guards](#settings--safety-guards)
-5. [Binding the Physical Omen Diamond Key](#binding-the-physical-omen-diamond-key)
+   - [Settings, OMEN Key & Safety Guards](#settings-omen-key--safety-guards)
+5. [Binding the Physical OMEN Diamond Key](#binding-the-physical-omen-diamond-key)
 6. [Safety Guards Explained](#safety-guards-explained)
 7. [Troubleshooting & FAQ](#troubleshooting--faq)
 
@@ -32,14 +33,16 @@ OmenMon Reborn provides fine-grained control over HP cooling profiles, CPU power
 
 ## Key Features & Highlights
 
-- **Pure Native Speed**: Compiled natively in Rust (<35 MB total memory footprint vs ~120 MB in the legacy .NET Framework version).
-- **Dual Interface**:
-  - Full-featured **Command-Line Interface** (`omenmon.exe`) with ANSI color tables and JSON output.
-  - Modern, hardware-accelerated **Graphical User Interface** (`omenmon-gui.exe`) built with Slint and native vector graphics.
-- **Unified IPC**: CLI commands seamlessly send instant messages to the background GUI via Windows Named Pipes (`\\.\pipe\OmenMon_GUI_IPC`).
-- **PawnIO Kernel Integration**: Low-level port I/O (0x62/0x66) with torn-read protection and graduated ACPI backoff loops.
-- **Hardware Stability Guards**: Built-in protection against battery-glitch shutdowns and transient AC power flickers under heavy gaming loads.
-- **69 Confirmed HP Presets**: Automatic model detection across Omen 15, 16, 17, Transcend 14/16, and Victus 15/16 laptops.
+- **Pure Native Rust**: Compiled natively to Windows x64 (`omenmon.exe` and `omenmon-gui.exe`) with zero `.NET Framework` runtime dependency and zero outbound network telemetry.
+- **Dual Interface & Chainable CLI**:
+  - Full-featured **Command-Line Interface** (`omenmon.exe`) supporting both modern subcommands and legacy chainable `-Verb` syntax (`-Bios`, `-Ec`, `-EcMon`, `-Fan`, `-Prog`, `-Task`, `-Run`, `-Probe`, `-Diag`, `-Cal`, `-Gui`, `-BatCare`), plus `--json` output and C# v1.6.2 exit codes (`0`–`4`).
+  - Zero-emoji Aurora dark **Graphical User Interface** (`omenmon-gui.exe`) built with Slint, Win32 DWM dark titlebar, dedicated MTA `HardwareActor`, and dynamic `IoMon.ttf` temperature tray badge.
+- **Unified Named-Pipe IPC & Telemetry**:
+  - CLI commands communicate with the running GUI over `\\.\pipe\OmenMon_GUI_IPC`.
+  - External monitor tools (DeltaT, HWiNFO, scripts) can read live fan RPMs over `\\.\pipe\OmenMon_FanData` (`{"cpu":<rpm>,"gpu":<rpm>}\n`) without contending on the EC mutex.
+- **PawnIO Kernel Integration**: Low-level port I/O (`0x62`/`0x66`) via the Microsoft-signed PawnIO kernel driver and embedded `LpcACPIEC.bin` module, with torn-read protection, `Global\Access_EC` synchronization, and graduated ACPI backoff loops.
+- **Hardware Safety Guards**: Built-in `HasMaxFanFreeze` 23-board ceiling (`54` max writable level), `8E41` Transcend 14 freeze-call skips, `TNT2–TNT5` sensor exclusion by default, `BatteryGlitchGuard`, `AcFlickerGuard`, `ThermalPanicGuard`, `DisplayOffKeepAwakeGuard`, and 15-second wake-from-sleep EC grace window.
+- **69 Confirmed HP Models + 61 KnownBoards**: Automatic detection across HP OMEN 15/16/17, OMEN MAX 16, Transcend 14/16, and Victus 15/16 laptops, backed by read-only `AutoDetector` and freeze-safe `Auto-Calibration`.
 
 ---
 
@@ -48,57 +51,50 @@ OmenMon Reborn provides fine-grained control over HP cooling profiles, CPU power
 ### System Requirements
 - **Operating System**: Windows 10 (64-bit) or Windows 11 (build 1809+).
 - **Supported Hardware**: HP Omen & Victus gaming laptops.
-- **Permissions**:
-  - **Administrator Privileges**: Required for direct Embedded Controller (EC) port I/O and low-level fan speed overrides via PawnIO.
-  - **Standard User Privileges**: Supported for read-only BIOS queries and basic thermal monitoring.
+- **Kernel Driver (Required for EC Access)**: Install the Microsoft-signed **[PawnIO](https://pawnio.eu/)** MSI installer (`PawnIO.sys` + `PawnIOLib.dll`).
+- **Administrator Privileges & UAC Manifest**:
+  - **Release binaries (`omenmon.exe`, `omenmon-gui.exe`)** embed `OmenMon.manifest` with `requireAdministrator`, so Windows automatically prompts for UAC elevation at launch. Direct EC port I/O, WMI BIOS writes, PawnIO loading, and Task Scheduler / WMI subscription setup require Administrator privileges.
+  - **Development / debug builds** omit `requireAdministrator` so `cargo test` and read-only BIOS/probe inspection can run unprivileged in dev/CI environments (falling back gracefully with clear PawnIO / elevation hints when EC access is unavailable).
 
-### Binary Locations
-After building or downloading the release bundle:
+### Binary & Configuration Layout
 - `omenmon.exe` — Command-line interface.
-- `omenmon-gui.exe` — GUI and System Tray application.
-- `resources/LpcACPIEC.bin` — Signed kernel driver module (placed alongside the executable).
+- `omenmon-gui.exe` — Slint desktop GUI and System Tray application.
+- `OmenMon.xml` *(optional sidecar next to the binaries)* — Shared configuration, custom fan programs, color presets, locale overrides, and 69-model database. Both binaries embed the default `OmenMon.xml` as fallback and write edits atomically side-by-side.
+- `LpcACPIEC.bin` *(embedded in the binaries; optional sidecar override)* — Signed PawnIO ACPI EC module (`Resources/LpcACPIEC.bin` in source). You do **not** need to ship a separate `LpcACPIEC.bin` unless overriding the embedded module with a newer PawnIO.Modules release.
+- `OmenMon-AutoCal.xml` *(generated automatically if you run Auto-Calibration)* — Persisted tachometer offset sidecar with self-healing mismatch detection.
 
 ---
 
 ## CLI Reference (`omenmon.exe`)
 
-The CLI binary provides fast, scriptable access to every hardware control and sensor.
+The CLI supports both modern subcommands and legacy single-dash chainable verbs (`-Bios`, `-Fan`, `-Ec`, etc.), plus legacy help flags (`-?`, `-Help`, `-Usage`, `--usage`).
 
 ### 1. Basic System Status
-Running `omenmon` with no arguments automatically detects your motherboard and displays live fan speeds and temperatures:
+Running `omenmon` with no arguments automatically resolves your motherboard preset and prints live fan speeds and temperatures:
 ```powershell
 omenmon
-```
-*Example Output:*
-```
-Motherboard: HP 8A4C (Auto-detected 2022 layout (8A4C))
-+----------+-------+--------+
-| Fan      | Speed | Target |
-+==========+=======+========+
-| Fan 1    | 2400  | 50%    |
-| Fan 2    | 2500  | 50%    |
-+----------+-------+--------+
 ```
 
 ### 2. BIOS Configuration (`bios`)
 Query or modify HP WMI BIOS parameters:
 ```powershell
-# Query all BIOS statuses (Fan mode, GPU mode, backlight, limits, throttling)
+# Query all BIOS statuses (fan mode, GPU mode, backlight, power limits, throttling, warnings)
 omenmon bios
 
-# Switch cooling fan performance mode (auto / performance / cool / quiet)
+# Switch cooling fan performance mode
+# Valid modes: default, performance, cool, quiet, boot, eco, custom, l0..l8
 omenmon bios --fanmode performance
 omenmon bios --fanmode quiet
-omenmon bios --fanmode auto
+omenmon bios --fanmode default
 
-# Toggle 100% emergency maximum fan speed
+# Toggle 100% emergency maximum fan speed (guarded on the 23 HasMaxFanFreeze boards; pass --force to override)
 omenmon bios --fanmax true
 omenmon bios --fanmax false
 
-# Set manual fan level percentages (CPU,GPU)
+# Set manual fan level setpoints (CPU,GPU — clamped/validated against 0..=55, or 0..=54 on freeze boards)
 omenmon bios --fanlevel 45,50
 
-# Switch GPU graphics mode (takes effect on reboot)
+# Switch GPU graphics mode (takes effect after reboot)
 omenmon bios --gpumode discrete
 omenmon bios --gpumode hybrid
 
@@ -109,62 +105,90 @@ omenmon bios --pl1 65 --pl4 115
 omenmon bios --backlight true
 omenmon bios --backlight false
 
-# Set keyboard RGB color
+# Set keyboard RGB color (single hex, 4-zone RRGGBB:RRGGBB:RRGGBB:RRGGBB, or OmenMon.xml preset name)
 omenmon bios --color FF2A5F
+omenmon bios --color 03EF9B:4182C9:8804FF:FFFFFF
 ```
 
-#### Legacy Syntax Compatibility
-OmenMon Reborn fully supports legacy syntax flags from original OmenMon:
+#### Legacy Syntax & Multi-Verb Chaining
+OmenMon Reborn fully supports multi-operation `-bios` arguments and chaining multiple verbs in a single command:
 ```powershell
 omenmon -bios fanmode=performance fanmax=on
 omenmon -bios cpu:pl1=65 cpu:pl4=115
 omenmon -bios gpumode=discrete
+omenmon -Bios FanMode=Performance -Ec 0x57 -Fan
 ```
 
-### 3. Fan Control (`fan`)
-Dedicated fan monitoring and speed override:
+### 3. Fan Control (`fan`) & Fan Programs (`prog`)
 ```powershell
-# Show current fan speeds and mode
+# Show current fan tachometers, levels, and temperatures (honors TemperatureUseFahrenheit in OmenMon.xml)
 omenmon fan
 
-# Set performance mode with max fans
-omenmon fan --mode performance --max true
+# Set mode, max fan, fan off, or manual levels (0..=55, or 0..=54 on freeze boards)
+omenmon fan --mode performance
+omenmon fan --max true
+omenmon fan --level 40,40
+omenmon fan --off false
 
-# Set custom fan levels (e.g. 60% CPU, 60% GPU)
-omenmon fan --level 60,60
+# List configured fan programs from OmenMon.xml
+omenmon prog
+
+# Run a fan program continuously until Ctrl+C (restores fans cleanly on exit), or run a single tick with --once
+omenmon prog Power
+omenmon prog Silent --once
+omenmon prog --export Power power_backup.xml
+omenmon prog --import power_backup.xml
 ```
 
-### 4. Embedded Controller Registers (`ec` & `ecmon`)
-Inspect and interact directly with the 256-byte ACPI Embedded Controller memory:
+### 4. Embedded Controller Registers (`ec`, `ecmon`, `cal`)
+Inspect and interact directly with the 256-byte ACPI Embedded Controller memory (`0x00`–`0xFF`, strictly validated before opening hardware):
 ```powershell
-# Display full 16x16 hex matrix of all 256 EC registers
+# Display full 16x16 hex matrix of all 256 EC registers (single atomic EC dump)
 omenmon ec
 
-# Read a specific register (e.g. CPU temperature register 0x57)
+# Read by hex/decimal address, named register (CPUT, GPTM, RPM1, OMCC, XFCD, ...), or 16-bit word
 omenmon ec 0x57
-
-# Read 16-bit word register (e.g. Fan 1 RPM register 0xB0)
+omenmon ec CPUT
 omenmon ec 0xB0 --word
+omenmon ec "0xB0(2)"
 
-# Write to an EC register (Requires Administrator)
+# Write to an EC register (hex, decimal, or 0b... binary literal; requires Administrator)
 omenmon ec 0x62=0x06
 
-# Live interactive terminal monitor (updates every 500ms, highlights changed registers in red)
-omenmon ecmon --interval 500
+# Live terminal monitor (default interval from OmenMon.xml, optional --count / --timeout / --save report)
+omenmon ecmon --interval 500 --timeout 10
+omenmon -EcMon ec_changes.txt
+
+# Freeze-safe Auto-Calibration tachometer sweep (Ctrl+C cleanly restores fans)
+omenmon cal
 ```
 
-### 5. Hardware Probing & Diagnostics (`probe` & `diag`)
-Generate detailed hardware reports for troubleshooting:
+### 5. Battery Care (`batcare`), Tasks (`task`) & Headless Triggers (`run`)
 ```powershell
-# Generate formatted Markdown summary of motherboard, BIOS, and EC state
-omenmon probe
+# Query or set HP Battery Care Function (50% / 80% / 100%) or Adaptive Battery Extender (Enable / Disable)
+omenmon batcare
+omenmon batcare --limit 80
+omenmon batcare --limit 100 --password YourBiosPassword
 
-# Generate comprehensive diagnostic bundle for issue reports
-omenmon diag
+# Manage Windows Task Scheduler entries + permanent WMI event subscriptions (Gui, Key, Mux)
+omenmon task
+omenmon -Task Gui=true Key=true Mux=true
+
+# Execute headless trigger handlers (used by Task Scheduler / WMI subscriptions)
+omenmon -Run Gui
+omenmon -Run Key
+omenmon -Run Mux
 ```
 
-### 6. Controlling the GUI from CLI (`gui`)
-The CLI can launch, focus, or toggle the graphical interface:
+### 6. Hardware Probing & Diagnostics (`probe` & `diag`)
+Baseboard serial numbers are redacted (`[REDACTED]`) by default for safe sharing in GitHub issues; pass `--with-serial` / `-WithSerial` only if you intentionally need the raw serial:
+```powershell
+omenmon probe
+omenmon diag
+omenmon probe --with-serial
+```
+
+### 7. Controlling the GUI from CLI (`gui`)
 ```powershell
 # Launch GUI or bring existing window to the front
 omenmon gui
@@ -172,107 +196,89 @@ omenmon gui
 # Launch GUI directly minimized to the system tray
 omenmon gui --minimize
 
-# Toggle window visibility (Show if hidden, dock to tray if visible)
+# Toggle window visibility (Show if hidden, hide to tray if visible)
 omenmon gui --toggle
 ```
 
-### 7. JSON Scripting Mode (`--json`)
-Append `-j` or `--json` to any command for clean machine-readable JSON output (ideal for Rainmeter, DeltaT, or custom automation scripts):
+### 8. JSON Scripting Mode (`--json`) & Exit Codes
+Pass `-j` or `--json` on any command (including chained commands, which emit a JSON array) for machine-readable output:
 ```powershell
+omenmon -j probe
 omenmon bios --json
 omenmon fan --json
 omenmon ec 0x57 --json
 ```
+Exit codes match C# OmenMon v1.6.2 conventions:
+- `0` — Success
+- `1` — BIOS / WMI error
+- `2` — EC / argument / usage validation error
+- `3` — Config / I/O / locale error
+- `4` — Task Scheduler / `-Run` error
 
 ---
 
 ## GUI & System Tray Reference (`omenmon-gui.exe`)
 
-The GUI provides an intuitive dashboard styled with HP Omen's dark aesthetic (`#0d0f14`, glowing magenta `#ff2a5f`, and cyan `#00e5ff`).
+The GUI uses a zero-emoji Aurora dark theme with native Win32 DWM dark titlebar, `Esc` to hide to tray (trimming standby RAM via `EmptyWorkingSet`), `F1` for About, and an event-driven dynamic `IoMon.ttf` temperature tray badge. All hardware I/O runs off the UI thread inside a dedicated MTA `HardwareActor`.
 
 ### Dashboard View
-- **Thermal Gauges**: Real-time CPU and GPU temperature cards with color-coded warning bars (Green `<70°C`, Amber `70-85°C`, Red `>85°C`).
-- **Fan Tachometers**: Real-time RPM readout and tachometer speed bars for both cooling fans.
-- **Cooling Profiles**: One-click switching between:
-  - `[Auto / Default]` — Dynamic firmware cooling policy.
-  - `[Performance]` — Maximum clock sustain with aggressive ramp.
-  - `[Quiet / Cool]` — Prioritizes whisper-quiet acoustic levels.
-  - `[Max Fans (100%)]` — Instant full-speed emergency cooling override.
-- **Manual Level Slider**: Smoothly adjust fan speeds from 0% to 100%.
+- **Thermal Gauges & 9 Sensors**: Real-time CPU (`MaxOfCputAndWmi`), GPU (strict `GPTM` latch — displays parked/N/A when dGPU sleeps), and all 9 configured sensors (`CPUT`, `GPTM`, `BIOS`, `RTMP`, `TMP1`, and opt-in `TNT2–TNT5`).
+- **Fan Tachometers**: Live RPM readouts and fan level indicators across all 4 HP RPM encodings.
+- **Cooling Profiles & Safety**: One-click switching (`Default`, `Performance`, `Cool`, `Quiet`, `Max Fans`, `Fan Off`) plus ceiling-scaled manual fan slider (`0–100%` scaled safely to `0..=54` on freeze boards or `0..=55` otherwise). Enabling `Max Fans` on a `HasMaxFanFreeze` board displays an explicit safety confirmation modal first.
+- **Unknown Model Banner**: Offers read-only `AutoDetector` probing on first launch when a board is not yet in `OmenMon.xml`.
 
-### Interactive Fan Curve Editor
-- Configure graduated custom fan curves with 5 temperature setpoints:
-  - **40°C (Idle Target)**: e.g. 25%
-  - **55°C (Light Workload)**: e.g. 45%
-  - **70°C (Gaming Ramp)**: e.g. 70%
-  - **80°C (High Load)**: e.g. 85%
-  - **90°C (Max Cooling)**: 100%
-- One-click `[Apply Custom Curve]` and `[Reset to HP Factory Curve]`.
+### Interactive 2D Fan Curve Editor
+- **Interactive 2D Step-Curve Canvas**: Click or drag directly on the curve chart to edit temperature/level setpoints, with live CPU/GPU temperature vertical indicators synced to the numeric stop-point table.
+- **Program Management**: Create, edit, delete, run, and stop `FanProgram` curves (all levels clamped to the board's safe writable ceiling), configure `Shared Temperature`, `FanMode`, and `GpuPower`, and **Import / Export** `<OmenMonFanProfile>` XML files via native Windows file dialogs.
 
-### Power Limits & GPU MUX Switching
-- **CPU Sustained Power Limit (PL1)**: Adjust long-term package power tracking (25W to 125W).
-- **CPU Peak Power Limit (PL4)**: Adjust instantaneous boost threshold (45W to 200W).
-- **GPU Mode (Advanced Optimus / MUX Switch)**:
-  - `[Hybrid Mode]` — Dynamic iGPU + dGPU switching for battery savings.
-  - `[Discrete Only]` — Bypasses integrated GPU for minimum display latency.
+### Power Limits, GPU MUX, Display & Battery Care
+- **CPU Power Limits**: Adjust PL1 (sustained) and PL4 (peak) power limits and Memory XMP / Idle controls.
+- **GPU Mode & Power**: Switch between `Hybrid`, `Discrete`, and `Optimus` (with `Restart System` confirmation helper and `Reload Color Settings` WCS refresh) and GPU TGP (`Minimum`, `Medium`, `Maximum`).
+- **Display Controls**: High/Low refresh rate switcher and `Turn Display Off` (with `DisplayOffKeepAwake` protection on Modern Standby).
+- **Battery Care**: Automatically detects `Battery Care Function` (`50%`/`80%`/`100%`) or `Adaptive Battery Extender` (`Enable`/`Disable`, guarding unsupported `50%`), with optional BIOS password support.
 
 ### 4-Zone RGB Keyboard Lighting
-- **Zone Selector**: Choose between Zone 1 (WASD), Zone 2 (Left), Zone 3 (Right), or Zone 4 (Numpad).
-- **Color Presets**: Instant swatches for Omen Neon Red, Ice Blue, Electric Purple, Emerald Green, Sunset Orange, and Pure White.
-- **Backlight Master Power**: Toggle keyboard LEDs on/off.
+- **Visual 4-Zone Keyboard Preview**: Live interactive preview (`WASD | Left | Mid | Right`) mapped cleanly to HP canonical zone order (`0=Right, 1=Mid, 2=Left, 3=WASD`).
+- **Per-Zone & Hex Input**: Adjust individual zones without overwriting untouched zones, apply direct `RRGGBB:RRGGBB:RRGGBB:RRGGBB` hex strings, toggle backlight (read-then-toggle), and **Save / Delete** custom Color Presets persisted to `OmenMon.xml` (dynamically rebuilding the tray submenu).
+- **Hardware Capability Guard**: Cleanly disables 4-zone ACPI controls with an explanatory banner on unsupported hardware (e.g., `PerKeyRgb` USB keyboards or Transcend 14 `8E41`).
 
 ### EC Register Inspector
-- Interactive 16x16 hex matrix displaying live values across all 256 EC addresses (`0x00`–`0xFF`).
-- Key registers annotated: `0x57` (CPUT), `0xB0`–`0xB3` (Fan RPM words).
+- **Live 16x16 Hex Matrix**: Displays all 256 EC registers (`0x00`–`0xFF`) with clickable cell inspection, changed-byte highlighting, guarded byte read/write, and live 1024-entry `EcTrace` log.
+- **Low-EC-Footprint Polling**: Full 256-byte `ec.dump()` only runs while the window is visible on the EC Registers tab (or when Refresh is clicked), preventing unnecessary EC traffic when minimized to tray.
 
-### Settings & Safety Guards
-- **Battery-Glitch Guard**: Toggle automated keep-alive protection.
-- **AC-Flicker Debounce**: Toggle power debounce protection.
-- **Start with Windows**: Automatically start OmenMon minimized to tray on logon.
-- **Minimize to Tray on Close**: Clicking `✕` keeps OmenMon active in the tray.
+### Settings, OMEN Key & Safety Guards
+- Configure **AutoConfig**, AC/Battery default fan programs (`FanProgramDefault` / `FanProgramDefaultAlt`), High/Low refresh rate presets, **Battery-Glitch Guard**, **AC-Flicker Guard**, **Thermal Panic Guard**, **DisplayOffKeepAwake**, **BIOS Heartbeat Pause on Battery**, **FanData Named Pipe Server**, **°C / °F units**, **OMEN Key** actions, **Dynamic Tray Icon**, and **Windows Task Scheduler (`Gui`, `Key`, `Mux`)**—all saved atomically to `OmenMon.xml`.
 
 ---
 
-## Binding the Physical Omen Diamond Key
+## Binding the Physical OMEN Diamond Key
 
-HP Omen laptops feature a dedicated physical diamond key on the keyboard. You can configure this key to toggle the OmenMon dashboard:
+HP Omen laptops include a physical OMEN diamond key (`hpqBEvnt` WMI event):
 
-1. **Option A: Windows Task Scheduler (Recommended)**:
-   - Create a Task named `OmenMon_Toggle` that runs `omenmon.exe gui --toggle`.
-   - Set the trigger to the WMI Event for the HP Omen hotkey.
-2. **Option B: PowerToys / AutoHotkey**:
-   - In AutoHotkey or PowerToys Keyboard Manager, remap the Omen Key scan code to run:
-     ```
-     omenmon.exe gui --toggle
-     ```
-   - Each press will smoothly toggle the dashboard in and out of the system tray!
+1. **Built-in Live Handling (GUI running)**: `omenmon-gui.exe` listens directly to `hpqBEvnt` via `WmiEventWatcher` and dispatches your configured OMEN Key priority (`KeyToggleColorPreset` -> `KeyToggleFanProgram` -> `KeyCustomAction` -> GUI window toggle), showing tray/OSD feedback.
+2. **Built-in Permanent WMI Subscription (`Task Scheduler`)**: Enable the `Key` task in Settings (or run `omenmon -Task Key=true` as Administrator) to install the `root\subscription` WMI event subscription that runs `omenmon.exe -Run Key` even when the GUI is closed.
+3. **Optional PowerToys / AutoHotkey**: You can also map any hotkey to `omenmon.exe gui --toggle` to toggle the dashboard cleanly via IPC.
 
 ---
 
 ## Safety Guards Explained
 
-OmenMon Reborn incorporates safety mitigations ported from extensive hardware testing:
-
-### 1. Battery-Glitch Guard
-- **The Issue**: Certain HP Omen models (e.g. 16-b1xxx / Transcend 14) occasionally suffer from a transient firmware glitch where the battery percentage momentarily misreports a sudden drop (e.g. from 85% to 40% in under 2 seconds) even while connected to AC power. This causes Windows to initiate an immediate Critical Battery Hibernate.
-- **The Mitigation**: `BatteryGlitchGuard` detects drops `>=30%` within a 5-second window while on AC, and immediately issues `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)` to block the forced hibernation until the reading stabilizes.
-
-### 2. AC-Flicker Debounce Guard
-- **The Issue**: Under heavy gaming loads with high wattage draw, power adapter connections can experience microsecond signal flickers, causing fan policies to rapidly flap between AC and Battery modes.
-- **The Mitigation**: `AcFlickerGuard` holds power transitions for 10 seconds before committing to a profile change, eliminating fan speed oscillation.
-
-### 3. Graduated Backoff Waiting Loop
-- Prevents high-frequency port polling on ports `0x62`/`0x66` from causing EC bus contention or ACPI panic thermal shutdowns.
+- **Battery-Glitch Guard**: Detects sudden transient battery drops (`>= 30%` within 5 seconds on AC) and asserts `ES_SYSTEM_REQUIRED` via a coordinated wake-lock hub to prevent forced Windows critical-battery hibernation until readings recover.
+- **AC-Flicker Debounce Guard**: Debounces brief high-load AC power flickers (default 10 s hold) before switching AC/Battery fan programs.
+- **Thermal Panic Guard**: Engages emergency cooling above your configured temperature threshold and releases cleanly after cooling past the hysteresis band (automatically disabled on nonsensical thresholds).
+- **HasMaxFanFreeze 23-Board Guard**: Caps writable manual/curve fan levels to `54` (never `55`/100%) on all 23 known freeze-prone HP boards and guards `Max Fan` activation across CLI, GUI, and Auto-Calibration sweeps.
+- **Transcend 14 (`8E41`) Safety**: Automatically skips the 12 SMM-freeze-prone WMI BIOS calls on board `8E41`.
+- **15-Second Wake-from-Sleep Grace Window**: Suppresses aggressive EC/BIOS polling and contention errors for 15 seconds after resume from Sleep or Modern Standby.
 
 ---
 
 ## Troubleshooting & FAQ
 
-#### Q: Why does the app say "Running in Safe BIOS-only mode"?
-**A**: Direct port I/O to the Embedded Controller requires Windows Administrator privileges. Run `omenmon` or `omenmon-gui` by right-clicking and selecting **Run as Administrator** to enable full manual fan control and EC register access.
+#### Q: Why does the GUI or CLI report "EC unavailable" or "PawnIO not found"?
+**A**: Direct EC access requires both the **[PawnIO](https://pawnio.eu/)** kernel driver (installed via its MSI) and Windows Administrator privileges. The GUI dashboard displays exact `ec_init_error` / `bios_init_error` diagnostics to help pinpoint whether PawnIO is missing or elevation is needed.
 
-#### Q: Is Omen Gaming Hub required?
-**A**: No! OmenMon is a complete standalone replacement. You can safely disable or uninstall Omen Gaming Hub and Omen Command Center background services to save system memory and CPU cycles.
+#### Q: Is OMEN Gaming Hub required?
+**A**: No. OmenMon Reborn is a standalone replacement. Closing or disabling OMEN Gaming Hub services also avoids `Global\Access_EC` mutex contention.
 
-#### Q: How do I generate a bug report?
-**A**: Run `omenmon diag` in PowerShell. This produces a complete hardware diagnostic bundle detailing BIOS capabilities, detected baseboard product ID, and register layout.
+#### Q: How do I generate a safe bug report?
+**A**: Run `omenmon diag` (or click **Diagnostics** in the GUI). Baseboard serial numbers are automatically redacted (`[REDACTED]`), and the report includes board resolution, BIOS capabilities, well-known EC register plausibility checks, and recent EC trace entries.

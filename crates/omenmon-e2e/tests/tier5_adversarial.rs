@@ -1,50 +1,59 @@
 use omenmon_core::config::models::parse_models_from_xml;
-use omenmon_core::config::{AppConfig, FanProgramConfig, FanProgramLevelConfig};
-use omenmon_core::error::Result as CoreResult;
+use omenmon_core::config::{default_message, AppConfig, FanProgramConfig, FanProgramLevelConfig};
+use omenmon_core::error::{EcError, EcResult, Result as CoreResult};
 use omenmon_core::guards::{
     AcTransition, BatteryGlitchEvent, ExecutionStateBackend, PowerPolicy, ThermalPanicAction,
     ThermalPanicGuard, ES_CONTINUOUS_FLAG, ES_SYSTEM_REQUIRED_FLAG,
 };
 use omenmon_core::hw::autocal::parse_autocal_xml;
 use omenmon_core::hw::battery_care::{
-    legacy_get_battery_care, legacy_set_battery_care, BatteryCareClient, BatteryCareLimit,
-    BatteryCareTransport, WmiBatteryCareClient, BATTERY_CARE_SETTING_NAME,
+    legacy_get_battery_care, legacy_set_battery_care, select_hp_bios_setting_value,
+    BatteryCareClient, BatteryCareLimit, BatteryCareTransport, WmiBatteryCareClient,
+    ADAPTIVE_BATTERY_EXTENDER_SETTING_NAME, BATTERY_CARE_SETTING_NAME,
 };
+use omenmon_core::hw::bios::{BiosSession, BiosTransport};
 use omenmon_core::hw::bios_types::{
-    Backlight, BiosCmd, ColorTable, FanMode, GpuPowerLevel, RgbColor,
+    Backlight, BiosCmd, ColorTable, FanMode, GpuPowerLevel, KbdType, RgbColor,
 };
-use omenmon_core::hw::ec::EmbeddedController;
+use omenmon_core::hw::ec::{EcPortIo, EmbeddedController};
 use omenmon_core::hw::ec_diff_scanner::{
     EcDiffScanner, ScanSample, SweepConfig, FREEZE_SAFE_TOP_PERCENT, WRITE_REGISTERS,
 };
+use omenmon_core::hw::ec_trace::EcTraceEntry;
 use omenmon_core::hw::fan_curve::{
     resolve_writable_ceiling, FanCurve, FanCurveError, FanCurvePoint, LEVEL_MAX_DEFAULT,
     LEVEL_MAX_FREEZE_SAFE,
 };
 use omenmon_core::hw::fan_program::FanProgramRunner;
-use omenmon_core::hw::platform::Platform;
+use omenmon_core::hw::platform::{Platform, DEFAULT_MAX_BELIEVABLE_RPM};
 use omenmon_core::hw::preset::{PlatformPreset, RpmEncoding, MAX_FAN_FREEZE_BOARDS};
-use omenmon_core::hw::traits::{EcIo, TaskKind};
+use omenmon_core::hw::traits::{EcIo, TaskKind, TaskSchedulerBackend};
 use omenmon_core::ipc::pipe::FanDataPipeServer;
 use omenmon_core::os::display::DisplayController;
 use omenmon_core::os::task_scheduler::{
-    build_task_xml, parse_task_enabled_from_xml, TaskDefinitionSpec,
+    build_task_xml, parse_task_enabled_from_xml, CommandOutput, SchtasksRunner, TaskDefinitionSpec,
+    Win32TaskScheduler,
 };
+use omenmon_core::os::wmi_event::{PermanentSubscriptionSpec, WmiSubscriptionBackend};
+use omenmon_e2e::fixtures::TempWorkspace;
 use omenmon_e2e::mocks::{
-    MockBiosClient, MockClock, MockEcIo, MockEcLockBackend, MockEcPortIo, MockPowerStatusSource,
-    MockTaskSchedulerBackend, MockWmiSysInfo,
+    MockBiosClient, MockBiosTransport, MockClock, MockEcIo, MockEcLockBackend, MockEcPortIo,
+    MockPowerStatusSource, MockTaskSchedulerBackend, MockWmiSysInfo,
 };
 use omenmon_e2e::pipe::{
     send_gui_ipc_message, unique_fan_data_pipe_name, unique_gui_ipc_pipe_name,
     wait_for_fandata_clients, FanDataTestClient,
 };
+use omenmon_e2e::process::ProcessRunner;
 use omenmon_gui::actor::{ActorCommand, ActorDeps, HardwareActor};
 use omenmon_gui::ipc::{IpcCommand, IpcServer};
-use omenmon_gui::state::{MonitorSnapshot, PowerEvent};
+use omenmon_gui::state::{parse_ui_fan_mode, MonitorSnapshot, PowerEvent};
 use omenmon_gui::tray_icon_gen::{
     celsius_to_fahrenheit, format_badge_text, render_temperature_badge, DEFAULT_ICON_SIZE,
 };
-use std::sync::atomic::AtomicBool;
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -1030,4 +1039,797 @@ fn t5_011_adversarial_gui_ipc_invalid_oversized_and_concurrent_storm() {
         stop_start.elapsed() < Duration::from_secs(1),
         "IpcServer::stop() must complete promptly after concurrent storm"
     );
+}
+
+// ============================================================================
+// Tier 5D: Post-M6 Core, CLI & GUI Hardening Regression Tests (8 tests)
+// ============================================================================
+
+struct SharedBiosTransport(Arc<MockBiosTransport>);
+
+impl BiosTransport for SharedBiosTransport {
+    fn send_raw(
+        &self,
+        cmd: u32,
+        cmd_type: u32,
+        in_data: Option<&[u8]>,
+        out_size: usize,
+    ) -> omenmon_core::error::BiosResult<(i32, Vec<u8>)> {
+        self.0.send_raw(cmd, cmd_type, in_data, out_size)
+    }
+}
+
+struct MockSchtasksRunner {
+    tasks: Mutex<HashSet<String>>,
+}
+
+impl MockSchtasksRunner {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            tasks: Mutex::new(HashSet::new()),
+        })
+    }
+}
+
+struct SharedSchtasksRunner(Arc<MockSchtasksRunner>);
+
+impl SchtasksRunner for SharedSchtasksRunner {
+    fn run(&self, args: &[String]) -> CoreResult<CommandOutput> {
+        let cmd = args.first().map(|s| s.as_str()).unwrap_or("");
+        let tn = args
+            .windows(2)
+            .find(|w| w[0].eq_ignore_ascii_case("/TN"))
+            .map(|w| w[1].clone())
+            .unwrap_or_default();
+        let mut tasks = self.0.tasks.lock().unwrap();
+        match cmd {
+            "/Create" => {
+                tasks.insert(tn);
+                Ok(CommandOutput {
+                    success: true,
+                    exit_code: Some(0),
+                    stdout: "SUCCESS".into(),
+                    stderr: String::new(),
+                })
+            }
+            "/Delete" => {
+                tasks.remove(&tn);
+                Ok(CommandOutput {
+                    success: true,
+                    exit_code: Some(0),
+                    stdout: "SUCCESS".into(),
+                    stderr: String::new(),
+                })
+            }
+            "/Query" => {
+                if tasks.contains(&tn) {
+                    Ok(CommandOutput {
+                        success: true,
+                        exit_code: Some(0),
+                        stdout: "<Task><Settings><Enabled>true</Enabled></Settings></Task>".into(),
+                        stderr: String::new(),
+                    })
+                } else {
+                    Ok(CommandOutput {
+                        success: false,
+                        exit_code: Some(1),
+                        stdout: String::new(),
+                        stderr: "ERROR: The system cannot find the file specified.".into(),
+                    })
+                }
+            }
+            _ => Ok(CommandOutput {
+                success: true,
+                exit_code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            }),
+        }
+    }
+}
+
+struct MockWmiSubBackend {
+    installed: Mutex<HashSet<String>>,
+    install_calls: Mutex<Vec<String>>,
+    remove_calls: Mutex<Vec<String>>,
+}
+
+impl MockWmiSubBackend {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            installed: Mutex::new(HashSet::new()),
+            install_calls: Mutex::new(Vec::new()),
+            remove_calls: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+struct SharedWmiSubBackend(Arc<MockWmiSubBackend>);
+
+impl WmiSubscriptionBackend for SharedWmiSubBackend {
+    fn install_subscription(&self, spec: &PermanentSubscriptionSpec) -> CoreResult<()> {
+        self.0
+            .install_calls
+            .lock()
+            .unwrap()
+            .push(spec.filter_name.clone());
+        self.0
+            .installed
+            .lock()
+            .unwrap()
+            .insert(spec.filter_name.clone());
+        Ok(())
+    }
+
+    fn remove_subscription(&self, spec: &PermanentSubscriptionSpec) -> CoreResult<()> {
+        self.0
+            .remove_calls
+            .lock()
+            .unwrap()
+            .push(spec.filter_name.clone());
+        self.0.installed.lock().unwrap().remove(&spec.filter_name);
+        Ok(())
+    }
+
+    fn has_subscription(&self, spec: &PermanentSubscriptionSpec) -> CoreResult<bool> {
+        Ok(self.0.installed.lock().unwrap().contains(&spec.filter_name))
+    }
+}
+
+struct SharedEcPortIo(Arc<MockEcPortIo>);
+
+impl EcPortIo for SharedEcPortIo {
+    fn read_io_port(&self, port: u32) -> EcResult<u8> {
+        self.0.read_io_port(port)
+    }
+
+    fn write_io_port(&self, port: u32, val: u8) -> EcResult<()> {
+        self.0.write_io_port(port, val)
+    }
+}
+
+struct FailingByteEcIo {
+    word_reads: AtomicUsize,
+}
+
+impl EcIo for FailingByteEcIo {
+    fn read_byte(&self, _reg: u8) -> EcResult<u8> {
+        Err(EcError::ExecuteFailed("injected byte read failure".into()))
+    }
+
+    fn read_word(&self, _reg: u8) -> EcResult<u16> {
+        self.word_reads.fetch_add(1, Ordering::SeqCst);
+        Ok(4321)
+    }
+
+    fn write_byte(&self, reg: u8, _val: u8) -> EcResult<()> {
+        Err(EcError::WriteFailed(reg, "read-only mock".into()))
+    }
+
+    fn write_word(&self, reg: u8, _val: u16) -> EcResult<()> {
+        Err(EcError::WriteFailed(reg, "read-only mock".into()))
+    }
+
+    fn dump(&self) -> EcResult<[u8; 256]> {
+        Ok([0u8; 256])
+    }
+
+    fn trace_snapshot(&self) -> Vec<EcTraceEntry> {
+        Vec::new()
+    }
+
+    fn is_in_resume_grace(&self) -> bool {
+        false
+    }
+
+    fn notify_resume(&self, _secs: u64) {}
+
+    fn lock_timeout_count(&self) -> u64 {
+        0
+    }
+}
+
+/// E2E-T5-012 [Core Regression]: TNT2-TNT5 Use="true" survives OmenMon.xml save/reload roundtrip,
+/// and EmbeddedController::read_word(0xFF)/write_word(0xFF, ...) fail with InvalidRegister without 0x00 wrap.
+#[test]
+fn t5_012_core_tnt_opt_in_xml_roundtrip_and_ec_0xff_word_guard() {
+    let ws = TempWorkspace::new().expect("Create temp workspace");
+    let xml_path = ws.file_path("OmenMon.xml");
+
+    let mut cfg = AppConfig::default();
+    for sensor in &mut cfg.temperature_sensors {
+        if matches!(sensor.name.as_str(), "TNT2" | "TNT3" | "TNT4" | "TNT5") {
+            assert!(!sensor.use_flag, "{} must default to Use=false", sensor.name);
+            sensor.use_flag = true;
+        }
+    }
+
+    let xml_text = cfg.to_xml_string().expect("Serialize OmenMon.xml");
+    for name in ["TNT2", "TNT3", "TNT4", "TNT5"] {
+        assert!(
+            xml_text.contains(&format!("Name=\"{}\"", name))
+                && xml_text.contains("Use=\"true\""),
+            "Serialized XML must persist Use=\"true\" for {}",
+            name
+        );
+    }
+
+    cfg.save_to_path(&xml_path).expect("Save OmenMon.xml");
+    let reloaded = AppConfig::load_from_path(&xml_path).expect("Reload OmenMon.xml");
+    for name in ["TNT2", "TNT3", "TNT4", "TNT5"] {
+        let s = reloaded
+            .temperature_sensors
+            .iter()
+            .find(|s| s.name == name)
+            .expect(name);
+        assert!(
+            s.use_flag,
+            "Opted-in {} Use=\"true\" must survive save -> reload roundtrip",
+            name
+        );
+    }
+
+    // EC 0xFF word boundary guard: must reject BEFORE lock or port I/O (no wrap to 0x00)
+    let mut initial = [0u8; 256];
+    initial[0x00] = 0xAA;
+    initial[0xFF] = 0x55;
+    let port_io = Arc::new(MockEcPortIo::new(initial));
+    let lock = MockEcLockBackend::new();
+    let ec = EmbeddedController::with_backends(
+        Box::new(SharedEcPortIo(port_io.clone())),
+        Box::new(lock.clone()),
+    );
+
+    let read_err = ec.read_word(0xFF).unwrap_err();
+    assert!(
+        matches!(read_err, EcError::InvalidRegister(0xFF, _)),
+        "read_word(0xFF) must return EcError::InvalidRegister(0xFF, ..), got {:?}",
+        read_err
+    );
+    let write_err = ec.write_word(0xFF, 0x1234).unwrap_err();
+    assert!(
+        matches!(write_err, EcError::InvalidRegister(0xFF, _)),
+        "write_word(0xFF, 0x1234) must return EcError::InvalidRegister(0xFF, ..), got {:?}",
+        write_err
+    );
+    assert_eq!(lock.lock_count(), 0, "0xFF word rejection must happen before acquiring EC lock");
+    assert_eq!(port_io.write_count(), 0, "0xFF word rejection must emit zero EC port writes");
+    let snap = port_io.regs_snapshot();
+    assert_eq!(snap[0x00], 0xAA, "EC register 0x00 must not be corrupted by 0xFF wrap");
+    assert_eq!(snap[0xFF], 0x55, "EC register 0xFF must remain untouched");
+}
+
+/// E2E-T5-013 [Core Regression]: KbdType::PerKeyRgb (3) is excluded from has_backlight/has_kbd_color_support,
+/// and WmiBatteryCareClient handles Adaptive Battery Extender (Enable/Disable, CurrentValue, rejects 50%).
+#[test]
+fn t5_013_core_per_key_rgb_exclusion_and_adaptive_battery_extender() {
+    // 1. PerKeyRgb (3) excluded from has_backlight() & has_kbd_color_support()
+    let transport = Arc::new(MockBiosTransport::new());
+    // Queue PerKeyRgb (3) for calls to get_kbd_type (BiosCmd::Default, 0x2B)
+    transport.push_response(BiosCmd::Default, 0x2B, Ok((0, vec![3, 0, 0, 0])));
+    transport.push_response(BiosCmd::Default, 0x2B, Ok((0, vec![3, 0, 0, 0])));
+    transport.push_response(BiosCmd::Default, 0x2B, Ok((0, vec![3, 0, 0, 0])));
+    // Even if Keyboard 0x01 would claim support, PerKeyRgb must short-circuit to false!
+    transport.push_response(BiosCmd::Keyboard, 0x01, Ok((0, vec![1, 0, 0, 0])));
+    let bios = BiosSession::with_transport(
+        Box::new(SharedBiosTransport(transport.clone())),
+        "8BCD",
+        Arc::new(MockClock::new()),
+    );
+    assert_eq!(bios.get_kbd_type().expect("GetKbdType"), KbdType::PerKeyRgb);
+    assert!(
+        !bios.has_backlight().expect("HasBacklight"),
+        "KbdType::PerKeyRgb must return has_backlight() == false"
+    );
+    assert!(
+        !bios.has_kbd_color_support().expect("HasKbdColorSupport"),
+        "KbdType::PerKeyRgb must return has_kbd_color_support() == false"
+    );
+    assert!(
+        transport
+            .calls()
+            .iter()
+            .all(|c| c.cmd != BiosCmd::Keyboard as u32),
+        "PerKeyRgb short-circuit must avoid ACPI Keyboard backlight/color calls"
+    );
+
+    // 2. Adaptive Battery Extender (Enable/Disable, CurrentValue preference, 50% rejected)
+    assert_eq!(
+        select_hp_bios_setting_value(Some("Enable,Disable".into()), Some("Enable".into())),
+        "Enable"
+    );
+    assert_eq!(
+        select_hp_bios_setting_value(Some("50%,*80%,100%".into()), Some("80%".into())),
+        "50%,*80%,100%"
+    );
+
+    let bat_transport = Arc::new(MockBatteryTransport::new(vec![
+        (ADAPTIVE_BATTERY_EXTENDER_SETTING_NAME, "Enable"),
+        ("Fast Boot", "*Enabled,Disabled"),
+    ]));
+    let client = WmiBatteryCareClient::with_transport(Box::new(SharedBatteryTransport(
+        bat_transport.clone(),
+    )));
+
+    assert_eq!(
+        client.detected_setting_name().expect("Detect setting").as_deref(),
+        Some(ADAPTIVE_BATTERY_EXTENDER_SETTING_NAME)
+    );
+    assert_eq!(
+        client.get_adaptive_battery_extender().expect("Get ABE"),
+        Some(true)
+    );
+    assert_eq!(
+        client.get_battery_care_limit().expect("Get ABE as limit"),
+        Some(BatteryCareLimit::Percent80)
+    );
+
+    // 50% is unsupported on Adaptive Battery Extender and must fail cleanly without WMI write
+    assert!(
+        client
+            .set_battery_care_limit(BatteryCareLimit::Percent50, None)
+            .is_err()
+    );
+    assert!(bat_transport.calls.lock().unwrap().is_empty());
+
+    // 80% -> "Enable", 100% -> "Disable"
+    client
+        .set_battery_care_limit(BatteryCareLimit::Percent80, Some("pw"))
+        .expect("Set ABE Enable");
+    client
+        .set_battery_care_limit(BatteryCareLimit::Percent100, None)
+        .expect("Set ABE Disable");
+    assert_eq!(
+        bat_transport.calls.lock().unwrap().as_slice(),
+        &[
+            (
+                ADAPTIVE_BATTERY_EXTENDER_SETTING_NAME.to_string(),
+                "Enable".to_string(),
+                "pw".to_string()
+            ),
+            (
+                ADAPTIVE_BATTERY_EXTENDER_SETTING_NAME.to_string(),
+                "Disable".to_string(),
+                String::new()
+            ),
+        ]
+    );
+}
+
+/// E2E-T5-014 [Core Regression]: Win32TaskScheduler with WmiSubscriptionBackend installs/removes
+/// permanent WMI subscriptions for Key and Mux while skipping them for Gui.
+#[test]
+fn t5_014_core_task_scheduler_wmi_subscription_lifecycle() {
+    let ws = TempWorkspace::new().expect("Create temp workspace");
+    let schtasks = MockSchtasksRunner::new();
+    let wmi_sub = MockWmiSubBackend::new();
+
+    let scheduler = Win32TaskScheduler::with_runner(
+        PathBuf::from(r"C:\OmenMon\omenmon.exe"),
+        "OmenMon",
+        Box::new(SharedSchtasksRunner(schtasks)),
+    )
+    .with_temp_dir(ws.path().to_path_buf())
+    .with_subscription_backend(Box::new(SharedWmiSubBackend(wmi_sub.clone())));
+
+    // Key & Mux install/remove permanent WMI subscriptions
+    for kind in [TaskKind::Key, TaskKind::Mux] {
+        scheduler.set_enabled(kind, true).expect("Enable task");
+        assert!(
+            scheduler.has_wmi_subscription(kind).expect("Check sub"),
+            "{:?} must install a permanent WMI subscription",
+            kind
+        );
+        scheduler.set_enabled(kind, false).expect("Disable task");
+        assert!(
+            !scheduler.has_wmi_subscription(kind).expect("Check sub removed"),
+            "{:?} must remove its permanent WMI subscription on disable",
+            kind
+        );
+    }
+    assert_eq!(wmi_sub.install_calls.lock().unwrap().len(), 2);
+    assert_eq!(
+        wmi_sub.remove_calls.lock().unwrap().len(),
+        4,
+        "Each Key/Mux install cleans up prior binding before install (+2) and disable removes it (+2)"
+    );
+
+    // Gui is <LogonTrigger>-only and MUST NOT touch WMI subscriptions
+    scheduler
+        .set_enabled(TaskKind::Gui, true)
+        .expect("Enable Gui task");
+    assert!(!scheduler.has_wmi_subscription(TaskKind::Gui).unwrap());
+    scheduler
+        .set_enabled(TaskKind::Gui, false)
+        .expect("Disable Gui task");
+    assert_eq!(
+        wmi_sub.install_calls.lock().unwrap().len(),
+        2,
+        "Gui task must not install any WMI subscription"
+    );
+    assert_eq!(
+        wmi_sub.remove_calls.lock().unwrap().len(),
+        4,
+        "Gui task must not remove any WMI subscription"
+    );
+}
+
+/// E2E-T5-015 [Core Regression]: Platform fan rates/off/max parity, DirectMultiplier8 no-fallback
+/// to LE16 on read failure, LE16 max_believable_rpm clamp, atomic save_to_path, and AppConfig::message.
+#[test]
+fn t5_015_core_platform_fan_rates_off_max_rpm_bounds_and_atomic_locale() {
+    let cfg = AppConfig::default();
+    let mut regs = [0u8; 256];
+    // Set implausible LE16 tachometer > DEFAULT_MAX_BELIEVABLE_RPM (8000) on fan 0, valid 5400 on fan 1
+    let bogus_rpm: u16 = DEFAULT_MAX_BELIEVABLE_RPM + 6000;
+    regs[0xB0] = (bogus_rpm & 0xFF) as u8;
+    regs[0xB1] = (bogus_rpm >> 8) as u8;
+    regs[0xB2] = (5400u16 & 0xFF) as u8;
+    regs[0xB3] = (5400u16 >> 8) as u8;
+    regs[0x2E] = 150; // implausible rate > 100 -> clamped to 0 on read
+    regs[0x2F] = 65;
+
+    let ec = Arc::new(MockEcIo::new(regs));
+    let bios = Arc::new(MockBiosClient::new("8A4C"));
+    let plat = Platform::from_config_and_interfaces(
+        "8A4C",
+        &cfg,
+        Some(bios.clone()),
+        Some(ec.clone()),
+        None,
+    );
+
+    // 1. LE16 max_believable_rpm filter
+    assert_eq!(plat.read_fan_rpm(0), None, "LE16 > 8000 RPM must be filtered");
+    assert_eq!(plat.read_fan_rpm(1), Some(5400));
+    assert_eq!(plat.get_fan_speeds(), (0, 5400));
+
+    // 2. get_fan_rates / set_fan_rates clamping
+    assert_eq!(plat.get_fan_rates(), (0, 65));
+    plat.set_fan_rates(42, 180).expect("Set fan rates");
+    assert_eq!(ec.get_reg(plat.preset.fan_rate_write_reg0), 42);
+    assert_eq!(ec.get_reg(plat.preset.fan_rate_write_reg1), 100);
+    ec.set_reg(plat.preset.fan_rate_read_reg0, 42);
+    ec.set_reg(plat.preset.fan_rate_read_reg1, 100);
+    assert_eq!(plat.get_fan_rates(), (42, 100));
+
+    // 3. get_fan_off / set_fan_off (both EC switch_reg and BIOS path) & get_max_fan
+    ec.set_reg(plat.preset.switch_reg, 0x02);
+    assert!(plat.get_fan_off().expect("Get fan off when SFAN=0x02"));
+    plat.set_fan_off(false).expect("Set fan off false");
+    assert!(!plat.get_fan_off().expect("Get fan off cleared"));
+
+    let ec_fan_cfg = AppConfig {
+        fan_level_use_ec: true,
+        ..Default::default()
+    };
+    let plat_ec_off = Platform::from_config_and_interfaces(
+        "8A4C",
+        &ec_fan_cfg,
+        Some(bios.clone()),
+        Some(ec.clone()),
+        None,
+    );
+    plat_ec_off.set_fan_off(true).expect("Set fan off via EC");
+    assert!(plat_ec_off.get_fan_off().expect("Get fan off after EC write"));
+    plat_ec_off.set_fan_off(false).expect("Clear fan off via EC");
+    assert!(!plat_ec_off.get_fan_off().expect("Get fan off cleared via EC"));
+
+    plat.set_max_fan(true).expect("Set max fan true");
+    assert!(plat.get_max_fan().expect("Get max fan"));
+    plat.set_max_fan(false).expect("Set max fan false");
+    assert!(!plat.get_max_fan().expect("Get max fan cleared"));
+
+    // 4. DirectMultiplier8 read failure MUST NOT fall back to read_word (LE16)
+    let failing_ec = Arc::new(FailingByteEcIo {
+        word_reads: AtomicUsize::new(0),
+    });
+    // 8C9D uses DirectMultiplier8 at 0x11/0x14 in KnownBoards
+    let plat_dm8 = Platform::from_config_and_interfaces(
+        "8C9D",
+        &cfg,
+        Some(Arc::new(MockBiosClient::new("8C9D"))),
+        Some(failing_ec.clone()),
+        None,
+    );
+    assert_eq!(plat_dm8.get_fan_speeds(), (0, 0));
+    assert_eq!(
+        failing_ec.word_reads.load(Ordering::SeqCst),
+        0,
+        "DirectMultiplier8 read failure must never fall back to read_word"
+    );
+
+    // 5. Atomic AppConfig::save_to_path leaves zero temporary sibling files behind
+    let ws = TempWorkspace::new().expect("Create temp workspace");
+    let xml_path = ws.file_path("OmenMon.xml");
+    let mut cfg_loc = AppConfig::default();
+    cfg_loc
+        .messages
+        .insert("CliBiosFanMode".to_string(), "Modus Ventilator".to_string());
+    cfg_loc.save_to_path(&xml_path).expect("Atomic save");
+    let entries: Vec<String> = std::fs::read_dir(ws.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        entries,
+        vec!["OmenMon.xml".to_string()],
+        "Atomic save must leave no leftover .tmp files: {:?}",
+        entries
+    );
+
+    // 6. AppConfig::message() localization override + built-in English fallback + unknown key fallback
+    assert_eq!(cfg_loc.message("CliBiosFanMode"), "Modus Ventilator");
+    assert_eq!(
+        cfg_loc.message("CliHeader"),
+        default_message("CliHeader").expect("Built-in CliHeader")
+    );
+    assert_eq!(cfg_loc.message("UnknownCustomKey"), "UnknownCustomKey");
+}
+
+/// E2E-T5-016 [CLI Subprocess Regressions]: Verifies BUG-07 EC bounds, BUG-08 & legacy usage flags,
+/// BUG-09 & BUG-10 pre-hardware validation, and `-Run InvalidTask` exit code 4 on live `omenmon.exe`.
+#[test]
+fn t5_016_cli_subprocess_bug07_to_bug10_and_legacy_usage_regressions() {
+    let runner = ProcessRunner::locate_omenmon_cli().expect("Locate omenmon.exe");
+
+    // BUG-07: EC address/value bounds rejected BEFORE opening EC hardware (exit code 2)
+    for bad_ec in [
+        ["ec", "0x100"].as_slice(),
+        ["ec", "999999"].as_slice(),
+        ["ec", "0xFF", "--word"].as_slice(),
+        ["ec", "0x57=0x100"].as_slice(),
+        ["ec", "0x57=1=2"].as_slice(),
+    ] {
+        let out = runner.run(bad_ec).expect("Run bad EC args");
+        assert_eq!(
+            out.exit_code, 2,
+            "BUG-07: {:?} must exit with code 2 (stdout={:?}, stderr={:?})",
+            bad_ec, out.stdout, out.stderr
+        );
+    }
+
+    // BUG-08 & legacy help/usage tokens -> exit 0
+    for help_cmd in [
+        ["-?"].as_slice(),
+        ["-Usage"].as_slice(),
+        ["--usage"].as_slice(),
+        ["-v", "-bios", "--help"].as_slice(),
+    ] {
+        let out = runner.run(help_cmd).expect("Run help/usage command");
+        assert_eq!(
+            out.exit_code, 0,
+            "BUG-08/Usage: {:?} must exit 0 (stderr={:?})",
+            help_cmd, out.stderr
+        );
+    }
+
+    // BUG-09 & BUG-10: Pre-hardware argument validation -> non-zero exit code
+    for bad_arg in [
+        ["bios", "--fanlevel", "35,abc"].as_slice(),
+        ["bios", "--fanmode", "nonexistent"].as_slice(),
+        ["bios", "--color", "FF0000:00FF00"].as_slice(),
+        ["ecmon", "--interval", "0"].as_slice(),
+    ] {
+        let out = runner.run(bad_arg).expect("Run invalid BIOS/EcMon args");
+        assert_ne!(
+            out.exit_code, 0,
+            "BUG-09/10: {:?} must exit non-zero (stdout={:?}, stderr={:?})",
+            bad_arg, out.stdout, out.stderr
+        );
+    }
+
+    // -Run InvalidTask -> Task exit code 4
+    let bad_run = runner
+        .run(&["-Run", "InvalidTask"])
+        .expect("Run -Run InvalidTask");
+    assert_eq!(
+        bad_run.exit_code, 4,
+        "-Run InvalidTask must exit with code 4 (stderr={:?})",
+        bad_run.stderr
+    );
+}
+
+/// E2E-T5-017 [GUI Regression]: parse_ui_fan_mode("Quiet") == FanMode::Quiet, and real IpcServer
+/// dispatches `"key\n"` (IpcCommand::OmenKey) -> `"OK\n"` while rejecting malformed commands with `"ERR:"`.
+#[test]
+fn t5_017_gui_quiet_fan_mode_and_ipc_omen_key_contract() {
+    assert_eq!(parse_ui_fan_mode("Quiet"), Some(FanMode::Quiet));
+    assert_eq!(parse_ui_fan_mode("quiet"), Some(FanMode::Quiet));
+    assert_eq!(parse_ui_fan_mode("Cool"), Some(FanMode::Cool));
+    assert_eq!(parse_ui_fan_mode("Default"), Some(FanMode::Default));
+    assert_eq!(parse_ui_fan_mode("Performance"), Some(FanMode::Performance));
+
+    let pipe_name = unique_gui_ipc_pipe_name();
+    let received = Arc::new(Mutex::new(Vec::<IpcCommand>::new()));
+    let rx = Arc::clone(&received);
+    let server = IpcServer::with_pipe_name(&pipe_name, move |cmd| {
+        rx.lock().unwrap().push(cmd);
+    });
+    assert!(server.is_running());
+
+    assert_eq!(
+        send_gui_ipc_message(&pipe_name, "key\n").expect("Send key IPC"),
+        "OK\n"
+    );
+    let err_reply =
+        send_gui_ipc_message(&pipe_name, "not_a_valid_command\n").expect("Send malformed IPC");
+    assert!(
+        err_reply.starts_with("ERR:"),
+        "Malformed IPC command must return ERR:, got {:?}",
+        err_reply
+    );
+
+    assert_eq!(received.lock().unwrap().as_slice(), &[IpcCommand::OmenKey]);
+    server.stop();
+}
+
+/// E2E-T5-018 [GUI Regression]: Headless HardwareActor keeps zero ec.dump() calls when on Dashboard
+/// or hidden, and executes ec.dump() immediately when visible on the EC Registers tab (index 4).
+#[test]
+fn t5_018_gui_actor_low_ec_footprint_when_hidden_or_dashboard() {
+    let mut regs = [0u8; 256];
+    regs[0x57] = 52;
+    let ec = Arc::new(MockEcIo::new(regs));
+    let bios = Arc::new(MockBiosClient::new("8A4C"));
+    let cfg = AppConfig {
+        fan_data_pipe_server: false,
+        gui_dynamic_icon: false,
+        thermal_panic_enabled: false,
+        ..Default::default()
+    };
+    let platform = Platform::from_config_and_interfaces(
+        "8A4C",
+        &cfg,
+        Some(bios),
+        Some(ec.clone()),
+        None,
+    );
+    let deps = ActorDeps {
+        platform,
+        config: cfg,
+        config_path: None,
+        autocal_path: None,
+        battery_care: None,
+        display: MockDisplayController::new(165),
+        task_scheduler: Some(Arc::new(MockTaskSchedulerBackend::new())),
+        wmi: Some(Arc::new(MockWmiSysInfo::with_product("8A4C", "SN-HIDDEN-TEST"))),
+        power_source: Arc::new(MockPowerStatusSource::new(true, Some(90))),
+        exec_state: RecordingExecBackend::new(),
+        clock: Arc::new(MockClock::new()),
+        fan_data_pipe_name: Some(unique_fan_data_pipe_name()),
+        poll_interval: Duration::from_secs(60),
+        autocal_sweep_config: None,
+    };
+
+    let (tx, rx) = mpsc::channel();
+    let actor = HardwareActor::spawn_with_deps(deps, move |s| {
+        let _ = tx.send(s);
+    });
+
+    // Initial spawn is visible on Dashboard tab (tab 0): 0 ec.dump() calls
+    let _init = wait_snapshot(&rx);
+    assert_eq!(
+        ec.dump_count(),
+        0,
+        "Dashboard tab must not invoke full 256B ec.dump()"
+    );
+
+    // Hide window and force a poll tick: still 0 ec.dump() calls and 0 additional EC reads
+    actor.send(ActorCommand::SetUiVisibility {
+        visible: false,
+        active_tab: 0,
+    });
+    let _hidden = wait_snapshot(&rx);
+    let reads_before_hidden_poll = ec.read_count();
+    actor.send(ActorCommand::ForcePoll);
+    let _hidden_poll = wait_snapshot(&rx);
+    assert_eq!(ec.dump_count(), 0, "Hidden window must not run ec.dump()");
+    assert_eq!(
+        ec.read_count(),
+        reads_before_hidden_poll,
+        "Hidden window without dynamic icon/program/pipe must perform 0 EC reads"
+    );
+
+    // Switch to visible EC Registers tab (index 4): ec.dump() executes immediately
+    actor.send(ActorCommand::SetUiVisibility {
+        visible: true,
+        active_tab: 4,
+    });
+    let ec_snap = wait_snapshot(&rx);
+    assert!(
+        ec.dump_count() >= 1,
+        "Visible EC Registers tab must run ec.dump()"
+    );
+    assert_eq!(ec_snap.ec_dump[0x57], 52);
+
+    actor.shutdown();
+}
+
+/// E2E-T5-019 [GUI Regression]: Color Preset Save and Delete CRUD via HardwareActor persists atomically to OmenMon.xml.
+#[test]
+fn t5_019_gui_actor_color_preset_crud_persisted_to_xml() {
+    let ws = TempWorkspace::new().expect("Create temp workspace");
+    let xml_path = ws.file_path("OmenMon.xml");
+
+    let cfg = AppConfig {
+        fan_data_pipe_server: false,
+        ..Default::default()
+    };
+    cfg.save_to_path(&xml_path).expect("Seed OmenMon.xml");
+
+    let ec = Arc::new(MockEcIo::new([0u8; 256]));
+    let bios = Arc::new(MockBiosClient::new("8BCD"));
+    let platform = Platform::from_config_and_interfaces(
+        "8BCD",
+        &cfg,
+        Some(bios),
+        Some(ec),
+        None,
+    );
+    let deps = ActorDeps {
+        platform,
+        config: cfg,
+        config_path: Some(xml_path.clone()),
+        autocal_path: None,
+        battery_care: None,
+        display: MockDisplayController::new(165),
+        task_scheduler: Some(Arc::new(MockTaskSchedulerBackend::new())),
+        wmi: Some(Arc::new(MockWmiSysInfo::with_product("8BCD", "SN-RGB-CRUD"))),
+        power_source: Arc::new(MockPowerStatusSource::new(true, Some(95))),
+        exec_state: RecordingExecBackend::new(),
+        clock: Arc::new(MockClock::new()),
+        fan_data_pipe_name: Some(unique_fan_data_pipe_name()),
+        poll_interval: Duration::from_secs(60),
+        autocal_sweep_config: None,
+    };
+
+    let (tx, rx) = mpsc::channel();
+    let actor = HardwareActor::spawn_with_deps(deps, move |s| {
+        let _ = tx.send(s);
+    });
+    let _init = wait_snapshot(&rx);
+
+    // Save custom color preset
+    actor.send(ActorCommand::SaveColorPreset {
+        name: "AuroraCustom".into(),
+        spec: "03EF9B:4182C9:8804FF:FFFFFF".into(),
+    });
+    let saved_snap = wait_snapshot(&rx);
+    assert!(
+        saved_snap
+            .color_preset_names
+            .iter()
+            .any(|n| n == "AuroraCustom"),
+        "Saved preset must appear in MonitorSnapshot::color_preset_names"
+    );
+    let reloaded_after_save = AppConfig::load_from_path(&xml_path).expect("Reload after save");
+    assert_eq!(
+        reloaded_after_save
+            .color_presets
+            .get("AuroraCustom")
+            .map(String::as_str),
+        Some("03EF9B:4182C9:8804FF:FFFFFF")
+    );
+
+    // Delete custom color preset
+    actor.send(ActorCommand::DeleteColorPreset("AuroraCustom".into()));
+    let deleted_snap = wait_snapshot(&rx);
+    assert!(
+        !deleted_snap
+            .color_preset_names
+            .iter()
+            .any(|n| n == "AuroraCustom"),
+        "Deleted preset must be removed from MonitorSnapshot::color_preset_names"
+    );
+    let reloaded_after_delete = AppConfig::load_from_path(&xml_path).expect("Reload after delete");
+    assert!(
+        !reloaded_after_delete
+            .color_presets
+            .contains_key("AuroraCustom"),
+        "Deleted preset must be removed from persisted OmenMon.xml"
+    );
+
+    actor.shutdown();
 }

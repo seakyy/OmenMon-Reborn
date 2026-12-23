@@ -1,5 +1,32 @@
 # OmenMon Reborn v2.0.0 — Pre-Release Hardware Test Report
 
+> **v2.0.0 FINAL RELEASE STATUS: ALL 15 PRE-RELEASE DEFECTS (`BUG-01`–`BUG-15`) FIXED & VERIFIED.**
+> The original M1/M2 pre-release hardware audit (2026-11-14) catalogued 15 defects below. All 15 defects — including both release blockers (`BUG-07` and `BUG-11`) — have been resolved across Milestones M3–M6 and Post-M6 hardening, and are locked under automated unit + 5-tier E2E regression tests with **0 clippy warnings**.
+
+## v2.0.0 Final Resolution Matrix (`BUG-01` – `BUG-15`)
+
+| Bug ID | Original Severity | Status | Crate(s) & Key Fix | Automated Test Coverage |
+|---|---|---|---|---|
+| **BUG-01** | Medium | **FIXED & VERIFIED** | `omenmon-cli` (`src/main.rs`, `src/commands/*.rs`): Global `-j`/`--json` wired across all subcommands (JSON object for single verb, JSON array for chained verbs); tracing routed to `stderr` so `stdout` stays clean. | `omenmon-cli` (`test_dispatch_single_probe_json_outputs_json_object`, `test_dispatch_chained_verbs_with_json_outputs_valid_json_array`), `omenmon-e2e` (`t1_060`) |
+| **BUG-02** | Low | **FIXED & VERIFIED** | `omenmon-cli` (`src/commands/ecmon.rs`, `src/args.rs`, `src/ctrlc.rs`): Added `--count`, `--timeout <secs>`, config-default interval (rejecting `0`), `--save <path>` report export, and Ctrl+C handler. | `omenmon-cli` (`test_ecmon_bounded_iterations_and_json`, timeout/save tests), `omenmon-e2e` (`t5_016`) |
+| **BUG-03** | Low | **FIXED & VERIFIED** | `omenmon-gui` (`src/actor.rs`, `ui/lighting.slint`): Persistent `ColorTable` preserves untouched zones in canonical HP order (`Right:Mid:Left:WASD`); live 4-zone preview, hex input, and Color Preset Save/Delete CRUD bound to UI & `OmenMon.xml`. | `omenmon-gui` (`test_actor_4zone_rgb_preserves_untouched_zones_and_backlight_read_then_toggle`), `omenmon-e2e` (`t3_014`, `t5_006`, `t5_019`) |
+| **BUG-04** | Low | **FIXED & VERIFIED** | `omenmon-gui` (`ui/ec_view.slint`, `src/actor.rs`): Implemented bounds-guarded (`ec-bytes.length == 256`) live 16×16 EC hex grid with diff highlighting, clickable cell selection, guarded byte write, and tab-gated `ec.dump()`. | `omenmon-gui` (software render test + low-EC-footprint test), `omenmon-e2e` (`t5_018`) |
+| **BUG-05** | Low | **FIXED & VERIFIED** | `omenmon-gui` (`src/tray.rs`, `src/main.rs`): Replaced 1000 ms polling with immediate event-driven tray icon & menu handling (`TrayIconEvent` / `MenuEvent` receivers) plus live submenu rebuild on CRUD. | `omenmon-gui` (`tray.rs` unit tests) |
+| **BUG-06** | Low | **FIXED & VERIFIED** | `omenmon-gui` (`src/main.rs`, `src/win32_ui.rs`, `ui/main.slint`): Unified OS close-request interception honoring `GuiCloseWindowExit` (`Minimize to tray on close`), `Esc` hide with `EmptyWorkingSet`, and Win32 DWM dark titlebar. | `omenmon-gui` (`main.rs` / `win32_ui.rs` tests + software render verification) |
+| **BUG-07** | **High (Blocker)** | **FIXED & VERIFIED** | `omenmon-core` (`hw/ec.rs`: `EcError::InvalidRegister(0xFF)` word boundary guard) + `omenmon-cli` (`commands/ec.rs`: strict pre-hardware `<= 0xFF` / `<= 0xFE` word / value bounds, rejecting `0x100`, `999999`, `0xFF --word`, `0x57=0x100`, `0x57=1=2` with exit `2`). | `omenmon-core` (`ec.rs` 0xFF tests), `omenmon-cli` (`test_ec_rejects_out_of_range_registers_and_values`), `omenmon-e2e` (`t5_012`, `t5_016`) |
+| **BUG-08** | Medium | **FIXED & VERIFIED** | `omenmon-cli` (`src/args.rs`): Full segmenting tokenizer handles global flags (`-v`/`--verbose`/`-j`/`--json`) in any position before/around legacy `-Verb` tokens and normalizes `-?`, `-Help`, `-Usage`, `--usage`. | `omenmon-cli` (`args.rs` unit suite), `omenmon-e2e` (`t1_058`, `t5_016`) |
+| **BUG-09** | Medium | **FIXED & VERIFIED** | `omenmon-cli` (`src/commands/bios.rs`, `src/commands/fan.rs`): Explicit validation errors returned before hardware open for malformed `--fanlevel` (`35,abc`), incomplete `--color` (`FF0000:00FF00`), and out-of-range levels (`> 54/55`). | `omenmon-cli` (`bios.rs` / `fan.rs` unit tests), `omenmon-e2e` (`t5_016`) |
+| **BUG-10** | Low | **FIXED & VERIFIED** | `omenmon-cli` (`src/error.rs`, `src/commands/*.rs`): Typed `CliError` maps exact C# v1.6.2 non-zero exit codes (`1` BIOS, `2` EC/Usage, `3` Config/IO, `4` Task) on every validation and execution failure. | `omenmon-cli` (`test_exit_codes_match_csharp_v162`), `omenmon-e2e` (`t2_051`, `t5_016`) |
+| **BUG-11** | **High (Blocker)** | **FIXED & VERIFIED** | `omenmon-core` (`os/single_instance.rs`) + `omenmon-gui` (`src/main.rs`): RAII `SingleInstanceGuard` (`Global\OmenMon_GUI_Mutex`) retries IPC and unconditionally returns without launching a second GUI window if already running. | `omenmon-core` (`single_instance.rs` unit tests), `omenmon-e2e` (`t1_061`, `t2_062`) |
+| **BUG-12** | Medium | **FIXED & VERIFIED** | `omenmon-gui` (`src/ipc.rs`) + `omenmon-cli` (`src/commands/gui.rs`): Persistent overlapped duplex named pipe (`FlushFileBuffers` + `DisconnectNamedPipe` across clients, `ERROR_PIPE_CONNECTED` handling) + CLI `WaitNamedPipeW` retry loop. | `omenmon-cli` (`test_gui_ipc_handles_pipe_busy_with_wait_retry`), `omenmon-gui` (`test_ipc_server_real_named_pipe_roundtrip_and_clean_stop`), `omenmon-e2e` (`t4_011`, `t5_011`) |
+| **BUG-13** | Medium | **FIXED & VERIFIED** | `omenmon-gui` (`src/actor.rs`): Moved 100% of WMI/BIOS/EC/Pipe polling and commands onto a dedicated COM-MTA `HardwareActor` pushing immutable `MonitorSnapshot`s to the STA UI thread via `slint::invoke_from_event_loop`. | `omenmon-gui` (`actor.rs` headless test suite), `omenmon-e2e` (`t5_006`, `t5_018`, `t5_019`) |
+| **BUG-14** | Low | **FIXED & VERIFIED** | `omenmon-gui` (`src/win32_ui.rs`, `src/main.rs`): Removed global title-based `FindWindowW` lookup; resolves and caches the current-thread top-level `HWND` via `EnumThreadWindows(GetCurrentThreadId())`. | `omenmon-gui` (`win32_ui.rs` & build verification) |
+| **BUG-15** | Low | **FIXED & VERIFIED** | `omenmon-gui` (`src/ipc.rs`): Rejects unknown/malformed IPC payloads with `ERR:<reason>\n` instead of `OK\n`; supports `key` (`IpcCommand::OmenKey`) alongside all 7 control verbs. | `omenmon-gui` (`test_ipc_command_parsing`), `omenmon-e2e` (`t4_011`, `t5_011`, `t5_017`) |
+
+---
+
+*Below is the preserved historical M1/M2 Pre-Release Hardware Audit (2026-11-14) for traceability.*
+
 ## 1. Test Environment Summary
 
 - **Test Date:** 2026-11-14

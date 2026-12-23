@@ -38,6 +38,7 @@
     - `cargo test -p omenmon-e2e --locked --test tier2_boundaries`
     - `cargo test -p omenmon-e2e --locked --test tier3_pairwise`
     - `cargo test -p omenmon-e2e --locked --test tier4_scenarios`
+    - `cargo test -p omenmon-e2e --locked --test tier5_adversarial`
   - Pass/fail semantics: Exit code `0` means all tests in the invoked tier pass; non-zero means one or more requirement/safety assertions failed.
 - **Test case format**:
   - Inputs: In-memory `MockEcIo` / `MockEcPortIo` / `MockEcLockBackend` / `MockBiosTransport` / `MockBiosClient` / `MockWmiSysInfo` / `MockPowerStatusSource` / `MockClock` / `MockTaskSchedulerBackend` fixtures, isolated `tempfile::TempDir` workspaces containing synthetic or repo-shipped XML/TOML configs, real Win32 named pipes using unique per-test pipe names (`\\.\pipe\OmenMon_*_E2E_<pid>_<seq>`), and non-mutating `omenmon.exe` CLI subprocess invocations.
@@ -56,6 +57,8 @@
   - `tests/tier2_boundaries.rs` — Tier 2 boundary, edge & negative-input tests (`75` tests)
   - `tests/tier3_pairwise.rs` — Tier 3 pairwise cross-feature combination tests (`16` tests)
   - `tests/tier4_scenarios.rs` — Tier 4 real-world multi-feature application & stress/invariant scenarios (`15` tests)
+  - `tests/tier5_adversarial.rs` — Tier 5 production M3/M5 engines, adversarial fuzz/storms & Post-M6 Core/CLI/GUI regressions (`19` tests)
+  - `TEST_READY.md` — release readiness summary and exact verification counts (`438` workspace tests)
 
 ## Real-World Application Scenarios (Tier 4)
 | # | Scenario | Features Exercised | Complexity |
