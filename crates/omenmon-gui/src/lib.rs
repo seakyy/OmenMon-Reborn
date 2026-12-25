@@ -18,20 +18,50 @@ mod visual_tests {
     use slint::platform::software_renderer::{
         MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType,
     };
-    use slint::platform::{Platform, PlatformError, WindowAdapter};
-    use slint::{Color, ComponentHandle, ModelRc, PhysicalSize, SharedString, VecModel};
+    use slint::platform::{Platform, PlatformError, PointerEventButton, WindowAdapter, WindowEvent};
+    use slint::{
+        Color, ComponentHandle, LogicalPosition, ModelRc, PhysicalSize, SharedString, VecModel,
+    };
     use std::cell::RefCell;
     use std::path::PathBuf;
     use std::rc::Rc;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
 
-    struct HeadlessSoftwarePlatform {
-        window: Rc<MinimalSoftwareWindow>,
+    thread_local! {
+        static LAST_SW_WINDOW: RefCell<Option<Rc<MinimalSoftwareWindow>>> = const { RefCell::new(None) };
+        static HEADLESS_CLOCK_MS: AtomicU64 = const { AtomicU64::new(0) };
     }
+
+    struct HeadlessSoftwarePlatform;
 
     impl Platform for HeadlessSoftwarePlatform {
         fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
-            Ok(self.window.clone())
+            let sw = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+            LAST_SW_WINDOW.with(|cell| *cell.borrow_mut() = Some(sw.clone()));
+            Ok(sw)
         }
+
+        fn duration_since_start(&self) -> Duration {
+            Duration::from_millis(HEADLESS_CLOCK_MS.with(|c| c.load(Ordering::Relaxed)))
+        }
+    }
+
+    fn advance_headless_clock(ms: u64) {
+        HEADLESS_CLOCK_MS.with(|c| c.fetch_add(ms, Ordering::Relaxed));
+        slint::platform::update_timers_and_animations();
+    }
+
+    fn create_headless_window(w: u32, h: u32) -> (MainWindow, Rc<MinimalSoftwareWindow>) {
+        // Slint's GLOBAL_CONTEXT is thread-local, so each test thread sets its own platform.
+        let _ = slint::platform::set_platform(Box::new(HeadlessSoftwarePlatform));
+        let main_window = MainWindow::new().expect("Create headless Slint MainWindow");
+        let sw_window = LAST_SW_WINDOW
+            .with(|cell| cell.borrow_mut().take())
+            .expect("MinimalSoftwareWindow created by platform");
+        sw_window.set_size(PhysicalSize::new(w, h));
+        (main_window, sw_window)
     }
 
     fn populate_demo_state(w: &MainWindow) {
@@ -208,14 +238,7 @@ mod visual_tests {
         const W: usize = 1100;
         const H: usize = 720;
 
-        let sw_window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-        sw_window.set_size(PhysicalSize::new(W as u32, H as u32));
-
-        let _ = slint::platform::set_platform(Box::new(HeadlessSoftwarePlatform {
-            window: sw_window.clone(),
-        }));
-
-        let main_window = MainWindow::new().expect("Create headless Slint MainWindow");
+        let (main_window, sw_window) = create_headless_window(W as u32, H as u32);
         populate_demo_state(&main_window);
         main_window.show().expect("Show headless window");
 
@@ -261,9 +284,34 @@ mod visual_tests {
         let (search_checksum, _) = render_and_check(&sw_window, W, H, &mut buf);
         assert_ne!(search_checksum, *prev_checksum.borrow());
 
-        // Verify narrow minimum window size (880x660) renders every tab cleanly without panic/clipping
+        // Verify all 7 dialogs + toast-above-modal render cleanly at 1100x720
+        main_window.set_active_tab(0);
+        main_window.set_diag_title("Diagnostic Report".into());
+        main_window.set_diag_markdown("# Sample Diagnostics\n- Board: 8A4C".into());
+        main_window.set_autocal_report("# AutoCal Report\n- CPU Reg: 0xB0".into());
+        let mut prev_dlg = 0u64;
+        for dlg in 1..=7 {
+            main_window.set_active_dialog(dlg);
+            let (dlg_cs, _) = render_and_check(&sw_window, W, H, &mut buf);
+            assert_ne!(dlg_cs, prev_dlg, "Dialog {} rendered identically", dlg);
+            prev_dlg = dlg_cs;
+        }
+        main_window.set_active_dialog(2);
+        let (dlg2_no_toast, _) = render_and_check(&sw_window, W, H, &mut buf);
+        main_window.set_toast_title("Copied to Clipboard".into());
+        main_window.set_toast_body("Diagnostics copied.".into());
+        main_window.set_toast_visible(true);
+        let (dlg2_with_toast, _) = render_and_check(&sw_window, W, H, &mut buf);
+        assert_ne!(
+            dlg2_with_toast, dlg2_no_toast,
+            "Toast must render visibly above open modal dialog"
+        );
+        main_window.set_toast_visible(false);
+        main_window.set_active_dialog(0);
+
+        // Verify narrow minimum window size (880x600) renders every tab & dialog cleanly
         const NW: usize = 880;
-        const NH: usize = 660;
+        const NH: usize = 600;
         sw_window.set_size(PhysicalSize::new(NW as u32, NH as u32));
         main_window.set_help_search_query("".into());
         help_model::update_help_search(&main_window, "");
@@ -274,5 +322,218 @@ mod visual_tests {
             main_window.set_active_tab(tab_idx);
             let _ = render_and_check(&sw_window, NW, NH, &mut narrow_buf);
         }
+        for dlg in [1, 2, 3, 6] {
+            main_window.set_active_dialog(dlg);
+            let _ = render_and_check(&sw_window, NW, NH, &mut narrow_buf);
+        }
+    }
+
+    fn drag_slider_probe(
+        sw_window: &MinimalSoftwareWindow,
+        dims: (usize, usize),
+        buf: &mut [PremultipliedRgbaColor],
+        y_range: std::ops::RangeInclusive<i32>,
+        x_span: (f32, f32),
+        mut check_changed: impl FnMut() -> bool,
+    ) -> bool {
+        let (w, h) = dims;
+        let (x_start, x_end) = x_span;
+        for y in y_range.step_by(8) {
+            let yf = y as f32;
+            sw_window.dispatch_event(WindowEvent::PointerPressed {
+                position: LogicalPosition::new(x_start, yf),
+                button: PointerEventButton::Left,
+            });
+            sw_window.dispatch_event(WindowEvent::PointerMoved {
+                position: LogicalPosition::new(x_end, yf),
+            });
+            sw_window.dispatch_event(WindowEvent::PointerReleased {
+                position: LogicalPosition::new(x_end, yf),
+                button: PointerEventButton::Left,
+            });
+            let _ = render_and_check(sw_window, w, h, buf);
+            if check_changed() {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn blur_focus(sw_window: &MinimalSoftwareWindow) {
+        sw_window.dispatch_event(WindowEvent::PointerPressed {
+            position: LogicalPosition::new(300.0, 20.0),
+            button: PointerEventButton::Left,
+        });
+        sw_window.dispatch_event(WindowEvent::PointerReleased {
+            position: LogicalPosition::new(300.0, 20.0),
+            button: PointerEventButton::Left,
+        });
+        sw_window.dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(10.0, 10.0),
+        });
+    }
+
+    #[test]
+    fn test_two_way_slider_sync_after_drag_and_programmatic_reset() {
+        const W: usize = 1100;
+        const H: usize = 720;
+        let (w, sw) = create_headless_window(W as u32, H as u32);
+        populate_demo_state(&w);
+        w.show().expect("Show headless window");
+        let mut buf = vec![PremultipliedRgbaColor::default(); W * H];
+
+        // 1. Dashboard manual_fan_percent slider: drag from 0 -> >50, then programmatic reset to 0
+        w.set_active_tab(0);
+        w.set_manual_fan_percent(0);
+        advance_headless_clock(500);
+        let (dash_zero_cs, _) = render_and_check(&sw, W, H, &mut buf);
+        let dragged_fan =
+            drag_slider_probe(&sw, (W, H), &mut buf, 450..=660, (260.0, 900.0), || {
+                w.get_manual_fan_percent() > 20
+            });
+        assert!(dragged_fan, "Should drag manual_fan_percent slider thumb");
+        assert!(!w.get_manual_fan_dragging());
+        blur_focus(&sw);
+        advance_headless_clock(500);
+        let (dash_dragged_cs, _) = render_and_check(&sw, W, H, &mut buf);
+        assert_ne!(dash_dragged_cs, dash_zero_cs);
+
+        w.set_manual_fan_percent(0);
+        advance_headless_clock(500);
+        let (dash_reset_cs, _) = render_and_check(&sw, W, H, &mut buf);
+        assert_eq!(w.get_manual_fan_percent(), 0);
+        assert_ne!(
+            dash_reset_cs, dash_dragged_cs,
+            "manual_fan_percent slider thumb must visually move when reset to 0 after drag"
+        );
+        // Compare against a fresh 0 state after a second set(50)->set(0) cycle to ensure exact convergence
+        w.set_manual_fan_percent(50);
+        advance_headless_clock(500);
+        let (dash_mid_cs, _) = render_and_check(&sw, W, H, &mut buf);
+        assert_ne!(dash_mid_cs, dash_reset_cs);
+        w.set_manual_fan_percent(0);
+        advance_headless_clock(500);
+        let (dash_reset_again_cs, _) = render_and_check(&sw, W, H, &mut buf);
+        assert_eq!(dash_reset_again_cs, dash_reset_cs);
+
+        // 2. Power & GPU pl1_limit slider: drag 65 -> >90, then programmatic reset to 65
+        w.set_active_tab(2);
+        w.set_pl1_limit(65);
+        w.set_pl4_limit(115);
+        advance_headless_clock(500);
+        let (pl_init_cs, _) = render_and_check(&sw, W, H, &mut buf);
+        let dragged_pl1 =
+            drag_slider_probe(&sw, (W, H), &mut buf, 290..=450, (400.0, 920.0), || {
+                w.get_pl1_limit() > 80
+            });
+        assert!(dragged_pl1, "Should drag pl1_limit slider thumb");
+        assert!(!w.get_pl_slider_dragging());
+        blur_focus(&sw);
+        advance_headless_clock(500);
+        let (pl_dragged_cs, _) = render_and_check(&sw, W, H, &mut buf);
+        assert_ne!(pl_dragged_cs, pl_init_cs);
+
+        w.set_pl1_limit(65);
+        advance_headless_clock(500);
+        let (pl_reset_cs, _) = render_and_check(&sw, W, H, &mut buf);
+        assert_eq!(w.get_pl1_limit(), 65);
+        assert_ne!(pl_reset_cs, pl_dragged_cs);
+        w.set_pl1_limit(100);
+        advance_headless_clock(500);
+        let (pl_100_cs, _) = render_and_check(&sw, W, H, &mut buf);
+        assert_ne!(pl_100_cs, pl_reset_cs);
+        w.set_pl1_limit(65);
+        advance_headless_clock(500);
+        let (pl_reset_again_cs, _) = render_and_check(&sw, W, H, &mut buf);
+        assert_eq!(pl_reset_again_cs, pl_reset_cs);
+
+        // 3. Lighting rgb_slider_r slider: drag 255 -> <150, then programmatic reset to 255
+        w.set_active_tab(3);
+        w.set_rgb_slider_r(255);
+        advance_headless_clock(500);
+        let (rgb_init_cs, _) = render_and_check(&sw, W, H, &mut buf);
+        let dragged_r =
+            drag_slider_probe(&sw, (W, H), &mut buf, 230..=360, (880.0, 380.0), || {
+                w.get_rgb_slider_r() < 150
+            });
+        assert!(dragged_r, "Should drag rgb_slider_r slider thumb");
+        assert!(!w.get_rgb_slider_dragging());
+        blur_focus(&sw);
+        advance_headless_clock(500);
+        let (rgb_dragged_cs, _) = render_and_check(&sw, W, H, &mut buf);
+        assert_ne!(rgb_dragged_cs, rgb_init_cs);
+
+        w.set_rgb_slider_r(255);
+        advance_headless_clock(500);
+        let (rgb_reset_cs, _) = render_and_check(&sw, W, H, &mut buf);
+        assert_eq!(w.get_rgb_slider_r(), 255);
+        assert_ne!(rgb_reset_cs, rgb_dragged_cs);
+        w.set_rgb_slider_r(40);
+        advance_headless_clock(500);
+        let (rgb_40_cs, _) = render_and_check(&sw, W, H, &mut buf);
+        assert_ne!(rgb_40_cs, rgb_reset_cs);
+        w.set_rgb_slider_r(255);
+        advance_headless_clock(500);
+        let (rgb_reset_again_cs, _) = render_and_check(&sw, W, H, &mut buf);
+        assert_eq!(rgb_reset_again_cs, rgb_reset_cs);
+    }
+
+    #[test]
+    fn test_esc_on_focused_text_input_blurs_without_hiding_and_second_esc_hides() {
+        const W: usize = 1100;
+        const H: usize = 720;
+        let (w, sw) = create_headless_window(W as u32, H as u32);
+        populate_demo_state(&w);
+        w.set_active_tab(6); // Help tab has prominent search TextInput at top
+        w.show().expect("Show headless window");
+
+        let hide_count = Arc::new(AtomicUsize::new(0));
+        let hide_count_cb = Arc::clone(&hide_count);
+        w.on_hide_window_requested(move || {
+            hide_count_cb.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let mut buf = vec![PremultipliedRgbaColor::default(); W * H];
+        let _ = render_and_check(&sw, W, H, &mut buf);
+
+        // Click into the Help search TextInput
+        sw.dispatch_event(WindowEvent::PointerPressed {
+            position: LogicalPosition::new(350.0, 88.0),
+            button: PointerEventButton::Left,
+        });
+        sw.dispatch_event(WindowEvent::PointerReleased {
+            position: LogicalPosition::new(350.0, 88.0),
+            button: PointerEventButton::Left,
+        });
+        sw.dispatch_event(WindowEvent::KeyPressed {
+            text: "a".into(),
+        });
+        sw.dispatch_event(WindowEvent::KeyReleased {
+            text: "a".into(),
+        });
+        assert_eq!(
+            w.get_help_search_query().as_str(),
+            "a",
+            "Typing after clicking search box must go to TextInput"
+        );
+
+        // First Esc blurs TextInput and MUST NOT hide the window
+        let esc: SharedString = slint::platform::Key::Escape.into();
+        sw.dispatch_event(WindowEvent::KeyPressed { text: esc.clone() });
+        sw.dispatch_event(WindowEvent::KeyReleased { text: esc.clone() });
+        assert_eq!(
+            hide_count.load(Ordering::SeqCst),
+            0,
+            "First Esc while typing in TextInput must blur without hiding app"
+        );
+
+        // Second Esc with idle focus hides window
+        sw.dispatch_event(WindowEvent::KeyPressed { text: esc.clone() });
+        sw.dispatch_event(WindowEvent::KeyReleased { text: esc });
+        assert_eq!(
+            hide_count.load(Ordering::SeqCst),
+            1,
+            "Second Esc when no TextInput is focused must request hide"
+        );
     }
 }

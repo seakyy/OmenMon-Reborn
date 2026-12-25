@@ -4,7 +4,7 @@ use crate::os::com::{ensure_thread_com_mta, set_wmi_proxy_blanket};
 use serde::{Deserialize, Serialize};
 use windows::core::BSTR;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
-use windows::Win32::System::Variant::{VariantClear, VARIANT};
+use windows::Win32::System::Variant::{VariantClear, VariantInit, VT_BSTR};
 use windows::Win32::System::Wmi::{
     IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator, WBEM_FLAG_FORWARD_ONLY,
     WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_INFINITE,
@@ -145,11 +145,14 @@ impl WmiInfo {
             let mut objects = [None; 1];
             let mut return_count = 0;
 
-            if enumerator
-                .Next(WBEM_INFINITE, &mut objects, &mut return_count)
-                .is_ok()
-                && return_count > 0
-            {
+            let hr = enumerator.Next(WBEM_INFINITE, &mut objects, &mut return_count);
+            if hr.is_err() {
+                return Err(OmenError::Wmi(format!(
+                    "WMI enumerator Next failed ({}): {:?}",
+                    wql, hr
+                )));
+            }
+            if return_count > 0 {
                 return Ok(objects[0].take());
             }
             Ok(None)
@@ -170,11 +173,11 @@ impl WmiSysInfo for WmiInfo {
 unsafe fn get_string_property(obj: &IWbemClassObject, name: &str) -> Option<String> {
     unsafe {
         let prop_name = BSTR::from(name);
-        let mut var = VARIANT::default();
+        let mut var = VariantInit();
         let mut result = None;
         if obj.Get(&prop_name, 0, &mut var, None, None).is_ok() {
             let raw = &*var.Anonymous.Anonymous;
-            if raw.vt == windows::Win32::System::Variant::VT_BSTR {
+            if raw.vt == VT_BSTR {
                 let bstr = &raw.Anonymous.bstrVal;
                 result = Some(bstr.to_string());
             }

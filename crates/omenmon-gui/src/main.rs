@@ -5,6 +5,7 @@ use omenmon_core::hw::battery_care::{BatteryCareLimit, ADAPTIVE_BATTERY_EXTENDER
 use omenmon_core::hw::bios_types::{FanMode, GpuPowerLevel, RgbColor};
 use omenmon_core::hw::ec_trace::EcTraceOp;
 use omenmon_core::hw::traits::TaskKind;
+use omenmon_core::os::display::is_process_elevated;
 use omenmon_core::os::single_instance::SingleInstanceLock;
 use omenmon_core::write_crash_log;
 use omenmon_gui::actor::{copy_text_to_clipboard, ActorCommand, HardwareActor};
@@ -12,8 +13,8 @@ use omenmon_gui::help_model;
 use omenmon_gui::ipc::{send_ipc_command_with_retry, IpcCommand, IpcServer, IPC_PIPE_NAME};
 use omenmon_gui::slint_ui::{CurvePointItem, EcByteCell, EcTraceRow, MainWindow, SensorItem};
 use omenmon_gui::state::{
-    format_color_table_hex, friendly_sensor_label, MonitorSnapshot, PowerEvent, SettingsUpdate,
-    UiAction,
+    format_color_table_hex, friendly_sensor_label, parse_color_preset, MonitorSnapshot,
+    PowerEvent, SettingsUpdate, UiAction,
 };
 use omenmon_gui::tray::{SystemTray, TrayAction, TraySettingToggle};
 use omenmon_gui::tray_icon_gen::celsius_to_fahrenheit;
@@ -21,7 +22,7 @@ use omenmon_gui::tray_icon_gen::celsius_to_fahrenheit;
 use omenmon_gui::win32_ui::{default_gui_log_path, RotatingLogWriter};
 use omenmon_gui::win32_ui::{
     apply_dark_titlebar, find_current_thread_main_hwnd, is_valid_hwnd, pick_open_file,
-    pick_save_file, trim_working_set, TrayBalloonNotifier,
+    pick_save_file, TrayBalloonNotifier,
 };
 use slint::{CloseRequestResponse, Color, ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
@@ -36,7 +37,7 @@ use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, IsIconic,
     IsWindowVisible, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
     SetWindowPos, ShowWindow, TranslateMessage, HWND_NOTOPMOST, HWND_TOPMOST, MSG, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SW_RESTORE, SW_SHOW, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY,
@@ -63,6 +64,10 @@ thread_local! {
     static LAST_UI_ACTION_SEQ: RefCell<u64> = const { RefCell::new(0) };
     static LAST_HEX_SYNCED: RefCell<String> = const { RefCell::new(String::new()) };
     static TOAST_GEN: RefCell<u64> = const { RefCell::new(0) };
+    static PENDING_MANUAL_FAN: RefCell<Option<(u8, Instant)>> = const { RefCell::new(None) };
+    static PENDING_BRIGHTNESS: RefCell<Option<(u8, Instant)>> = const { RefCell::new(None) };
+    static PENDING_ANIM_SPEED: RefCell<Option<(u8, Instant)>> = const { RefCell::new(None) };
+    static PENDING_RGB: RefCell<Option<Instant>> = const { RefCell::new(None) };
 }
 
 static POWER_TX: OnceLock<Sender<ActorCommand>> = OnceLock::new();
@@ -137,9 +142,34 @@ struct CurveEditorState {
     selected_name: String,
     pending_select_name: Option<String>,
     points: Vec<FanProgramLevelConfig>,
+    dragging_idx: Option<usize>,
 }
 
 impl CurveEditorState {
+    fn init_from_config(&mut self, cfg: &AppConfig, window: &MainWindow) {
+        self.programs = cfg.fan_programs.values().cloned().collect();
+        self.dragging_idx = None;
+        if self.programs.is_empty() {
+            self.selected_name.clear();
+            self.points.clear();
+            window.set_selected_program_name("".into());
+            window.set_curve_dirty(false);
+            self.push_points_to_ui(window);
+            return;
+        }
+        let target = if !cfg.fan_program_default.is_empty()
+            && self
+                .programs
+                .iter()
+                .any(|p| p.name.eq_ignore_ascii_case(&cfg.fan_program_default))
+        {
+            cfg.fan_program_default.clone()
+        } else {
+            self.programs[0].name.clone()
+        };
+        self.select(&target, window);
+    }
+
     fn sync_from_snapshot(&mut self, snap: &MonitorSnapshot, window: &MainWindow) {
         self.programs = snap.fan_programs.clone();
 
@@ -157,20 +187,41 @@ impl CurveEditorState {
         if self.programs.is_empty() {
             self.selected_name.clear();
             self.points.clear();
+            self.dragging_idx = None;
             window.set_selected_program_name("".into());
             window.set_curve_dirty(false);
             self.push_points_to_ui(window);
             return;
         }
 
-        let needs_select = self.selected_name.is_empty()
-            || !self
-                .programs
-                .iter()
-                .any(|p| p.name.eq_ignore_ascii_case(&self.selected_name));
-        if needs_select && let Some(first) = self.programs.first() {
-            let name = first.name.clone();
-            self.select(&name, window);
+        let current_prog = self
+            .programs
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(&self.selected_name))
+            .cloned();
+
+        match current_prog {
+            None => {
+                if let Some(first) = self.programs.first() {
+                    let name = first.name.clone();
+                    self.select(&name, window);
+                }
+            }
+            Some(prog) => {
+                if !window.get_curve_dirty() {
+                    let mut sorted_levels = prog.levels.clone();
+                    sorted_levels.sort_by_key(|p| p.temperature);
+                    let expected_mode = format!("{:?}", prog.fan_mode);
+                    let expected_gpu = format!("{:?}", prog.gpu_power);
+                    let changed = sorted_levels != self.points
+                        || window.get_editing_fan_mode().as_str() != expected_mode
+                        || window.get_editing_gpu_power().as_str() != expected_gpu;
+                    if changed {
+                        let name = prog.name.clone();
+                        self.select(&name, window);
+                    }
+                }
+            }
         }
     }
 
@@ -184,6 +235,7 @@ impl CurveEditorState {
             self.selected_name = prog.name.clone();
             self.points = prog.levels.clone();
             self.points.sort_by_key(|p| p.temperature);
+            self.dragging_idx = None;
             window.set_selected_program_name(prog.name.into());
             window.set_editing_fan_mode(format!("{:?}", prog.fan_mode).into());
             window.set_editing_gpu_power(format!("{:?}", prog.gpu_power).into());
@@ -237,13 +289,35 @@ impl CurveEditorState {
         };
 
         self.points = pts;
+        self.dragging_idx = None;
         window.set_editing_fan_mode(mode.into());
         window.set_editing_gpu_power(gpu_pwr.into());
         window.set_curve_dirty(true);
         self.push_points_to_ui(window);
     }
 
-    fn drag_canvas(&mut self, pen_is_gpu: bool, temp_c: u8, level: u8, ceiling: u8) {
+    fn begin_drag(&mut self, pen_is_gpu: bool, temp_c: u8, level: u8, ceiling: u8, window: &MainWindow) {
+        let clamped_temp = temp_c.min(99);
+        if self.points.is_empty() {
+            self.points.push(FanProgramLevelConfig {
+                temperature: clamped_temp,
+                cpu_level: 0,
+                gpu_level: 0,
+            });
+            self.dragging_idx = Some(0);
+            self.push_points_to_ui(window);
+        } else {
+            self.dragging_idx = self
+                .points
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, p)| p.temperature.abs_diff(clamped_temp))
+                .map(|(i, _)| i);
+        }
+        self.drag_canvas(pen_is_gpu, temp_c, level, ceiling, window);
+    }
+
+    fn drag_canvas(&mut self, pen_is_gpu: bool, temp_c: u8, level: u8, ceiling: u8, window: &MainWindow) {
         let clamped_temp = temp_c.min(99);
         let clamped_lvl = level.min(ceiling);
         if self.points.is_empty() {
@@ -252,46 +326,118 @@ impl CurveEditorState {
                 cpu_level: if pen_is_gpu { 0 } else { clamped_lvl },
                 gpu_level: if pen_is_gpu { clamped_lvl } else { 0 },
             });
+            self.dragging_idx = Some(0);
+            window.set_curve_dirty(true);
+            self.push_points_to_ui(window);
             return;
         }
 
-        if let Some((best_idx, _)) = self
-            .points
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, p)| p.temperature.abs_diff(clamped_temp))
-        {
-            let pt = &mut self.points[best_idx];
-            if pen_is_gpu {
-                pt.gpu_level = clamped_lvl;
-            } else {
-                pt.cpu_level = clamped_lvl;
+        let target_idx = match self.dragging_idx {
+            Some(idx) if idx < self.points.len() => idx,
+            _ => {
+                let idx = self
+                    .points
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, p)| p.temperature.abs_diff(clamped_temp))
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                self.dragging_idx = Some(idx);
+                idx
             }
+        };
+
+        let pt = &mut self.points[target_idx];
+        if pen_is_gpu {
+            pt.gpu_level = clamped_lvl;
+        } else {
+            pt.cpu_level = clamped_lvl;
+        }
+        window.set_curve_dirty(true);
+        self.update_single_point_in_ui(target_idx, window);
+    }
+
+    fn end_drag(&mut self) {
+        self.dragging_idx = None;
+    }
+
+    fn build_curve_item(&self, i: usize) -> CurvePointItem {
+        let len = self.points.len();
+        let p = &self.points[i];
+        let next_temp = if i + 1 < len {
+            i32::from(self.points[i + 1].temperature)
+        } else {
+            100
+        };
+        CurvePointItem {
+            temp: i32::from(p.temperature),
+            next_temp: next_temp.max(i32::from(p.temperature) + 1),
+            cpu: i32::from(p.cpu_level),
+            gpu: i32::from(p.gpu_level),
         }
     }
 
-    fn push_points_to_ui(&self, window: &MainWindow) {
-        let len = self.points.len();
-        let items: Vec<CurvePointItem> = self
-            .points
-            .iter()
-            .enumerate()
-            .map(|(i, p)| {
-                let next_temp = if i + 1 < len {
-                    i32::from(self.points[i + 1].temperature)
-                } else {
-                    100
-                };
-                CurvePointItem {
-                    temp: i32::from(p.temperature),
-                    next_temp: next_temp.max(i32::from(p.temperature) + 1),
-                    cpu: i32::from(p.cpu_level),
-                    gpu: i32::from(p.gpu_level),
-                }
-            })
-            .collect();
-        window.set_curve_points(ModelRc::new(VecModel::from(items)));
+    fn update_single_point_in_ui(&self, idx: usize, window: &MainWindow) {
+        if idx >= self.points.len() {
+            return;
+        }
+        let existing = window.get_curve_points();
+        if let Some(vec_model) = existing.as_any().downcast_ref::<VecModel<CurvePointItem>>()
+            && vec_model.row_count() == self.points.len()
+        {
+            vec_model.set_row_data(idx, self.build_curve_item(idx));
+            return;
+        }
+        self.push_points_to_ui(window);
     }
+
+    fn push_points_to_ui(&self, window: &MainWindow) {
+        let items: Vec<CurvePointItem> = (0..self.points.len())
+            .map(|i| self.build_curve_item(i))
+            .collect();
+        update_vec_model(&window.get_curve_points(), items, |m| {
+            window.set_curve_points(m);
+        });
+    }
+}
+
+fn update_vec_model<T: Clone + PartialEq + 'static>(
+    existing: &ModelRc<T>,
+    items: Vec<T>,
+    set_model: impl FnOnce(ModelRc<T>),
+) {
+    if let Some(vec_model) = existing.as_any().downcast_ref::<VecModel<T>>()
+        && vec_model.row_count() == items.len()
+    {
+        for (i, item) in items.into_iter().enumerate() {
+            if vec_model.row_data(i).as_ref() != Some(&item) {
+                vec_model.set_row_data(i, item);
+            }
+        }
+        return;
+    }
+    set_model(ModelRc::new(VecModel::from(items)));
+}
+
+fn sync_string_list_model(
+    existing: &ModelRc<SharedString>,
+    names: &[String],
+    set_model: impl FnOnce(ModelRc<SharedString>),
+) {
+    if existing.row_count() == names.len()
+        && (0..names.len()).all(|i| {
+            existing
+                .row_data(i)
+                .is_some_and(|s| s.as_str() == names[i])
+        })
+    {
+        return;
+    }
+    let items: Vec<SharedString> = names
+        .iter()
+        .map(|n| SharedString::from(n.as_str()))
+        .collect();
+    set_model(ModelRc::new(VecModel::from(items)));
 }
 
 fn cached_main_hwnd() -> Option<HWND> {
@@ -333,7 +479,9 @@ fn show_main_window(window: &MainWindow, tx: &Sender<ActorCommand>) {
     if let Some(hwnd) = cached_main_hwnd() {
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
             let _ = SetForegroundWindow(hwnd);
         }
     }
@@ -344,12 +492,16 @@ fn hide_main_window(window: &MainWindow, tx: &Sender<ActorCommand>) {
     let _ = window.hide();
     WINDOW_VISIBLE.with(|v| *v.borrow_mut() = false);
     notify_visibility(tx, false, window.get_active_tab());
-    trim_working_set();
 }
 
 fn toggle_main_window(window: &MainWindow, tx: &Sender<ActorCommand>) {
+    let hwnd = cached_main_hwnd();
+    if hwnd.is_some_and(|h| unsafe { IsIconic(h).as_bool() }) {
+        show_main_window(window, tx);
+        return;
+    }
     let visible = WINDOW_VISIBLE.with(|v| *v.borrow())
-        || cached_main_hwnd().is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() });
+        || hwnd.is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() });
     if visible {
         hide_main_window(window, tx);
     } else {
@@ -631,6 +783,97 @@ fn sync_rgb_sliders_for_selected_zone(w: &MainWindow, snap: &MonitorSnapshot) {
     w.set_rgb_slider_b(i32::from(c.blue));
 }
 
+fn prepopulate_window_from_config(
+    w: &MainWindow,
+    is_admin: bool,
+    cfg: &AppConfig,
+    curve_state: &RefCell<CurveEditorState>,
+) {
+    let use_f = cfg.temperature_use_fahrenheit;
+    w.set_is_admin(is_admin);
+    w.set_status_message("Connecting hardware...".into());
+    w.set_active_guards_summary(build_active_guards_summary(cfg).into());
+
+    let prog_names: Vec<String> = cfg.fan_programs.keys().cloned().collect();
+    sync_string_list_model(&w.get_fan_program_names(), &prog_names, |m| {
+        w.set_fan_program_names(m);
+    });
+    let preset_names: Vec<String> = cfg.color_presets.keys().cloned().collect();
+    sync_string_list_model(&w.get_color_preset_names(), &preset_names, |m| {
+        w.set_color_preset_names(m);
+    });
+    curve_state.borrow_mut().init_from_config(cfg, w);
+
+    w.set_use_fahrenheit(use_f);
+    w.set_temp_unit(if use_f { "°F" } else { "°C" }.into());
+    w.set_stay_on_top(cfg.gui_stay_on_top);
+    w.set_icon_dyn(cfg.gui_dynamic_icon);
+    w.set_icon_dyn_bg(cfg.gui_dynamic_icon_has_background);
+    w.set_auto_config(cfg.auto_config);
+    w.set_close_window_exit(cfg.gui_close_window_exit);
+    w.set_battery_glitch_guard(cfg.battery_glitch_guard);
+    w.set_battery_glitch_drop_pct(format!("{}", cfg.battery_glitch_drop_percent).into());
+    w.set_battery_glitch_hold_ms(format!("{}", cfg.battery_glitch_hold_ms).into());
+    w.set_ac_flicker_guard(cfg.ac_flicker_guard);
+    w.set_ac_flicker_hold_ms(format!("{}", cfg.ac_flicker_hold_ms).into());
+    w.set_thermal_panic_enabled(cfg.thermal_panic_enabled);
+    w.set_thermal_panic_temp(format!("{}", cfg.thermal_panic_temperature).into());
+    w.set_thermal_panic_hyst(format!("{}", cfg.thermal_panic_hysteresis).into());
+    w.set_bios_heartbeat_pause_on_battery(cfg.bios_heartbeat_pause_on_battery);
+    w.set_display_off_keep_awake(cfg.display_off_keep_awake);
+    w.set_fan_data_pipe_server(cfg.fan_data_pipe_server);
+    w.set_fan_shared_temp(cfg.fan_program_shared_temperature);
+    w.set_fan_program_default(cfg.fan_program_default.clone().into());
+    w.set_fan_program_default_alt(cfg.fan_program_default_alt.clone().into());
+    w.set_preset_refresh_high(i32::from(cfg.preset_refresh_rate_high));
+    w.set_preset_refresh_low(i32::from(cfg.preset_refresh_rate_low));
+    w.set_preset_refresh_high_str(format!("{}", cfg.preset_refresh_rate_high).into());
+    w.set_preset_refresh_low_str(format!("{}", cfg.preset_refresh_rate_low).into());
+    w.set_gpu_power(cfg.gpu_power_default.clone().into());
+    w.set_key_toggle_color_preset(cfg.key_toggle_color_preset);
+    w.set_key_toggle_color_preset_silent(cfg.key_toggle_color_preset_silent);
+    w.set_key_toggle_fan_program(cfg.key_toggle_fan_program);
+    w.set_key_toggle_fan_program_cycle_all(cfg.key_toggle_fan_program_cycle_all);
+    w.set_key_toggle_fan_program_show_gui_first(cfg.key_toggle_fan_program_show_gui_first);
+    w.set_key_toggle_fan_program_silent(cfg.key_toggle_fan_program_silent);
+    w.set_key_custom_action_enabled(cfg.key_custom_action.enabled);
+    w.set_key_custom_action_exec_cmd(cfg.key_custom_action.exec_cmd.clone().into());
+    w.set_key_custom_action_exec_args(cfg.key_custom_action.exec_args.clone().into());
+    w.set_key_custom_action_minimized(cfg.key_custom_action.minimized);
+
+    if let Some(default_spec) = cfg.color_presets.get("DefaultApp")
+        && let Some(zones) = parse_color_preset(default_spec)
+    {
+        w.set_zone0_color(to_slint_color(zones[0]));
+        w.set_zone1_color(to_slint_color(zones[1]));
+        w.set_zone2_color(to_slint_color(zones[2]));
+        w.set_zone3_color(to_slint_color(zones[3]));
+        let idx = (w.get_selected_rgb_zone().clamp(0, 3)) as usize;
+        w.set_rgb_slider_r(i32::from(zones[idx].red));
+        w.set_rgb_slider_g(i32::from(zones[idx].green));
+        w.set_rgb_slider_b(i32::from(zones[idx].blue));
+        w.set_hex_input(default_spec.trim().into());
+    }
+}
+
+fn should_accept_pending<T: PartialEq>(
+    pending: &RefCell<Option<(T, Instant)>>,
+    incoming: &T,
+) -> bool {
+    let mut guard = pending.borrow_mut();
+    match &*guard {
+        None => true,
+        Some((expected, at)) => {
+            if expected == incoming || at.elapsed() > Duration::from_secs(2) {
+                *guard = None;
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
 fn apply_snapshot_to_ui(
     w: &MainWindow,
     snap: &MonitorSnapshot,
@@ -708,21 +951,22 @@ fn apply_snapshot_to_ui(
             }
         })
         .collect();
-    w.set_sensors(ModelRc::new(VecModel::from(sensor_items)));
+    update_vec_model(&w.get_sensors(), sensor_items, |m| w.set_sensors(m));
 
-    // Fan status (sync manual_fan_percent + manual_override_active cleanly!)
+    // Fan status (sync manual_fan_percent + manual_override_active cleanly with drag/pending guards!)
     w.set_current_fan_mode(snap.fan_mode.clone().into());
     w.set_is_fan_max(snap.is_fan_max);
     w.set_is_fan_off(snap.is_fan_off);
     w.set_manual_override_active(snap.manual_override_active);
-    w.set_manual_fan_percent(i32::from(snap.manual_fan_percent));
+    let can_sync_manual_fan = !w.get_manual_fan_dragging()
+        && PENDING_MANUAL_FAN.with(|p| should_accept_pending(p, &snap.manual_fan_percent));
+    if can_sync_manual_fan {
+        w.set_manual_fan_percent(i32::from(snap.manual_fan_percent));
+    }
     w.set_active_fan_program(snap.active_fan_program.clone().unwrap_or_default().into());
-    let prog_names: Vec<SharedString> = snap
-        .fan_program_names
-        .iter()
-        .map(|n| SharedString::from(n.as_str()))
-        .collect();
-    w.set_fan_program_names(ModelRc::new(VecModel::from(prog_names)));
+    sync_string_list_model(&w.get_fan_program_names(), &snap.fan_program_names, |m| {
+        w.set_fan_program_names(m);
+    });
     w.set_fan_level_cpu(i32::from(snap.fan_levels.0));
     w.set_fan_level_gpu(i32::from(snap.fan_levels.1));
     w.set_fan_writable_ceiling(i32::from(snap.fan_writable_ceiling));
@@ -755,11 +999,19 @@ fn apply_snapshot_to_ui(
             .into(),
     );
 
-    // Lighting (HP Zone 0=Right, 1=Mid, 2=Left, 3=WASD) + brightness/anim sync
+    // Lighting (HP Zone 0=Right, 1=Mid, 2=Left, 3=WASD) + brightness/anim/hex/drag guards
     w.set_backlight_enabled(snap.backlight_enabled);
-    w.set_backlight_brightness(i32::from(snap.backlight_brightness));
+    let can_sync_brightness = !w.get_brightness_slider_dragging()
+        && PENDING_BRIGHTNESS.with(|p| should_accept_pending(p, &snap.backlight_brightness));
+    if can_sync_brightness {
+        w.set_backlight_brightness(i32::from(snap.backlight_brightness));
+    }
     w.set_anim_mode(i32::from(snap.kbd_anim_mode));
-    w.set_anim_speed(i32::from(snap.kbd_anim_speed));
+    let can_sync_anim_speed = !w.get_anim_slider_dragging()
+        && PENDING_ANIM_SPEED.with(|p| should_accept_pending(p, &snap.kbd_anim_speed));
+    if can_sync_anim_speed {
+        w.set_anim_speed(i32::from(snap.kbd_anim_speed));
+    }
     w.set_kbd_color_supported(snap.kbd_color_supported);
     w.set_kbd_backlight_supported(snap.kbd_backlight_supported);
     w.set_kbd_unsupported_reason(
@@ -773,22 +1025,39 @@ fn apply_snapshot_to_ui(
     w.set_zone2_color(to_slint_color(snap.color_table.zones[2]));
     w.set_zone3_color(to_slint_color(snap.color_table.zones[3]));
     let live_hex = format_color_table_hex(&snap.color_table);
+    let rgb_pending = PENDING_RGB.with(|cell| {
+        let mut g = cell.borrow_mut();
+        if let Some(at) = *g {
+            if at.elapsed() > Duration::from_secs(2) {
+                *g = None;
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        }
+    });
     LAST_HEX_SYNCED.with(|cell| {
         let mut prev = cell.borrow_mut();
         if *prev != live_hex {
-            *prev = live_hex.clone();
+            if !w.get_hex_dirty() {
+                *prev = live_hex.clone();
+                w.set_hex_input(live_hex.into());
+            }
+            if !w.get_rgb_slider_dragging() {
+                PENDING_RGB.with(|p| *p.borrow_mut() = None);
+                sync_rgb_sliders_for_selected_zone(w, snap);
+            }
+        } else if !rgb_pending && !w.get_rgb_slider_dragging() && w.get_hex_input().is_empty() && !w.get_hex_dirty() {
             w.set_hex_input(live_hex.into());
-            sync_rgb_sliders_for_selected_zone(w, snap);
         }
     });
-    let presets: Vec<SharedString> = snap
-        .color_preset_names
-        .iter()
-        .map(|n| SharedString::from(n.as_str()))
-        .collect();
-    w.set_color_preset_names(ModelRc::new(VecModel::from(presets)));
+    sync_string_list_model(&w.get_color_preset_names(), &snap.color_preset_names, |m| {
+        w.set_color_preset_names(m);
+    });
 
-    // EC 16x16 hex grid — ONLY rebuild 256-cell VecModel when EC tab is active & dump changed!
+    // EC 16x16 hex grid — ONLY update in-place when EC tab is active & dump changed!
     let on_ec_tab = WINDOW_VISIBLE.with(|v| *v.borrow()) && w.get_active_tab() == 4;
     if on_ec_tab {
         let should_rebuild_ec = LAST_EC_DUMP_SEQ.with(|seq| {
@@ -808,7 +1077,7 @@ fn apply_snapshot_to_ui(
                     changed: snap.ec_diff[i],
                 })
                 .collect();
-            w.set_ec_bytes(ModelRc::new(VecModel::from(ec_cells)));
+            update_vec_model(&w.get_ec_bytes(), ec_cells, |m| w.set_ec_bytes(m));
         }
 
         let newest_ts = snap.ec_trace.last().map(|e| e.timestamp_ms).unwrap_or(0) as i64;
@@ -826,7 +1095,9 @@ fn apply_snapshot_to_ui(
                 val: format!("0x{:02X}", e.value).into(),
             })
             .collect();
-        w.set_ec_trace_rows(ModelRc::new(VecModel::from(trace_rows)));
+        update_vec_model(&w.get_ec_trace_rows(), trace_rows, |m| {
+            w.set_ec_trace_rows(m);
+        });
     }
     if let Some((reg, val)) = snap.ec_last_read {
         w.set_ec_last_read_str(format!("0x{:02X} = 0x{:02X} ({})", reg, val, val).into());
@@ -844,8 +1115,10 @@ fn apply_snapshot_to_ui(
         }
     });
     if should_sync_fields {
-        w.set_pl1_limit(i32::from(snap.pl1_limit));
-        w.set_pl4_limit(i32::from(snap.pl4_limit));
+        if !w.get_pl_slider_dragging() {
+            w.set_pl1_limit(i32::from(snap.pl1_limit));
+            w.set_pl4_limit(i32::from(snap.pl4_limit));
+        }
         w.set_battery_glitch_drop_pct(format!("{}", snap.config.battery_glitch_drop_percent).into());
         w.set_battery_glitch_hold_ms(format!("{}", snap.config.battery_glitch_hold_ms).into());
         w.set_ac_flicker_hold_ms(format!("{}", snap.config.ac_flicker_hold_ms).into());
@@ -1074,10 +1347,15 @@ fn main() -> anyhow::Result<()> {
     let main_window = MainWindow::new()?;
     help_model::init_help_view(&main_window);
     let initial_cfg = AppConfig::load_or_default();
+    let initial_is_admin = is_process_elevated();
 
     thread_local! {
         static CURVE_STATE: Rc<RefCell<CurveEditorState>> = Rc::new(RefCell::new(CurveEditorState::default()));
     }
+
+    CURVE_STATE.with(|cs| {
+        prepopulate_window_from_config(&main_window, initial_is_admin, &initial_cfg, cs);
+    });
 
     let actor_tx_holder: Arc<OnceLock<Sender<ActorCommand>>> = Arc::new(OnceLock::new());
 
@@ -1310,7 +1588,7 @@ fn main() -> anyhow::Result<()> {
         TRAY_HANDLE.with(|cell| *cell.borrow_mut() = Some(tray));
     }
 
-    // Native OS close button -> minimize to tray + trim RAM unless `gui_close_window_exit` is enabled
+    // Native OS close button -> minimize to tray unless `gui_close_window_exit` is enabled
     {
         let weak = main_window.as_weak();
         let tx = actor_tx.clone();
@@ -1321,7 +1599,6 @@ fn main() -> anyhow::Result<()> {
                 } else {
                     WINDOW_VISIBLE.with(|v| *v.borrow_mut() = false);
                     notify_visibility(&tx, false, w.get_active_tab());
-                    trim_working_set();
                 }
             }
             CloseRequestResponse::HideWindow
@@ -1354,38 +1631,65 @@ fn main() -> anyhow::Result<()> {
 
     // Dashboard cooling callbacks
     {
+        let weak = main_window.as_weak();
         let tx = actor_tx.clone();
         main_window.on_set_fan_mode(move |mode| {
+            PENDING_MANUAL_FAN.with(|p| *p.borrow_mut() = None);
+            if let Some(w) = weak.upgrade() {
+                w.set_manual_fan_dragging(false);
+            }
             let _ = tx.send(ActorCommand::SetFanMode(mode.to_string()));
         });
     }
     {
+        let weak = main_window.as_weak();
         let tx = actor_tx.clone();
         main_window.on_toggle_fan_max(move || {
+            PENDING_MANUAL_FAN.with(|p| *p.borrow_mut() = None);
+            if let Some(w) = weak.upgrade() {
+                w.set_manual_fan_dragging(false);
+            }
             let _ = tx.send(ActorCommand::ToggleFanMax);
         });
     }
     {
+        let weak = main_window.as_weak();
         let tx = actor_tx.clone();
         main_window.on_toggle_fan_off(move || {
+            PENDING_MANUAL_FAN.with(|p| *p.borrow_mut() = None);
+            if let Some(w) = weak.upgrade() {
+                w.set_manual_fan_dragging(false);
+            }
             let _ = tx.send(ActorCommand::ToggleFanOff);
         });
     }
     {
         let tx = actor_tx.clone();
         main_window.on_set_manual_fan_percent(move |pct| {
-            let _ = tx.send(ActorCommand::SetManualFanPercent(pct.clamp(0, 100) as u8));
+            let clamped = pct.clamp(0, 100) as u8;
+            PENDING_MANUAL_FAN.with(|p| *p.borrow_mut() = Some((clamped, Instant::now())));
+            let _ = tx.send(ActorCommand::SetManualFanPercent(clamped));
         });
     }
     {
+        let weak = main_window.as_weak();
         let tx = actor_tx.clone();
         main_window.on_run_fan_program(move |name| {
+            PENDING_MANUAL_FAN.with(|p| *p.borrow_mut() = None);
+            if let Some(w) = weak.upgrade() {
+                w.set_manual_fan_dragging(false);
+            }
             let _ = tx.send(ActorCommand::RunFanProgram(name.to_string()));
         });
     }
     {
+        let weak = main_window.as_weak();
         let tx = actor_tx.clone();
         main_window.on_stop_fan_program(move || {
+            PENDING_MANUAL_FAN.with(|p| *p.borrow_mut() = None);
+            if let Some(w) = weak.upgrade() {
+                w.set_manual_fan_dragging(false);
+            }
             let _ = tx.send(ActorCommand::StopFanProgram);
         });
     }
@@ -1477,21 +1781,41 @@ fn main() -> anyhow::Result<()> {
     }
     {
         let weak = main_window.as_weak();
-        main_window.on_drag_curve_canvas(move |pen_is_gpu, temp, level| {
+        main_window.on_begin_curve_drag(move |pen_is_gpu, temp, level| {
             if let Some(w) = weak.upgrade() {
                 let ceiling = w.get_fan_writable_ceiling().clamp(0, 55) as u8;
                 CURVE_STATE.with(|cs| {
-                    let mut st = cs.borrow_mut();
-                    st.drag_canvas(
+                    cs.borrow_mut().begin_drag(
                         pen_is_gpu,
                         temp.clamp(0, 99) as u8,
                         level.clamp(0, i32::from(ceiling)) as u8,
                         ceiling,
+                        &w,
                     );
-                    w.set_curve_dirty(true);
-                    st.push_points_to_ui(&w);
                 });
             }
+        });
+    }
+    {
+        let weak = main_window.as_weak();
+        main_window.on_drag_curve_canvas(move |pen_is_gpu, temp, level| {
+            if let Some(w) = weak.upgrade() {
+                let ceiling = w.get_fan_writable_ceiling().clamp(0, 55) as u8;
+                CURVE_STATE.with(|cs| {
+                    cs.borrow_mut().drag_canvas(
+                        pen_is_gpu,
+                        temp.clamp(0, 99) as u8,
+                        level.clamp(0, i32::from(ceiling)) as u8,
+                        ceiling,
+                        &w,
+                    );
+                });
+            }
+        });
+    }
+    {
+        main_window.on_end_curve_drag(move || {
+            CURVE_STATE.with(|cs| cs.borrow_mut().end_drag());
         });
     }
     {
@@ -1699,6 +2023,7 @@ fn main() -> anyhow::Result<()> {
     {
         let tx = actor_tx.clone();
         main_window.on_set_zone_rgb(move |zone, r, g, b| {
+            PENDING_RGB.with(|p| *p.borrow_mut() = Some(Instant::now()));
             let _ = tx.send(ActorCommand::SetZoneColor {
                 zone: zone.clamp(0, 3) as usize,
                 color: RgbColor::new(
@@ -1712,6 +2037,7 @@ fn main() -> anyhow::Result<()> {
     {
         let tx = actor_tx.clone();
         main_window.on_set_all_zones_rgb(move |r, g, b| {
+            PENDING_RGB.with(|p| *p.borrow_mut() = Some(Instant::now()));
             let c = RgbColor::new(
                 r.clamp(0, 255) as u8,
                 g.clamp(0, 255) as u8,
@@ -1723,12 +2049,14 @@ fn main() -> anyhow::Result<()> {
     {
         let tx = actor_tx.clone();
         main_window.on_apply_hex_colors(move |hex| {
+            PENDING_RGB.with(|p| *p.borrow_mut() = Some(Instant::now()));
             let _ = tx.send(ActorCommand::ApplyHexColors(hex.to_string()));
         });
     }
     {
         let tx = actor_tx.clone();
         main_window.on_apply_color_preset(move |name| {
+            PENDING_RGB.with(|p| *p.borrow_mut() = Some(Instant::now()));
             let _ = tx.send(ActorCommand::ApplyColorPreset(name.to_string()));
         });
     }
@@ -1750,15 +2078,19 @@ fn main() -> anyhow::Result<()> {
     {
         let tx = actor_tx.clone();
         main_window.on_set_brightness(move |b| {
-            let _ = tx.send(ActorCommand::SetKeyboardBrightness(b.clamp(0, 100) as u8));
+            let val = b.clamp(0, 100) as u8;
+            PENDING_BRIGHTNESS.with(|p| *p.borrow_mut() = Some((val, Instant::now())));
+            let _ = tx.send(ActorCommand::SetKeyboardBrightness(val));
         });
     }
     {
         let tx = actor_tx.clone();
         main_window.on_set_animation(move |mode, speed| {
+            let spd = speed.clamp(0, 100) as u8;
+            PENDING_ANIM_SPEED.with(|p| *p.borrow_mut() = Some((spd, Instant::now())));
             let _ = tx.send(ActorCommand::SetKeyboardAnimation {
                 mode: mode.clamp(0, 255) as u8,
-                speed: speed.clamp(0, 100) as u8,
+                speed: spd,
             });
         });
     }
@@ -2096,6 +2428,23 @@ fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+    use slint::platform::{Platform, PlatformError, WindowAdapter};
+    use slint::PhysicalSize;
+
+    struct BinTestPlatform;
+    impl Platform for BinTestPlatform {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+            let sw = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+            sw.set_size(PhysicalSize::new(1100, 720));
+            Ok(sw)
+        }
+    }
+
+    fn create_test_window() -> MainWindow {
+        let _ = slint::platform::set_platform(Box::new(BinTestPlatform));
+        MainWindow::new().expect("Create headless MainWindow")
+    }
 
     #[test]
     fn test_parse_start_flags_supports_minimize_toggle_and_run_gui() {
@@ -2112,5 +2461,177 @@ mod tests {
             parse_start_flags(&["omenmon-gui.exe".into(), "--toggle".into()]),
             (false, true)
         );
+    }
+
+    #[test]
+    fn test_curve_drag_index_locking_and_in_place_vec_model_mutation() {
+        let w = create_test_window();
+        let mut st = CurveEditorState {
+            programs: vec![FanProgramConfig {
+                name: "Power".into(),
+                fan_mode: FanMode::Performance,
+                gpu_power: GpuPowerLevel::Maximum,
+                levels: vec![
+                    FanProgramLevelConfig { temperature: 0, cpu_level: 10, gpu_level: 10 },
+                    FanProgramLevelConfig { temperature: 45, cpu_level: 20, gpu_level: 20 },
+                    FanProgramLevelConfig { temperature: 75, cpu_level: 40, gpu_level: 40 },
+                    FanProgramLevelConfig { temperature: 85, cpu_level: 50, gpu_level: 50 },
+                ],
+            }],
+            ..Default::default()
+        };
+        st.select("Power", &w);
+
+        // Capture pointer to underlying VecModel<CurvePointItem>
+        let model_before = w.get_curve_points();
+        let ptr_before = model_before
+            .as_any()
+            .downcast_ref::<VecModel<CurvePointItem>>()
+            .expect("VecModel") as *const VecModel<CurvePointItem>;
+
+        // Down near 45°C (index 1) -> locks dragging_idx = Some(1)
+        st.begin_drag(false, 46, 33, 55, &w);
+        assert_eq!(st.dragging_idx, Some(1));
+        assert_eq!(st.points[1].cpu_level, 33);
+
+        // Move far right to 78°C (closer to index 2) -> MUST still update index 1, NOT jump to index 2!
+        st.drag_canvas(false, 78, 42, 55, &w);
+        assert_eq!(st.dragging_idx, Some(1));
+        assert_eq!(st.points[1].cpu_level, 42);
+        assert_eq!(st.points[2].cpu_level, 40);
+
+        // Underlying VecModel instance was mutated in place (same pointer!)
+        let model_after = w.get_curve_points();
+        let ptr_after = model_after
+            .as_any()
+            .downcast_ref::<VecModel<CurvePointItem>>()
+            .expect("VecModel") as *const VecModel<CurvePointItem>;
+        assert_eq!(ptr_before, ptr_after);
+        assert_eq!(model_after.row_data(1).unwrap().cpu, 42);
+
+        st.end_drag();
+        assert_eq!(st.dragging_idx, None);
+    }
+
+    #[test]
+    fn test_curve_sync_from_snapshot_refreshes_same_name_import_when_clean() {
+        let w = create_test_window();
+        let mut st = CurveEditorState::default();
+        let mut snap = MonitorSnapshot {
+            fan_programs: vec![FanProgramConfig {
+                name: "Power".into(),
+                fan_mode: FanMode::Performance,
+                gpu_power: GpuPowerLevel::Maximum,
+                levels: vec![
+                    FanProgramLevelConfig { temperature: 0, cpu_level: 12, gpu_level: 12 },
+                    FanProgramLevelConfig { temperature: 70, cpu_level: 40, gpu_level: 40 },
+                ],
+            }],
+            ..Default::default()
+        };
+        st.sync_from_snapshot(&snap, &w);
+        assert_eq!(st.points.len(), 2);
+        assert_eq!(st.points[1].cpu_level, 40);
+
+        // Simulate importing a profile with the SAME name ("Power") and new levels/mode while clean
+        snap.fan_programs = vec![FanProgramConfig {
+            name: "Power".into(),
+            fan_mode: FanMode::Cool,
+            gpu_power: GpuPowerLevel::Minimum,
+            levels: vec![
+                FanProgramLevelConfig { temperature: 0, cpu_level: 5, gpu_level: 5 },
+                FanProgramLevelConfig { temperature: 60, cpu_level: 25, gpu_level: 25 },
+                FanProgramLevelConfig { temperature: 80, cpu_level: 50, gpu_level: 50 },
+            ],
+        }];
+        w.set_curve_dirty(false);
+        st.sync_from_snapshot(&snap, &w);
+        assert_eq!(st.points.len(), 3);
+        assert_eq!(st.points[1].cpu_level, 25);
+        assert_eq!(w.get_editing_fan_mode().as_str(), "Cool");
+        assert_eq!(w.get_editing_gpu_power().as_str(), "Minimum");
+
+        // When curve_dirty == true, snapshot sync must NOT clobber unsaved user edits
+        w.set_curve_dirty(true);
+        snap.fan_programs[0].levels[1].cpu_level = 99;
+        st.sync_from_snapshot(&snap, &w);
+        assert_eq!(st.points[1].cpu_level, 25);
+    }
+
+    #[test]
+    fn test_in_place_vec_model_and_string_list_stability_and_prepopulate() {
+        let w = create_test_window();
+        let cfg = AppConfig {
+            temperature_use_fahrenheit: true,
+            gui_stay_on_top: true,
+            thermal_panic_enabled: true,
+            auto_config: true,
+            ..Default::default()
+        };
+
+        let cs = RefCell::new(CurveEditorState::default());
+        prepopulate_window_from_config(&w, true, &cfg, &cs);
+        assert!(w.get_is_admin());
+        assert_eq!(w.get_status_message().as_str(), "Connecting hardware...");
+        assert!(w.get_use_fahrenheit());
+        assert_eq!(w.get_temp_unit().as_str(), "°F");
+        assert!(w.get_stay_on_top());
+        assert!(w.get_thermal_panic_enabled());
+        assert!(w.get_auto_config());
+        assert!(w.get_fan_program_names().row_count() > 0);
+        assert!(w.get_color_preset_names().row_count() > 0);
+        assert!(w.get_curve_points().row_count() > 0);
+
+        // sync_string_list_model keeps identical model instance when strings unchanged
+        let prog_names: Vec<String> = cfg.fan_programs.keys().cloned().collect();
+        let prog_rc_before = w.get_fan_program_names();
+        let prog_ptr_before = prog_rc_before
+            .as_any()
+            .downcast_ref::<VecModel<SharedString>>()
+            .unwrap() as *const VecModel<SharedString>;
+        sync_string_list_model(&w.get_fan_program_names(), &prog_names, |m| {
+            w.set_fan_program_names(m);
+        });
+        let prog_rc_after = w.get_fan_program_names();
+        let prog_ptr_after = prog_rc_after
+            .as_any()
+            .downcast_ref::<VecModel<SharedString>>()
+            .unwrap() as *const VecModel<SharedString>;
+        assert_eq!(prog_ptr_before, prog_ptr_after);
+
+        // update_vec_model mutates SensorItem in place without rebuilding VecModel
+        let s1 = vec![SensorItem {
+            name: "CPUT".into(),
+            friendly_name: "CPU".into(),
+            source: "EC".into(),
+            reg_hex: "0x57".into(),
+            temp_str: "50°C".into(),
+            use_flag: true,
+            hot: false,
+        }];
+        update_vec_model(&w.get_sensors(), s1, |m| w.set_sensors(m));
+        let sensor_rc_before = w.get_sensors();
+        let sensor_ptr_before = sensor_rc_before
+            .as_any()
+            .downcast_ref::<VecModel<SensorItem>>()
+            .unwrap() as *const VecModel<SensorItem>;
+
+        let s2 = vec![SensorItem {
+            name: "CPUT".into(),
+            friendly_name: "CPU".into(),
+            source: "EC".into(),
+            reg_hex: "0x57".into(),
+            temp_str: "64°C".into(),
+            use_flag: true,
+            hot: false,
+        }];
+        update_vec_model(&w.get_sensors(), s2, |m| w.set_sensors(m));
+        let sensor_rc_after = w.get_sensors();
+        let sensor_ptr_after = sensor_rc_after
+            .as_any()
+            .downcast_ref::<VecModel<SensorItem>>()
+            .unwrap() as *const VecModel<SensorItem>;
+        assert_eq!(sensor_ptr_before, sensor_ptr_after);
+        assert_eq!(sensor_rc_after.row_data(0).unwrap().temp_str.as_str(), "64°C");
     }
 }

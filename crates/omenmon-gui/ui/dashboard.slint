@@ -1,4 +1,4 @@
-import { Slider } from "std-widgets.slint";
+import { Slider, ScrollView } from "std-widgets.slint";
 import { Card, StatCard, ModeButton, ActionChip, PillBadge, SensorItem } from "common.slint";
 
 export component DashboardView inherits VerticalLayout {
@@ -32,9 +32,21 @@ export component DashboardView inherits VerticalLayout {
     in property <string> active-fan-program: "";
     in property <[string]> fan-program-names;
     in-out property <int> manual-fan-percent: 0;
+    in-out property <bool> manual-fan-dragging: false;
+    in-out property <float> manual-fan-slider-val: 0;
     in property <int> fan-level-cpu: 0;
     in property <int> fan-level-gpu: 0;
     in property <int> fan-writable-ceiling: 55;
+
+    init => {
+        root.manual-fan-slider-val = root.manual-fan-percent;
+    }
+
+    changed manual-fan-percent => {
+        if Math.round(root.manual-fan-slider-val) != root.manual-fan-percent {
+            root.manual-fan-slider-val = root.manual-fan-percent;
+        }
+    }
 
     callback set-fan-mode(string);
     callback toggle-fan-max();
@@ -225,53 +237,69 @@ export component DashboardView inherits VerticalLayout {
             // Tier 2: Custom Fan Programs + Quick Emergency Overrides
             HorizontalLayout {
                 spacing: 8px;
-                alignment: space-between;
 
                 HorizontalLayout {
                     spacing: 6px;
-                    alignment: start;
-                    Text {
-                        text: "Fan Curves:";
-                        color: #9ca3af;
-                        font-size: 12px;
-                        vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        Text {
+                            text: "Fan Curves:";
+                            color: #9ca3af;
+                            font-size: 12px;
+                        }
                     }
-                    for pname in root.fan-program-names : ActionChip {
-                        text: pname;
-                        active: root.active-fan-program == pname;
-                        clicked => { root.run-fan-program(pname); }
-                    }
-                    if root.active-fan-program != "" : ActionChip {
-                        text: "Stop";
-                        clicked => { root.stop-fan-program(); }
-                    }
-                }
-
-                HorizontalLayout {
-                    spacing: 6px;
-                    alignment: end;
-                    ActionChip {
-                        text: root.has-max-fan-freeze ? "Max Fan (Safe 98%)" : "Max Fan (100%)";
-                        active: root.is-fan-max;
-                        active-accent: #ef4444;
-                        clicked => {
-                            if root.has-max-fan-freeze && !root.is-fan-max {
-                                root.request-fan-max-confirm();
-                            } else {
-                                root.toggle-fan-max();
+                    ScrollView {
+                        height: 36px;
+                        min-width: 100px;
+                        horizontal-stretch: 1;
+                        HorizontalLayout {
+                            height: 28px;
+                            spacing: 6px;
+                            alignment: start;
+                            for pname in root.fan-program-names : ActionChip {
+                                text: pname;
+                                active: root.active-fan-program == pname;
+                                clicked => { root.run-fan-program(pname); }
+                            }
+                            if root.active-fan-program != "" : ActionChip {
+                                text: "Stop";
+                                clicked => { root.stop-fan-program(); }
                             }
                         }
                     }
-                    ActionChip {
-                        text: "Fan Off (0 RPM)";
-                        active: root.is-fan-off;
-                        active-accent: #8804ff;
-                        clicked => { root.toggle-fan-off(); }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: end;
+                        ActionChip {
+                            text: root.has-max-fan-freeze ? "Max Fan (Safe 98%)" : "Max Fan (100%)";
+                            active: root.is-fan-max;
+                            active-accent: #ef4444;
+                            clicked => {
+                                if root.has-max-fan-freeze && !root.is-fan-max {
+                                    root.request-fan-max-confirm();
+                                } else {
+                                    root.toggle-fan-max();
+                                }
+                            }
+                        }
+                        ActionChip {
+                            text: "Fan Off (0 RPM)";
+                            active: root.is-fan-off;
+                            active-accent: #8804ff;
+                            clicked => { root.toggle-fan-off(); }
+                        }
                     }
                 }
             }
 
-            // Tier 3: Manual Fan Speed Slider (synced from snapshot + Apply chip for keyboard accessibility)
+            // Tier 3: Manual Fan Speed Slider (two-way synced from snapshot + drag guard + Apply chip)
             VerticalLayout {
                 spacing: 6px;
                 HorizontalLayout {
@@ -299,18 +327,23 @@ export component DashboardView inherits VerticalLayout {
                         ActionChip {
                             text: "Apply";
                             active: root.manual-override-active;
-                            clicked => { root.set-manual-fan-percent(root.manual-fan-percent); }
+                            clicked => {
+                                root.manual-fan-dragging = false;
+                                root.set-manual-fan-percent(root.manual-fan-percent);
+                            }
                         }
                     }
                 }
                 Slider {
                     minimum: 0;
                     maximum: 100;
-                    value: root.manual-fan-percent;
+                    value <=> root.manual-fan-slider-val;
                     changed(val) => {
+                        root.manual-fan-dragging = true;
                         root.manual-fan-percent = Math.round(val);
                     }
                     released(val) => {
+                        root.manual-fan-dragging = false;
                         root.manual-fan-percent = Math.round(val);
                         root.set-manual-fan-percent(Math.round(val));
                     }

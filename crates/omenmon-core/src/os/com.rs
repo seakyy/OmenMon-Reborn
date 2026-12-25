@@ -5,13 +5,44 @@
 //! and applies `CoSetProxyBlanket` consistently across `IWbemServices` and `IEnumWbemClassObject`.
 
 use std::marker::PhantomData;
+use std::sync::Once;
 use windows::core::{IUnknown, Interface, HRESULT};
-use windows::Win32::Foundation::{S_FALSE, S_OK};
+use windows::Win32::Foundation::{E_POINTER, RPC_E_CHANGED_MODE, RPC_E_TOO_LATE, S_FALSE, S_OK};
 use windows::Win32::System::Com::{
-    CoInitializeEx, CoSetProxyBlanket, CoUninitialize, COINIT_MULTITHREADED,
-    EOLE_AUTHENTICATION_CAPABILITIES, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
+    CoInitializeEx, CoInitializeSecurity, CoSetProxyBlanket, CoUninitialize, COINIT_MULTITHREADED,
+    EOAC_NONE, EOLE_AUTHENTICATION_CAPABILITIES, RPC_C_AUTHN_LEVEL_CALL,
+    RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_IMP_LEVEL_IMPERSONATE,
 };
 use windows::Win32::System::Rpc::{RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE};
+
+static COM_SECURITY_INIT: Once = Once::new();
+
+/// Ensures process-wide COM security defaults are initialized once.
+///
+/// Ignores `RPC_E_TOO_LATE` when COM security has already been configured by the
+/// host process (for example, Slint/UI initialization).
+pub(crate) fn ensure_com_security() {
+    COM_SECURITY_INIT.call_once(|| {
+        let res = unsafe {
+            CoInitializeSecurity(
+                None,
+                -1,
+                None,
+                None,
+                RPC_C_AUTHN_LEVEL_DEFAULT,
+                RPC_C_IMP_LEVEL_IMPERSONATE,
+                None,
+                EOAC_NONE,
+                None,
+            )
+        };
+        if let Err(err) = res
+            && err.code() != RPC_E_TOO_LATE
+        {
+            tracing::warn!("CoInitializeSecurity failed: {}", err);
+        }
+    });
+}
 
 /// RAII guard for per-thread COM MTA initialization.
 ///
@@ -33,6 +64,9 @@ impl ComInitGuard {
     pub(crate) fn init_mta() -> Self {
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         let should_uninit = hr == S_OK || hr == S_FALSE;
+        if should_uninit || hr == RPC_E_CHANGED_MODE {
+            ensure_com_security();
+        }
         Self {
             hr,
             should_uninit,
@@ -68,12 +102,15 @@ pub(crate) fn ensure_thread_com_mta() {
 }
 
 /// Applies the standard WMI security proxy blanket (`RPC_C_AUTHN_WINNT`, `CALL`,
-/// `IMPERSONATE`) to any WMI proxy interface (`IWbemServices`, `IEnumWbemClassObject`, etc.).
+/// `IMPERSONATE`) directly to the given WMI proxy interface (`IWbemServices`,
+/// `IEnumWbemClassObject`, etc.) without `QueryInterface(IID_IUnknown)`.
 pub(crate) unsafe fn set_wmi_proxy_blanket<I: Interface>(proxy: &I) -> windows::core::Result<()> {
-    let unknown: IUnknown = proxy.cast()?;
+    let raw = proxy.as_raw();
+    let unknown = unsafe { IUnknown::from_raw_borrowed(&raw) }
+        .ok_or_else(|| windows::core::Error::from(E_POINTER))?;
     unsafe {
         CoSetProxyBlanket(
-            &unknown,
+            unknown,
             RPC_C_AUTHN_WINNT,
             RPC_C_AUTHZ_NONE,
             None,
@@ -101,6 +138,7 @@ mod tests {
             drop(g1);
             ensure_thread_com_mta();
             ensure_thread_com_mta();
+            ensure_com_security();
         });
         handle.join().expect("COM worker thread must not panic");
     }

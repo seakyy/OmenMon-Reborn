@@ -1,0 +1,89 @@
+#
+#  //\\   OmenMon: Hardware Monitoring & Control Utility
+# //  \\  Copyright © 2023-2026 Piotr Szczepański & seakyy * License: GPL3
+#     //  https://omenmon.github.io/
+#
+# OmenMon Continuous Integration (CI) Workflow
+# Rust v2.0.0 Workspace: Build, Clippy, Test & Release Artifact Upload
+
+name: "OmenMon CI"
+run-name: "CI Build & Test #${{ github.run_number }} (${{ github.ref_name }})"
+
+on:
+  push:
+    branches:
+      - master
+      - main
+      - 'release/*'
+      - 'v2.0.0*'
+  pull_request:
+    branches:
+      - master
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ci-build-and-test:
+    name: "Build, Lint, Test & Package (Windows x64)"
+    runs-on: windows-2022
+
+    steps:
+      - name: "Checkout code"
+        uses: actions/checkout@v4
+
+      - name: "Set up Rust stable toolchain"
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: "Restore Cargo cache"
+        uses: Swatinem/rust-cache@v2
+
+      - name: "Verify Embedded EC Driver Resource"
+        shell: powershell
+        run: |
+          if (-not (Test-Path "Resources\LpcACPIEC.bin")) {
+            throw "Resources\LpcACPIEC.bin missing!"
+          }
+
+      - name: "Build CLI Crate (Debug, Locked)"
+        shell: powershell
+        run: cargo build --locked -p omenmon-cli
+
+      - name: "Run Clippy Lints (Workspace, All Targets)"
+        shell: powershell
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: "Run Workspace Test Suite"
+        shell: powershell
+        run: cargo test --workspace --locked --no-fail-fast
+
+      - name: "Build Release Binaries (Workspace, Locked)"
+        shell: powershell
+        run: cargo build --release --locked --workspace
+
+      - name: "Verify Release Build Outputs"
+        shell: powershell
+        run: |
+          if (-not (Test-Path "target\release\omenmon.exe")) {
+            throw "target\release\omenmon.exe missing!"
+          }
+          if (-not (Test-Path "target\release\omenmon-gui.exe")) {
+            throw "target\release\omenmon-gui.exe missing!"
+          }
+          if (-not (Test-Path "OmenMon.xml")) {
+            throw "OmenMon.xml missing!"
+          }
+
+      - name: "Upload CI Artifacts"
+        uses: actions/upload-artifact@v4
+        with:
+          name: OmenMon-CI-Binaries
+          path: |
+            target/release/omenmon.exe
+            target/release/omenmon-gui.exe
+            OmenMon.xml
+          if-no-files-found: error

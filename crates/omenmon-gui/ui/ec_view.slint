@@ -62,17 +62,22 @@ export component EcRegistersView inherits VerticalLayout {
             if root.ec-bytes.length == 256 : VerticalLayout {
                 spacing: 3px;
 
-                // Column headers
+                // Column headers (aligned 1:1 with the 16 EC byte cells below)
                 HorizontalLayout {
                     spacing: 3px;
-                    Text { text: "    "; font-family: "Consolas"; font-size: 10px; width: 34px; }
-                    for col in ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F"] : Text {
-                        text: "0" + col;
-                        color: #6b7280;
-                        font-family: "Consolas";
-                        font-size: 10px;
-                        font-weight: 700;
-                        horizontal-alignment: center;
+                    Text { text: "    "; font-family: "Consolas"; font-size: 10px; width: 34px; horizontal-stretch: 0; }
+                    for col in ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F"] : Rectangle {
+                        horizontal-stretch: 1;
+                        height: 16px;
+                        Text {
+                            text: "0" + col;
+                            color: #6b7280;
+                            font-family: "Consolas";
+                            font-size: 10px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
                     }
                 }
 
@@ -88,10 +93,12 @@ export component EcRegistersView inherits VerticalLayout {
                         font-family: "Consolas";
                         font-size: 10px;
                         width: 34px;
+                        horizontal-stretch: 0;
                         vertical-alignment: center;
                     }
                     for col in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] : Rectangle {
                         property <int> idx: row * 16 + col;
+                        horizontal-stretch: 1;
                         height: 19px;
                         border-radius: 3px;
                         background: root.ec-bytes[idx].changed ? #78350f : (cell-touch.has-hover ? #1f2842 : #0b0f1b);

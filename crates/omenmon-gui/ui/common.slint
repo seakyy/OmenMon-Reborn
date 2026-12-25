@@ -99,23 +99,25 @@ export component NavItem {
             spacing: 9px;
             alignment: start;
 
-            Rectangle {
-                width: 24px;
-                height: 22px;
-                border-radius: 5px;
-                background: root.active ? #03ef9b.transparentize(82%) : #181f36;
-                border-width: 1px;
-                border-color: root.active ? #03ef9b.transparentize(40%) : #262f4d;
-                y: (parent.height - self.height) / 2;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 24px;
+                    height: 22px;
+                    border-radius: 5px;
+                    background: root.active ? #03ef9b.transparentize(82%) : #181f36;
+                    border-width: 1px;
+                    border-color: root.active ? #03ef9b.transparentize(40%) : #262f4d;
 
-                Text {
-                    text: root.glyph;
-                    color: root.active ? #03ef9b : #8a90a8;
-                    font-family: "Consolas";
-                    font-size: 10px;
-                    font-weight: 700;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
+                    Text {
+                        text: root.glyph;
+                        color: root.active ? #03ef9b : #8a90a8;
+                        font-family: "Consolas";
+                        font-size: 10px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
                 }
             }
 
@@ -129,23 +131,25 @@ export component NavItem {
                 overflow: elide;
             }
 
-            if root.badge != "" : Rectangle {
-                height: 17px;
-                y: (parent.height - self.height) / 2;
-                border-radius: 4px;
-                background: #f59e0b.transparentize(84%);
-                border-width: 1px;
-                border-color: #f59e0b.transparentize(45%);
-                HorizontalLayout {
-                    padding-left: 5px;
-                    padding-right: 5px;
-                    Text {
-                        text: root.badge;
-                        color: #fbbf24;
-                        font-family: "Consolas";
-                        font-size: 8px;
-                        font-weight: 700;
-                        vertical-alignment: center;
+            if root.badge != "" : VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    height: 17px;
+                    border-radius: 4px;
+                    background: #f59e0b.transparentize(84%);
+                    border-width: 1px;
+                    border-color: #f59e0b.transparentize(45%);
+                    HorizontalLayout {
+                        padding-left: 5px;
+                        padding-right: 5px;
+                        Text {
+                            text: root.badge;
+                            color: #fbbf24;
+                            font-family: "Consolas";
+                            font-size: 8px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
                     }
                 }
             }
@@ -180,6 +184,7 @@ export component PillBadge inherits Rectangle {
             font-size: 10px;
             font-weight: 700;
             vertical-alignment: center;
+            overflow: elide;
         }
     }
 }
@@ -404,43 +409,46 @@ export component AuroraSwitch {
     in property <string> subtitle: "";
     in-out property <bool> checked: false;
     in property <bool> enabled: true;
+    in property <bool> stretch-label: true;
     callback toggled();
 
     HorizontalLayout {
         spacing: 10px;
         alignment: start;
 
-        Rectangle {
-            width: 36px;
-            height: 20px;
-            border-radius: 10px;
-            y: (parent.height - self.height) / 2;
-            opacity: root.enabled ? 1.0 : 0.42;
-            background: root.checked ? #03ef9b : #1a2238;
-            border-width: 1px;
-            border-color: root.checked ? #03ef9b : #334162;
-
+        VerticalLayout {
+            alignment: center;
             Rectangle {
-                x: root.checked ? 18px : 2px;
-                y: 2px;
-                width: 14px;
-                height: 14px;
-                border-radius: 7px;
-                background: root.checked ? #07090f : #94a3b8;
-            }
+                width: 36px;
+                height: 20px;
+                border-radius: 10px;
+                opacity: root.enabled ? 1.0 : 0.42;
+                background: root.checked ? #03ef9b : #1a2238;
+                border-width: 1px;
+                border-color: root.checked ? #03ef9b : #334162;
 
-            TouchArea {
-                enabled: root.enabled;
-                mouse-cursor: root.enabled ? pointer : default;
-                clicked => {
-                    root.checked = !root.checked;
-                    root.toggled();
+                Rectangle {
+                    x: root.checked ? 18px : 2px;
+                    y: 2px;
+                    width: 14px;
+                    height: 14px;
+                    border-radius: 7px;
+                    background: root.checked ? #07090f : #94a3b8;
+                }
+
+                TouchArea {
+                    enabled: root.enabled;
+                    mouse-cursor: root.enabled ? pointer : default;
+                    clicked => {
+                        root.checked = !root.checked;
+                        root.toggled();
+                    }
                 }
             }
         }
 
         if root.text != "" : Rectangle {
-            horizontal-stretch: 1;
+            horizontal-stretch: root.stretch-label ? 1 : 0;
             TouchArea {
                 enabled: root.enabled;
                 mouse-cursor: root.enabled ? pointer : default;
@@ -457,7 +465,7 @@ export component AuroraSwitch {
                     color: root.enabled ? #e2e8f0 : #64748b;
                     font-size: 12px;
                     font-weight: 500;
-                    wrap: word-wrap;
+                    wrap: root.stretch-label ? word-wrap : no-wrap;
                 }
                 if root.subtitle != "" : Text {
                     text: root.subtitle;
@@ -480,31 +488,33 @@ export component AuroraCheckBox {
         spacing: 8px;
         alignment: start;
 
-        Rectangle {
-            width: 18px;
-            height: 18px;
-            border-radius: 4px;
-            y: (parent.height - self.height) / 2;
-            opacity: root.enabled ? 1.0 : 0.42;
-            background: root.checked ? #03ef9b : #0c1020;
-            border-width: 1px;
-            border-color: root.checked ? #03ef9b : #3b4a6e;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 18px;
+                height: 18px;
+                border-radius: 4px;
+                opacity: root.enabled ? 1.0 : 0.42;
+                background: root.checked ? #03ef9b : #0c1020;
+                border-width: 1px;
+                border-color: root.checked ? #03ef9b : #3b4a6e;
 
-            if root.checked : Rectangle {
-                x: 4px;
-                y: 4px;
-                width: 8px;
-                height: 8px;
-                border-radius: 2px;
-                background: #07090f;
-            }
+                if root.checked : Rectangle {
+                    x: 4px;
+                    y: 4px;
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 2px;
+                    background: #07090f;
+                }
 
-            TouchArea {
-                enabled: root.enabled;
-                mouse-cursor: root.enabled ? pointer : default;
-                clicked => {
-                    root.checked = !root.checked;
-                    root.toggled();
+                TouchArea {
+                    enabled: root.enabled;
+                    mouse-cursor: root.enabled ? pointer : default;
+                    clicked => {
+                        root.checked = !root.checked;
+                        root.toggled();
+                    }
                 }
             }
         }

@@ -1,4 +1,4 @@
-import { ScrollView } from "std-widgets.slint";
+import { ScrollView, Palette } from "std-widgets.slint";
 import {
     NavItem, SidebarSectionHeader, ActionChip, SensorItem, CurvePointItem,
     EcByteCell, EcTraceRow, HelpTopicItem, HelpBlockItem, HelpExampleItem
@@ -19,12 +19,28 @@ export {
 
 export component MainWindow inherits Window {
     title: "OmenMon Reborn v2.0.0";
+    icon: @image-url("../../../Resources/Logo.png");
     preferred-width: 1100px;
     preferred-height: 720px;
     min-width: 880px;
     min-height: 600px;
     background: #07090f;
     default-font-family: "Segoe UI";
+
+    init => {
+        Palette.color-scheme = ColorScheme.dark;
+        idle-focus.focus();
+    }
+
+    changed active-tab => {
+        main-scroll.content-y = 0px;
+    }
+
+    changed active-dialog => {
+        if root.active-dialog == 0 {
+            idle-focus.focus();
+        }
+    }
 
     // Navigation & Dialogs
     // active-tab: 0=Dashboard, 1=Fan Curves, 2=Power & GPU, 3=RGB Lighting,
@@ -89,6 +105,7 @@ export component MainWindow inherits Window {
     in-out property <bool> curve-dirty: false;
     in-out property <[CurvePointItem]> curve-points;
     in-out property <int> manual-fan-percent: 0;
+    in-out property <bool> manual-fan-dragging: false;
     in-out property <int> fan-level-cpu: 0;
     in-out property <int> fan-level-gpu: 0;
     in-out property <int> fan-writable-ceiling: 55;
@@ -99,6 +116,7 @@ export component MainWindow inherits Window {
     in-out property <string> gpu-power: "Maximum";
     in-out property <int> pl1-limit: 65;
     in-out property <int> pl4-limit: 115;
+    in-out property <bool> pl-slider-dragging: false;
     in-out property <bool> memory-xmp-enabled: false;
     in-out property <bool> idle-enabled: false;
     in-out property <int> current-refresh-hz: 60;
@@ -125,7 +143,11 @@ export component MainWindow inherits Window {
     in-out property <int> rgb-slider-r: 255;
     in-out property <int> rgb-slider-g: 255;
     in-out property <int> rgb-slider-b: 255;
+    in-out property <bool> rgb-slider-dragging: false;
+    in-out property <bool> brightness-slider-dragging: false;
+    in-out property <bool> anim-slider-dragging: false;
     in-out property <string> hex-input: "0080FF:00FF00:00FF00:FFFFFF";
+    in-out property <bool> hex-dirty: false;
     in-out property <[string]> color-preset-names;
 
     // EC View
@@ -209,7 +231,9 @@ export component MainWindow inherits Window {
     callback save-selected-program(string, string, string);
     callback apply-curve-template(string);
     callback update-curve-point(int, int, int, int);
+    callback begin-curve-drag(bool, int, int);
     callback drag-curve-canvas(bool, int, int);
+    callback end-curve-drag();
     callback add-curve-point-raw(string, string, string);
     callback remove-curve-point(int);
     callback toggle-shared-temperature(bool);
@@ -269,18 +293,24 @@ export component MainWindow inherits Window {
         width: 100%;
         height: 100%;
 
+        // Leaf idle focus target so `!idle-focus.has-focus` accurately detects when a TextInput/Slider holds focus!
+        idle-focus := FocusScope {
+            width: 0px;
+            height: 0px;
+        }
+
         key-pressed(ev) => {
             if ev.text == Key.Escape {
                 if root.active-dialog != 0 {
                     if !(root.active-dialog == 1 && root.autocal-running) {
                         root.active-dialog = 0;
-                        root-focus.focus();
+                        idle-focus.focus();
                     }
                     return accept;
                 }
-                if !root-focus.has-focus {
+                if !idle-focus.has-focus {
                     // Blur focused text box / slider cleanly instead of hiding the app!
-                    root-focus.focus();
+                    idle-focus.focus();
                     return accept;
                 }
                 root.hide-window-requested();
@@ -290,11 +320,16 @@ export component MainWindow inherits Window {
                 root.active-dialog = 0;
                 root.active-tab = 6;
                 root.active-tab-changed(6);
-                root-focus.focus();
+                idle-focus.focus();
                 return accept;
             }
             return reject;
         }
+
+        bg-focus := FocusScope {
+            width: 100%;
+            height: 100%;
+            enabled: root.active-dialog == 0;
 
         HorizontalLayout {
             // Left Sidebar Navigation (clean grouped CONTROL / SYSTEM sections, zero duplicate buttons)
@@ -348,21 +383,21 @@ export component MainWindow inherits Window {
                     }
 
                     SidebarSectionHeader { title: "CONTROL"; }
-                    NavItem { title: "Dashboard"; glyph: "OV"; active: root.active-tab == 0; clicked => { root.active-tab = 0; root.active-tab-changed(0); root-focus.focus(); } }
-                    NavItem { title: "Fan Curves"; glyph: "FC"; active: root.active-tab == 1; clicked => { root.active-tab = 1; root.active-tab-changed(1); root-focus.focus(); } }
-                    NavItem { title: "Power & GPU"; glyph: "PG"; active: root.active-tab == 2; clicked => { root.active-tab = 2; root.active-tab-changed(2); root-focus.focus(); } }
-                    NavItem { title: "RGB Lighting"; glyph: "KB"; active: root.active-tab == 3; clicked => { root.active-tab = 3; root.active-tab-changed(3); root-focus.focus(); } }
+                    NavItem { title: "Dashboard"; glyph: "OV"; active: root.active-tab == 0; clicked => { root.active-tab = 0; root.active-tab-changed(0); idle-focus.focus(); } }
+                    NavItem { title: "Fan Curves"; glyph: "FC"; active: root.active-tab == 1; clicked => { root.active-tab = 1; root.active-tab-changed(1); idle-focus.focus(); } }
+                    NavItem { title: "Power & GPU"; glyph: "PG"; active: root.active-tab == 2; clicked => { root.active-tab = 2; root.active-tab-changed(2); idle-focus.focus(); } }
+                    NavItem { title: "RGB Lighting"; glyph: "KB"; active: root.active-tab == 3; clicked => { root.active-tab = 3; root.active-tab-changed(3); idle-focus.focus(); } }
 
                     SidebarSectionHeader { title: "SYSTEM"; }
-                    NavItem { title: "Settings"; glyph: "CF"; active: root.active-tab == 5; clicked => { root.active-tab = 5; root.active-tab-changed(5); root-focus.focus(); } }
+                    NavItem { title: "Settings"; glyph: "CF"; active: root.active-tab == 5; clicked => { root.active-tab = 5; root.active-tab-changed(5); idle-focus.focus(); } }
                     if root.advanced-mode : NavItem {
                         title: "EC Inspector";
                         glyph: "EC";
                         badge: "ADV";
                         active: root.active-tab == 4;
-                        clicked => { root.active-tab = 4; root.active-tab-changed(4); root-focus.focus(); }
+                        clicked => { root.active-tab = 4; root.active-tab-changed(4); idle-focus.focus(); }
                     }
-                    NavItem { title: "Help & Manual"; glyph: "?"; active: root.active-tab == 6; clicked => { root.active-tab = 6; root.active-tab-changed(6); root-focus.focus(); } }
+                    NavItem { title: "Help & Manual"; glyph: "?"; active: root.active-tab == 6; clicked => { root.active-tab = 6; root.active-tab-changed(6); idle-focus.focus(); } }
 
                     Rectangle { }
 
@@ -473,6 +508,7 @@ export component MainWindow inherits Window {
                             color: #fecaca;
                             font-size: 12px;
                             font-weight: 700;
+                            horizontal-stretch: 1;
                             wrap: word-wrap;
                         }
                     }
@@ -522,14 +558,18 @@ export component MainWindow inherits Window {
                                 wrap: word-wrap;
                             }
                         }
-                        if root.last-warning != "" : ActionChip {
-                            text: "Dismiss";
-                            clicked => { root.clear-warning(); }
+                        if root.last-warning != "" : VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 0;
+                            ActionChip {
+                                text: "Dismiss";
+                                clicked => { root.clear-warning(); }
+                            }
                         }
                     }
                 }
 
-                ScrollView {
+                main-scroll := ScrollView {
                     VerticalLayout {
                         padding: 16px;
 
@@ -560,6 +600,7 @@ export component MainWindow inherits Window {
                             active-fan-program: root.active-fan-program;
                             fan-program-names: root.fan-program-names;
                             manual-fan-percent <=> root.manual-fan-percent;
+                            manual-fan-dragging <=> root.manual-fan-dragging;
                             fan-level-cpu: root.fan-level-cpu;
                             fan-level-gpu: root.fan-level-gpu;
                             fan-writable-ceiling: root.fan-writable-ceiling;
@@ -597,7 +638,9 @@ export component MainWindow inherits Window {
                             save-selected-program(n, m, g) => { root.save-selected-program(n, m, g); }
                             apply-curve-template(t) => { root.apply-curve-template(t); }
                             update-curve-point(i, t, c, g) => { root.update-curve-point(i, t, c, g); }
+                            begin-curve-drag(g, t, l) => { root.begin-curve-drag(g, t, l); }
                             drag-curve-canvas(g, t, l) => { root.drag-curve-canvas(g, t, l); }
+                            end-curve-drag() => { root.end-curve-drag(); }
                             add-curve-point-raw(t, c, g) => { root.add-curve-point-raw(t, c, g); }
                             remove-curve-point(i) => { root.remove-curve-point(i); }
                             toggle-shared-temperature(v) => { root.toggle-shared-temperature(v); }
@@ -614,6 +657,7 @@ export component MainWindow inherits Window {
                             gpu-power <=> root.gpu-power;
                             pl1-limit <=> root.pl1-limit;
                             pl4-limit <=> root.pl4-limit;
+                            pl-slider-dragging <=> root.pl-slider-dragging;
                             memory-xmp-enabled <=> root.memory-xmp-enabled;
                             idle-enabled <=> root.idle-enabled;
                             current-refresh-hz: root.current-refresh-hz;
@@ -652,7 +696,11 @@ export component MainWindow inherits Window {
                             slider-r <=> root.rgb-slider-r;
                             slider-g <=> root.rgb-slider-g;
                             slider-b <=> root.rgb-slider-b;
+                            rgb-slider-dragging <=> root.rgb-slider-dragging;
+                            brightness-slider-dragging <=> root.brightness-slider-dragging;
+                            anim-slider-dragging <=> root.anim-slider-dragging;
                             hex-input <=> root.hex-input;
+                            hex-dirty <=> root.hex-dirty;
                             color-preset-names: root.color-preset-names;
                             toggle-backlight() => { root.toggle-backlight(); }
                             set-zone-rgb(z, r, g, b) => { root.set-zone-rgb(z, r, g, b); }
@@ -751,45 +799,6 @@ export component MainWindow inherits Window {
                 }
             }
         }
-
-        // Auto-Height In-App OSD Toast Banner (top-right, never clips wrapped warnings!)
-        if root.toast-visible : Rectangle {
-            x: parent.width - self.width - 20px;
-            y: 54px;
-            width: 340px;
-            min-height: 56px;
-            background: root.toast-is-warning ? #3b1313 : #121c33;
-            border-radius: 8px;
-            border-width: 1px;
-            border-color: root.toast-is-warning ? #ef4444 : #03ef9b;
-
-            HorizontalLayout {
-                padding: 12px;
-                spacing: 10px;
-                alignment: space-between;
-                VerticalLayout {
-                    spacing: 3px;
-                    alignment: center;
-                    horizontal-stretch: 1;
-                    Text {
-                        text: root.toast-title;
-                        color: root.toast-is-warning ? #fecaca : #03ef9b;
-                        font-size: 12px;
-                        font-weight: 700;
-                        wrap: word-wrap;
-                    }
-                    Text {
-                        text: root.toast-body;
-                        color: #e5e7eb;
-                        font-size: 11px;
-                        wrap: word-wrap;
-                    }
-                }
-                ActionChip {
-                    text: "OK";
-                    clicked => { root.toast-visible = false; }
-                }
-            }
         }
 
         DialogOverlays {
@@ -824,6 +833,49 @@ export component MainWindow inherits Window {
             open-help-manual() => {
                 root.active-tab = 6;
                 root.active-tab-changed(6);
+            }
+        }
+
+        // Auto-Height In-App OSD Toast Banner (top-right, rendered ABOVE modals!)
+        if root.toast-visible : Rectangle {
+            x: parent.width - self.width - 20px;
+            y: 54px;
+            width: 340px;
+            min-height: 56px;
+            background: root.toast-is-warning ? #3b1313 : #121c33;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: root.toast-is-warning ? #ef4444 : #03ef9b;
+
+            HorizontalLayout {
+                padding: 12px;
+                spacing: 10px;
+                alignment: space-between;
+                VerticalLayout {
+                    spacing: 3px;
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    Text {
+                        text: root.toast-title;
+                        color: root.toast-is-warning ? #fecaca : #03ef9b;
+                        font-size: 12px;
+                        font-weight: 700;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: root.toast-body;
+                        color: #e5e7eb;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    ActionChip {
+                        text: "OK";
+                        clicked => { root.toast-visible = false; }
+                    }
+                }
             }
         }
     }

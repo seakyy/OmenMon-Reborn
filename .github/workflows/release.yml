@@ -1,0 +1,278 @@
+#
+#  //\\   OmenMon: Hardware Monitoring & Control Utility
+# //  \\  Copyright © 2023-2026 Piotr Szczepański & seakyy * License: GPL3
+#     //  https://omenmon.github.io/
+#
+# OmenMon Automated Release Workflow (Rust v2.0.0)
+# Stage 1: Test & Lint
+# Stage 2: Build & Sign Release Binaries
+# Stage 3: Package ZIP, Generate Checksums & Publish GitHub Release
+
+name: "OmenMon Release"
+run-name: "Release ${{ inputs.tag_name || github.ref_name }}"
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Tag name to release (e.g. v2.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  test-and-lint:
+    name: "Stage 1: Test & Lint"
+    runs-on: windows-2022
+
+    steps:
+      - name: "Checkout code"
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: "Set up Rust stable toolchain"
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: "Restore Cargo cache"
+        uses: Swatinem/rust-cache@v2
+
+      - name: "Build CLI Crate (Debug, Locked)"
+        shell: powershell
+        run: cargo build --locked -p omenmon-cli
+
+      - name: "Run Clippy Lints (Workspace, All Targets)"
+        shell: powershell
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: "Run Workspace Test Suite"
+        shell: powershell
+        run: cargo test --workspace --locked --no-fail-fast
+
+  build-release:
+    name: "Stage 2: Build Release Binaries"
+    needs: test-and-lint
+    runs-on: windows-2022
+
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+
+    steps:
+      - name: "Checkout code"
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: "Resolve Tag and Version"
+        id: resolve
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.tag_name }}" ]; then
+            TAG="${{ inputs.tag_name }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Building Release for Tag: $TAG (Version: $VERSION)"
+
+      - name: "Set up Rust stable toolchain"
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: "Restore Cargo cache"
+        uses: Swatinem/rust-cache@v2
+
+      - name: "Verify Embedded EC Driver Resource"
+        shell: powershell
+        run: |
+          if (-not (Test-Path "Resources\LpcACPIEC.bin")) {
+            throw "Resources\LpcACPIEC.bin missing!"
+          }
+
+      - name: "Build Release Binaries (Workspace, Locked)"
+        shell: powershell
+        run: cargo build --release --locked --workspace
+
+      - name: "Verify Build Outputs"
+        shell: powershell
+        run: |
+          if (-not (Test-Path "target\release\omenmon.exe")) {
+            throw "target\release\omenmon.exe missing!"
+          }
+          if (-not (Test-Path "target\release\omenmon-gui.exe")) {
+            throw "target\release\omenmon-gui.exe missing!"
+          }
+          if (-not (Test-Path "OmenMon.xml")) {
+            throw "OmenMon.xml missing!"
+          }
+
+      - name: "Retrieve & Decode Certificate (Optional)"
+        env:
+          CODE_SIGN_CERT: ${{ secrets.CODE_SIGN_CERT }}
+        if: ${{ env.CODE_SIGN_CERT != '' }}
+        shell: bash
+        run: |
+          echo "$CODE_SIGN_CERT" > OmenMon-GitHub.pfx.txt
+          certutil -decode OmenMon-GitHub.pfx.txt OmenMon-GitHub.pfx
+
+      - name: "Sign OmenMon Executables (Optional)"
+        env:
+          CODE_SIGN_CERT: ${{ secrets.CODE_SIGN_CERT }}
+        if: ${{ env.CODE_SIGN_CERT != '' }}
+        shell: powershell
+        run: |
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) {
+            throw "signtool.exe not found in Windows Kits 10!"
+          }
+          & $signtool sign /d OmenMon /du https://omenmon.github.io/ /f OmenMon-GitHub.pfx /fd sha256 /td sha256 /tr http://timestamp.digicert.com/ /v target\release\omenmon.exe target\release\omenmon-gui.exe
+
+      - name: "Upload Stage 2 Build Artifact"
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-binaries
+          path: |
+            target/release/omenmon.exe
+            target/release/omenmon-gui.exe
+            OmenMon.xml
+          if-no-files-found: error
+
+  package-and-release:
+    name: "Stage 3: Package ZIP & Publish Release"
+    needs: [test-and-lint, build-release]
+    runs-on: windows-2022
+
+    steps:
+      - name: "Checkout code"
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: "Download Stage 2 Build Artifact"
+        uses: actions/download-artifact@v4
+        with:
+          name: release-binaries
+          path: release-artifacts
+
+      - name: "Extract Release Notes from CHANGELOG.md"
+        id: notes
+        shell: bash
+        run: |
+          TAG="${{ needs.build-release.outputs.tag }}"
+          VERSION="${{ needs.build-release.outputs.version }}"
+          awk -v ver="$VERSION" '
+            BEGIN { found=0 }
+            /^## / {
+              if (found) exit
+              if (index($0, "[" ver "-reborn]") > 0 || index($0, "[" ver "]") > 0) {
+                found=1; next
+              }
+            }
+            found { print }
+          ' CHANGELOG.md > release-notes.md
+
+          if [ ! -s release-notes.md ]; then
+            echo "Release **${TAG}**" > release-notes.md
+            echo "" >> release-notes.md
+            echo "Automated release built by GitHub Actions." >> release-notes.md
+          fi
+
+          echo "--- Release Notes ---"
+          cat release-notes.md
+          echo "---------------------"
+
+      - name: "Package Release Assets (.zip)"
+        shell: powershell
+        run: |
+          $tag = "${{ needs.build-release.outputs.tag }}"
+          $zipName = "OmenMon-$tag-Release.zip"
+
+          $cliExe = Get-ChildItem -Path "release-artifacts" -Filter "omenmon.exe" -Recurse | Select-Object -First 1 -ExpandProperty FullName
+          $guiExe = Get-ChildItem -Path "release-artifacts" -Filter "omenmon-gui.exe" -Recurse | Select-Object -First 1 -ExpandProperty FullName
+          $xmlFile = Get-ChildItem -Path "release-artifacts" -Filter "OmenMon.xml" -Recurse | Select-Object -First 1 -ExpandProperty FullName
+
+          if (-not $cliExe -or -not (Test-Path $cliExe)) { throw "omenmon.exe missing from release-artifacts!" }
+          if (-not $guiExe -or -not (Test-Path $guiExe)) { throw "omenmon-gui.exe missing from release-artifacts!" }
+          if (-not $xmlFile -or -not (Test-Path $xmlFile)) { throw "OmenMon.xml missing from release-artifacts!" }
+
+          Copy-Item $cliExe -Destination "omenmon.exe" -Force
+          Copy-Item $guiExe -Destination "omenmon-gui.exe" -Force
+          Copy-Item $xmlFile -Destination "OmenMon.xml" -Force
+
+          if (Test-Path "stage") { Remove-Item "stage" -Recurse -Force }
+          New-Item -ItemType Directory -Path "stage" -Force | Out-Null
+          New-Item -ItemType Directory -Path "stage\docs" -Force | Out-Null
+
+          $rootFiles = @(
+            "omenmon.exe",
+            "omenmon-gui.exe",
+            "OmenMon.xml",
+            "README.md",
+            "get-started.md",
+            "CHANGELOG.md",
+            "ARCHITECTURE.md",
+            "LICENSE.md",
+            "SECURITY.md"
+          )
+          foreach ($f in $rootFiles) {
+            if (-not (Test-Path $f)) { throw "Required release file missing: $f" }
+            Copy-Item $f -Destination (Join-Path "stage" $f) -Force
+          }
+
+          if (-not (Test-Path "docs\MANUAL.md")) { throw "Required release file missing: docs\MANUAL.md" }
+          Copy-Item "docs\MANUAL.md" -Destination "stage\docs\MANUAL.md" -Force
+
+          Compress-Archive -Path "stage\*" -DestinationPath $zipName -Force
+          if (-not (Test-Path $zipName)) { throw "Failed to create $zipName!" }
+
+          Add-Content -Path $env:GITHUB_ENV -Value "ZIP_NAME=$zipName"
+
+      - name: "Generate SHA-256 Checksums"
+        shell: powershell
+        run: |
+          $zipName = $env:ZIP_NAME
+          $tag = "${{ needs.build-release.outputs.tag }}"
+          $zipHash = (Get-FileHash -Algorithm SHA256 -Path $zipName).Hash.ToLower()
+          $cliHash = (Get-FileHash -Algorithm SHA256 -Path "omenmon.exe").Hash.ToLower()
+          $guiHash = (Get-FileHash -Algorithm SHA256 -Path "omenmon-gui.exe").Hash.ToLower()
+          $header1 = "# OmenMon-Reborn $tag - SHA-256 checksums"
+          $header2 = "# Verify on Windows: Get-FileHash -Algorithm SHA256 <file>"
+          $lines = @(
+            $header1,
+            $header2,
+            "",
+            "$zipHash  $zipName",
+            "$cliHash  omenmon.exe",
+            "$guiHash  omenmon-gui.exe"
+          )
+          Set-Content -Path "SHA256SUMS.txt" -Value $lines -Encoding utf8
+          Get-Content "SHA256SUMS.txt"
+
+      - name: "Publish GitHub Release"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.build-release.outputs.tag }}
+          ZIP_NAME: ${{ env.ZIP_NAME }}
+        shell: bash
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG exists. Updating release assets and notes..."
+            gh release edit "$TAG" --draft=false --title "OmenMon $TAG" --notes-file release-notes.md
+            gh release upload "$TAG" "$ZIP_NAME" omenmon.exe omenmon-gui.exe SHA256SUMS.txt --clobber
+          else
+            echo "Creating new GitHub Release $TAG..."
+            gh release create "$TAG" "$ZIP_NAME" omenmon.exe omenmon-gui.exe SHA256SUMS.txt \
+              --title "OmenMon $TAG" \
+              --notes-file release-notes.md
+          fi

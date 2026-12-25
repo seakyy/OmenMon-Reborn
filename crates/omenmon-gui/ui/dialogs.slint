@@ -50,7 +50,18 @@ export component DialogOverlays inherits Rectangle {
     visible: root.active-dialog != 0;
     background: #000000.transparentize(30%);
 
+    changed active-dialog => {
+        if root.active-dialog != 0 {
+            modal-focus.focus();
+        }
+    }
+
     TouchArea { }
+
+    modal-focus := FocusScope {
+        width: 100%;
+        height: 100%;
+        enabled: root.active-dialog != 0;
 
     // 1: Auto-Calibration Wizard
     if root.active-dialog == 1 : Card {
@@ -152,6 +163,8 @@ export component DialogOverlays inherits Rectangle {
                             read-only: true;
                             wrap: word-wrap;
                             color: #d1d5db;
+                            selection-background-color: #4182c9;
+                            selection-foreground-color: #ffffff;
                             font-family: "Consolas";
                             font-size: 11px;
                             text: root.autocal-report == "" ? "Calibration report will appear here after the sweep finishes." : root.autocal-report;
@@ -242,6 +255,8 @@ export component DialogOverlays inherits Rectangle {
                             read-only: true;
                             wrap: word-wrap;
                             color: #d1d5db;
+                            selection-background-color: #4182c9;
+                            selection-foreground-color: #ffffff;
                             font-family: "Consolas";
                             font-size: 11px;
                             text: root.diag-markdown == "" ? "Click Full Diagnostics or Contribute Probe to generate a Markdown bundle." : root.diag-markdown;
@@ -517,5 +532,6 @@ export component DialogOverlays inherits Rectangle {
                 }
             }
         }
+    }
     }
 }

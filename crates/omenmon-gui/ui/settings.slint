@@ -1,3 +1,4 @@
+import { ScrollView } from "std-widgets.slint";
 import { Card, ActionChip, AuroraButton, AuroraSwitch, AuroraInput, ModeButton, SensorItem } from "common.slint";
 
 export component SettingsView inherits VerticalLayout {
@@ -165,27 +166,53 @@ export component SettingsView inherits VerticalLayout {
 
             HorizontalLayout {
                 spacing: 8px;
-                alignment: start;
-                Text { text: "Plugged-In (AC):"; color: #9ca3af; font-size: 12px; width: 120px; vertical-alignment: center; }
-                for name in root.fan-program-names : ActionChip {
-                    text: name;
-                    active: root.fan-program-default == name;
-                    clicked => {
-                        root.fan-program-default = name;
-                        root.save-settings();
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    Text { text: "Plugged-In (AC):"; color: #9ca3af; font-size: 12px; width: 120px; }
+                }
+                ScrollView {
+                    height: 36px;
+                    min-width: 100px;
+                    horizontal-stretch: 1;
+                    HorizontalLayout {
+                        height: 28px;
+                        spacing: 8px;
+                        alignment: start;
+                        for name in root.fan-program-names : ActionChip {
+                            text: name;
+                            active: root.fan-program-default == name;
+                            clicked => {
+                                root.fan-program-default = name;
+                                root.save-settings();
+                            }
+                        }
                     }
                 }
             }
             HorizontalLayout {
                 spacing: 8px;
-                alignment: start;
-                Text { text: "On Battery:"; color: #9ca3af; font-size: 12px; width: 120px; vertical-alignment: center; }
-                for name in root.fan-program-names : ActionChip {
-                    text: name;
-                    active: root.fan-program-default-alt == name;
-                    clicked => {
-                        root.fan-program-default-alt = name;
-                        root.save-settings();
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    Text { text: "On Battery:"; color: #9ca3af; font-size: 12px; width: 120px; }
+                }
+                ScrollView {
+                    height: 36px;
+                    min-width: 100px;
+                    horizontal-stretch: 1;
+                    HorizontalLayout {
+                        height: 28px;
+                        spacing: 8px;
+                        alignment: start;
+                        for name in root.fan-program-names : ActionChip {
+                            text: name;
+                            active: root.fan-program-default-alt == name;
+                            clicked => {
+                                root.fan-program-default-alt = name;
+                                root.save-settings();
+                            }
+                        }
                     }
                 }
             }
@@ -434,6 +461,8 @@ export component SettingsView inherits VerticalLayout {
                     }
                     AuroraSwitch {
                         text: "Run Hidden / Minimized";
+                        stretch-label: false;
+                        horizontal-stretch: 0;
                         checked <=> root.key-custom-action-minimized;
                         toggled => { root.save-settings(); }
                     }

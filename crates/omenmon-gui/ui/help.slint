@@ -1,3 +1,4 @@
+import { ScrollView } from "std-widgets.slint";
 import { Card, ActionChip, AuroraButton, AuroraInput, PillBadge, HelpTopicItem, HelpBlockItem, HelpExampleItem } from "common.slint";
 
 export component HelpView inherits VerticalLayout {
@@ -224,6 +225,8 @@ export component HelpView inherits VerticalLayout {
                         read-only: true;
                         wrap: word-wrap;
                         color: #d1d5db;
+                        selection-background-color: #4182c9;
+                        selection-foreground-color: #ffffff;
                         font-family: "Consolas";
                         font-size: 11px;
                         text: root.page-markdown;
@@ -420,19 +423,31 @@ export component HelpView inherits VerticalLayout {
                     Rectangle { height: 1px; background: #1e263d; }
                     HorizontalLayout {
                         spacing: 6px;
-                        alignment: start;
-                        Text {
-                            text: "SEE ALSO:";
-                            color: #9ca3af;
-                            font-family: "Consolas";
-                            font-size: 11px;
-                            font-weight: 700;
-                            vertical-alignment: center;
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 0;
+                            Text {
+                                text: "SEE ALSO:";
+                                color: #9ca3af;
+                                font-family: "Consolas";
+                                font-size: 11px;
+                                font-weight: 700;
+                            }
                         }
-                        for ref-topic in root.page-see-also : ActionChip {
-                            text: ref-topic;
-                            active-accent: #4182c9;
-                            clicked => { root.select-topic(ref-topic); }
+                        ScrollView {
+                            height: 36px;
+                            min-width: 100px;
+                            horizontal-stretch: 1;
+                            HorizontalLayout {
+                                height: 28px;
+                                spacing: 6px;
+                                alignment: start;
+                                for ref-topic in root.page-see-also : ActionChip {
+                                    text: ref-topic;
+                                    active-accent: #4182c9;
+                                    clicked => { root.select-topic(ref-topic); }
+                                }
+                            }
                         }
                     }
                 }

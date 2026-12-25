@@ -1,3 +1,4 @@
+import { ScrollView } from "std-widgets.slint";
 import { Card, ActionChip, AuroraButton, AuroraSwitch, AuroraInput, PillBadge, CurvePointItem } from "common.slint";
 
 export component FanCurvesView inherits VerticalLayout {
@@ -34,7 +35,9 @@ export component FanCurvesView inherits VerticalLayout {
     callback save-selected-program(string, string, string);
     callback apply-curve-template(string);
     callback update-curve-point(int, int, int, int);
+    callback begin-curve-drag(bool, int, int);
     callback drag-curve-canvas(bool, int, int);
+    callback end-curve-drag();
     callback add-curve-point-raw(string, string, string);
     callback remove-curve-point(int);
     callback toggle-shared-temperature(bool);
@@ -77,6 +80,8 @@ export component FanCurvesView inherits VerticalLayout {
                 }
                 AuroraSwitch {
                     text: "Link CPU & GPU Temp";
+                    stretch-label: false;
+                    horizontal-stretch: 0;
                     checked <=> root.shared-temperature;
                     toggled => {
                         root.toggle-shared-temperature(root.shared-temperature);
@@ -84,16 +89,20 @@ export component FanCurvesView inherits VerticalLayout {
                 }
             }
 
-            // Program selector chips
-            HorizontalLayout {
-                spacing: 8px;
-                alignment: start;
-                for name in root.fan-program-names : ActionChip {
-                    text: name == root.active-fan-program ? name + " (ACTIVE)" : name;
-                    active: name == root.selected-program-name;
-                    clicked => {
-                        root.selected-program-name = name;
-                        root.select-program(name);
+            // Program selector chips (scrollable for 4+ profiles)
+            ScrollView {
+                height: 36px;
+                HorizontalLayout {
+                    height: 28px;
+                    spacing: 8px;
+                    alignment: start;
+                    for name in root.fan-program-names : ActionChip {
+                        text: name == root.active-fan-program ? name + " (ACTIVE)" : name;
+                        active: name == root.selected-program-name;
+                        clicked => {
+                            root.selected-program-name = name;
+                            root.select-program(name);
+                        }
                     }
                 }
             }
@@ -233,6 +242,7 @@ export component FanCurvesView inherits VerticalLayout {
                 HorizontalLayout {
                     spacing: 6px;
                     alignment: start;
+                    horizontal-stretch: 0;
                     Text { text: "Templates:"; color: #9ca3af; font-size: 11px; vertical-alignment: center; }
                     ActionChip { text: "Quiet"; clicked => { root.apply-curve-template("Quiet"); } }
                     ActionChip { text: "Balanced"; clicked => { root.apply-curve-template("Balanced"); } }
@@ -240,11 +250,14 @@ export component FanCurvesView inherits VerticalLayout {
                     ActionChip { text: "Reset"; clicked => { root.apply-curve-template("Reset"); } }
                 }
                 Text {
-                    text: canvas-touch.has-hover
+                    horizontal-stretch: 1;
+                    horizontal-alignment: right;
+                    overflow: elide;
+                    text: (canvas-touch.has-hover || canvas-touch.pressed)
                         ? "Cursor: " + root.fmt-temp(root.hover-temp) + "  ->  Level " + root.hover-level + "/" + root.fan-writable-ceiling
                         : "Live: CPU " + root.fmt-temp(root.current-cpu-temp)
                           + "  |  GPU " + (root.gpu-parked || root.current-gpu-temp <= 0 ? "Asleep" : root.fmt-temp(root.current-gpu-temp));
-                    color: canvas-touch.has-hover ? #03ef9b : #9ca3af;
+                    color: (canvas-touch.has-hover || canvas-touch.pressed) ? #03ef9b : #9ca3af;
                     font-family: "Consolas";
                     font-size: 11px;
                     vertical-alignment: center;
@@ -336,41 +349,82 @@ export component FanCurvesView inherits VerticalLayout {
                     background: #ff4d6d.transparentize(45%);
                 }
 
-                // Ghost curve line for inactive fan
-                for pt in root.curve-points : Rectangle {
+                // Ghost curve line + vertical step-risers for inactive fan (clamped within plot bounds)
+                for pt[idx] in root.curve-points : Rectangle {
                     property <int> lvl: root.pen-is-gpu ? pt.cpu : pt.gpu;
-                    property <length> top-y: chart.pad-t + chart.plot-h * (1.0 - Math.min(chart.ceil-f, lvl) / chart.ceil-f);
-                    x: chart.pad-l + chart.plot-w * (Math.min(100, pt.temp) / 100.0);
-                    y: top-y;
-                    width: Math.max(2px, chart.plot-w * ((Math.min(100, pt.next-temp) - Math.min(100, pt.temp)) / 100.0));
-                    height: 2px;
-                    background: (root.pen-is-gpu ? #03ef9b : #ff4d6d).transparentize(55%);
-                }
-
-                // Active shaded area + bright step cap
-                for pt in root.curve-points : Rectangle {
-                    property <int> lvl: root.pen-is-gpu ? pt.gpu : pt.cpu;
-                    property <length> top-y: chart.pad-t + chart.plot-h * (1.0 - Math.min(chart.ceil-f, lvl) / chart.ceil-f);
-                    x: chart.pad-l + chart.plot-w * (Math.min(100, pt.temp) / 100.0);
-                    y: top-y;
-                    width: Math.max(2px, chart.plot-w * ((Math.min(100, pt.next-temp) - Math.min(100, pt.temp)) / 100.0));
-                    height: Math.max(1px, (chart.pad-t + chart.plot-h) - top-y);
-                    background: (root.pen-is-gpu ? #ff4d6d : #03ef9b).transparentize(84%);
+                    property <length> raw-y: chart.pad-t + chart.plot-h * (1.0 - Math.min(chart.ceil-f, Math.max(0.0, lvl)) / chart.ceil-f);
+                    property <length> cur-y: Math.min(chart.pad-t + chart.plot-h - 2px, Math.max(chart.pad-t, raw-y));
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    background: Colors.transparent;
 
                     Rectangle {
-                        x: 0px;
-                        y: 0px;
-                        width: parent.width;
+                        x: chart.pad-l + chart.plot-w * (Math.min(100, pt.temp) / 100.0);
+                        y: cur-y;
+                        width: Math.max(2px, chart.plot-w * ((Math.min(100, pt.next-temp) - Math.min(100, pt.temp)) / 100.0));
                         height: 2px;
+                        background: (root.pen-is-gpu ? #03ef9b : #ff4d6d).transparentize(55%);
+                    }
+
+                    if idx + 1 < root.curve-points.length : Rectangle {
+                        property <int> next-lvl: root.pen-is-gpu ? root.curve-points[idx + 1].cpu : root.curve-points[idx + 1].gpu;
+                        property <length> raw-next-y: chart.pad-t + chart.plot-h * (1.0 - Math.min(chart.ceil-f, Math.max(0.0, next-lvl)) / chart.ceil-f);
+                        property <length> next-y: Math.min(chart.pad-t + chart.plot-h - 2px, Math.max(chart.pad-t, raw-next-y));
+                        x: chart.pad-l + chart.plot-w * (Math.min(100, pt.next-temp) / 100.0) - 1px;
+                        y: Math.min(cur-y, next-y);
+                        width: 2px;
+                        height: Math.abs(next-y - cur-y);
+                        background: (root.pen-is-gpu ? #03ef9b : #ff4d6d).transparentize(55%);
+                    }
+                }
+
+                // Active shaded area + bright step cap + vertical step-risers (clamped within plot bounds)
+                for pt[idx] in root.curve-points : Rectangle {
+                    property <int> lvl: root.pen-is-gpu ? pt.gpu : pt.cpu;
+                    property <length> raw-y: chart.pad-t + chart.plot-h * (1.0 - Math.min(chart.ceil-f, Math.max(0.0, lvl)) / chart.ceil-f);
+                    property <length> top-y: Math.min(chart.pad-t + chart.plot-h - 2px, Math.max(chart.pad-t, raw-y));
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    background: Colors.transparent;
+
+                    Rectangle {
+                        x: chart.pad-l + chart.plot-w * (Math.min(100, pt.temp) / 100.0);
+                        y: top-y;
+                        width: Math.max(2px, chart.plot-w * ((Math.min(100, pt.next-temp) - Math.min(100, pt.temp)) / 100.0));
+                        height: Math.max(2px, (chart.pad-t + chart.plot-h) - top-y);
+                        background: (root.pen-is-gpu ? #ff4d6d : #03ef9b).transparentize(84%);
+
+                        Rectangle {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            height: 2px;
+                            background: root.pen-is-gpu ? #ff4d6d : #03ef9b;
+                        }
+                    }
+
+                    if idx + 1 < root.curve-points.length : Rectangle {
+                        property <int> next-lvl: root.pen-is-gpu ? root.curve-points[idx + 1].gpu : root.curve-points[idx + 1].cpu;
+                        property <length> raw-next-y: chart.pad-t + chart.plot-h * (1.0 - Math.min(chart.ceil-f, Math.max(0.0, next-lvl)) / chart.ceil-f);
+                        property <length> next-y: Math.min(chart.pad-t + chart.plot-h - 2px, Math.max(chart.pad-t, raw-next-y));
+                        x: chart.pad-l + chart.plot-w * (Math.min(100, pt.next-temp) / 100.0) - 1px;
+                        y: Math.min(top-y, next-y);
+                        width: 2px;
+                        height: Math.abs(next-y - top-y);
                         background: root.pen-is-gpu ? #ff4d6d : #03ef9b;
                     }
                 }
 
-                // Draggable circular node handles
+                // Draggable circular node handles (clamped cleanly inside plot bounds)
                 for pt in root.curve-points : Rectangle {
                     property <int> lvl: root.pen-is-gpu ? pt.gpu : pt.cpu;
+                    property <length> raw-y: chart.pad-t + chart.plot-h * (1.0 - Math.min(chart.ceil-f, Math.max(0.0, lvl)) / chart.ceil-f);
                     x: chart.pad-l + chart.plot-w * (Math.min(100, pt.temp) / 100.0) - 5px;
-                    y: chart.pad-t + chart.plot-h * (1.0 - Math.min(chart.ceil-f, lvl) / chart.ceil-f) - 5px;
+                    y: Math.min(chart.pad-t + chart.plot-h - 10px, Math.max(chart.pad-t, raw-y - 5px));
                     width: 10px;
                     height: 10px;
                     border-radius: 5px;
@@ -379,7 +433,7 @@ export component FanCurvesView inherits VerticalLayout {
                     border-color: #080b14;
                 }
 
-                // Interactive click & drag TouchArea (has-hover naturally resets on exit!)
+                // Interactive click & drag TouchArea (has-hover || pressed keeps Cursor readout active!)
                 canvas-touch := TouchArea {
                     mouse-cursor: crosshair;
 
@@ -395,7 +449,9 @@ export component FanCurvesView inherits VerticalLayout {
                         if ev.kind == PointerEventKind.down {
                             root.hover-temp = self.compute-temp(self.mouse-x);
                             root.hover-level = self.compute-level(self.mouse-y);
-                            root.drag-curve-canvas(root.pen-is-gpu, root.hover-temp, root.hover-level);
+                            root.begin-curve-drag(root.pen-is-gpu, root.hover-temp, root.hover-level);
+                        } else if ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel {
+                            root.end-curve-drag();
                         }
                     }
 

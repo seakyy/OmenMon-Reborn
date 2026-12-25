@@ -197,8 +197,8 @@ pub struct ActorDeps {
 }
 
 impl ActorDeps {
-    /// Constructs a live production dependency bundle (must be called on the MTA worker thread).
-    fn connect_live() -> Self {
+    /// Connects fast core platform (`Platform::new()` + `board_id` + config) without slow WMI/Task probes.
+    fn connect_live_core() -> (Platform, AppConfig, Option<PathBuf>, Option<PathBuf>) {
         let config = AppConfig::load_or_default();
         let config_path = AppConfig::default_xml_path();
         let autocal_path = AutoCalStore::default_sidecar_path();
@@ -217,6 +217,16 @@ impl ActorDeps {
             }
         };
 
+        (platform, config, config_path, autocal_path)
+    }
+
+    /// Completes the slower WMI/BatteryCare/TaskScheduler/Display dependencies after fast platform init.
+    fn finish_live_deps(
+        platform: Platform,
+        config: AppConfig,
+        config_path: Option<PathBuf>,
+        autocal_path: Option<PathBuf>,
+    ) -> Self {
         let battery_care: Option<Arc<dyn BatteryCareClient>> = WmiBatteryCareClient::connect()
             .ok()
             .map(|c| Arc::new(c) as Arc<dyn BatteryCareClient>);
@@ -245,6 +255,59 @@ impl ActorDeps {
             poll_interval: Duration::from_secs(poll_secs),
             autocal_sweep_config: None,
         }
+    }
+}
+
+fn build_preliminary_snapshot(platform: &Platform, config: &AppConfig) -> MonitorSnapshot {
+    let board_id = if platform.product_id.trim().is_empty() {
+        "?".to_string()
+    } else {
+        platform.product_id.clone()
+    };
+    let unknown_model = board_id != "?" && config.find_model(&board_id).is_none();
+    let configured_max = config.fan_level_max.min(LEVEL_MAX_DEFAULT as u16) as u8;
+    let fan_writable_ceiling = resolve_writable_ceiling(&platform.preset, configured_max);
+    let temp_policy_label = match platform
+        .preset
+        .temp_policy
+        .unwrap_or(TempPolicy::MaxOfCputAndWmi)
+    {
+        TempPolicy::EcOnly => "CPU Package (EC Sensor)".to_string(),
+        TempPolicy::BiosOnly => "CPU Package (BIOS Sensor)".to_string(),
+        TempPolicy::MaxOfCputAndWmi | TempPolicy::Default => {
+            "CPU Package (EC + BIOS Peak)".to_string()
+        }
+    };
+    let color_preset_names = config.color_presets.keys().cloned().collect();
+    let fan_program_names = config.fan_programs.keys().cloned().collect();
+    let fan_programs = config.fan_programs.values().cloned().collect();
+    let mut color_table = ColorTable::default();
+    if let Some(default_spec) = config.color_presets.get("DefaultApp")
+        && let Some(zones) = parse_color_preset(default_spec)
+    {
+        color_table.zones = zones;
+    }
+
+    MonitorSnapshot {
+        board_id,
+        preset_display_name: platform.preset.display_name.clone(),
+        temp_policy_label,
+        unknown_model,
+        is_admin: is_process_elevated(),
+        ec_available: platform.ec.is_some(),
+        bios_available: platform.bios.is_some(),
+        ec_init_error: platform.ec_init_error().map(str::to_string),
+        bios_init_error: platform.bios_init_error().map(str::to_string),
+        has_max_fan_freeze: platform.has_max_fan_freeze(),
+        is_transcend_14: platform.is_transcend_14(),
+        fan_writable_ceiling,
+        fan_program_names,
+        fan_programs,
+        color_table,
+        color_preset_names,
+        config: config.clone(),
+        status_message: "Hardware detected; loading WMI & telemetry...".into(),
+        ..MonitorSnapshot::default()
     }
 }
 
@@ -306,8 +369,13 @@ impl HardwareActor {
             .name("omenmon-hw-actor".into())
             .spawn(move || {
                 let com_init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-                let deps = ActorDeps::connect_live();
-                run_actor_loop(deps, rx, latest_worker, cb);
+                let (platform, config, config_path, autocal_path) = ActorDeps::connect_live_core();
+                let prelim = build_preliminary_snapshot(&platform, &config);
+                *latest_worker.lock().unwrap_or_else(|e| e.into_inner()) = prelim.clone();
+                cb(prelim);
+
+                let deps = ActorDeps::finish_live_deps(platform, config, config_path, autocal_path);
+                run_actor_loop_inner(deps, rx, latest_worker, cb, true);
                 if com_init.is_ok() {
                     unsafe {
                         CoUninitialize();
@@ -540,7 +608,7 @@ struct ActorRuntime {
 }
 
 impl ActorRuntime {
-    fn new(deps: ActorDeps) -> Self {
+    fn new(deps: ActorDeps, defer_tasks_query: bool) -> Self {
         let mut policy = PowerPolicy::with_backends(
             &deps.config,
             Arc::clone(&deps.power_source),
@@ -685,7 +753,11 @@ impl ActorRuntime {
             .and_then(|bc| bc.get_adaptive_battery_extender().ok())
             .flatten();
 
-        let tasks = query_all_task_statuses(deps.task_scheduler.as_deref());
+        let tasks = if defer_tasks_query {
+            TaskStatuses::default()
+        } else {
+            query_all_task_statuses(deps.task_scheduler.as_deref())
+        };
 
         let initial_status = if deps.platform.ec.is_some() && deps.platform.bios.is_some() {
             "Hardware operating normally.".to_string()
@@ -851,16 +923,21 @@ impl ActorRuntime {
         if let Some(ref ec) = self.platform.ec {
             match ec.dump() {
                 Ok(dump) => {
-                    let mut diff = [false; 256];
-                    if let Some(prev) = self.prev_ec_dump {
+                    if self.prev_ec_dump.is_none() {
+                        self.prev_ec_dump = Some(dump);
+                        self.ec_dump = dump;
+                        self.ec_diff = [false; 256];
+                        self.ec_dump_seq = self.ec_dump_seq.saturating_add(1);
+                    } else if dump != self.ec_dump {
+                        let mut diff = [false; 256];
                         for i in 0..256 {
-                            diff[i] = prev[i] != dump[i];
+                            diff[i] = self.ec_dump[i] != dump[i];
                         }
+                        self.prev_ec_dump = Some(dump);
+                        self.ec_dump = dump;
+                        self.ec_diff = diff;
+                        self.ec_dump_seq = self.ec_dump_seq.saturating_add(1);
                     }
-                    self.prev_ec_dump = Some(dump);
-                    self.ec_dump = dump;
-                    self.ec_diff = diff;
-                    self.ec_dump_seq = self.ec_dump_seq.saturating_add(1);
                 }
                 Err(e) => {
                     debug!("EC dump skipped/failed: {}", e);
@@ -2677,12 +2754,32 @@ fn run_actor_loop(
     latest: Arc<Mutex<MonitorSnapshot>>,
     on_snapshot: SnapshotCallback,
 ) {
+    run_actor_loop_inner(deps, rx, latest, on_snapshot, false);
+}
+
+fn run_actor_loop_inner(
+    deps: ActorDeps,
+    rx: Receiver<ActorCommand>,
+    latest: Arc<Mutex<MonitorSnapshot>>,
+    on_snapshot: SnapshotCallback,
+    defer_tasks_query: bool,
+) {
     let poll_interval = deps.poll_interval.max(Duration::from_millis(50));
-    let mut runtime = ActorRuntime::new(deps);
+    let mut runtime = ActorRuntime::new(deps, defer_tasks_query);
 
     let initial = runtime.poll_and_build_snapshot();
     *latest.lock().unwrap_or_else(|e| e.into_inner()) = initial.clone();
     on_snapshot(initial);
+
+    if defer_tasks_query {
+        let tasks = query_all_task_statuses(runtime.task_scheduler.as_deref());
+        if tasks != runtime.tasks {
+            runtime.tasks = tasks;
+            let snap = runtime.poll_and_build_snapshot();
+            *latest.lock().unwrap_or_else(|e| e.into_inner()) = snap.clone();
+            on_snapshot(snap);
+        }
+    }
 
     loop {
         match rx.recv_timeout(poll_interval) {
@@ -3710,6 +3807,47 @@ mod tests {
         assert!(after_reset.config.battery_glitch_guard);
         assert_eq!(after_reset.config.models.len(), model_count_before);
         assert!(xml_path.exists());
+
+        actor.shutdown();
+    }
+
+    #[test]
+    fn test_actor_ec_dump_seq_stable_when_unchanged_and_increments_on_change() {
+        let mut regs = [0u8; 256];
+        regs[0x57] = 55;
+        let ec = MockEc::new(regs);
+        let bios = MockBios::new("8BCD");
+        let (snap_tx, snap_rx) = mpsc::channel();
+        let actor = HardwareActor::spawn_with_deps(
+            make_test_deps("8BCD", ec.clone(), bios, None),
+            move |s| {
+                let _ = snap_tx.send(s);
+            },
+        );
+        let init = wait_snapshot(&snap_rx);
+        assert_eq!(init.ec_dump_seq, 0);
+
+        // Switch to EC tab -> first dump increments seq to 1
+        actor.send(ActorCommand::SetUiVisibility {
+            visible: true,
+            active_tab: EC_REGISTERS_TAB_INDEX,
+        });
+        let ec1 = wait_snapshot(&snap_rx);
+        assert_eq!(ec1.ec_dump_seq, 1);
+        assert!(!ec1.ec_diff[0x57]);
+
+        // ForcePoll with identical EC contents -> ec_dump_seq MUST stay 1
+        actor.send(ActorCommand::ForcePoll);
+        let ec2 = wait_snapshot(&snap_rx);
+        assert_eq!(ec2.ec_dump_seq, 1);
+
+        // Change one EC byte -> ec_dump_seq increments to 2 and ec_diff marks changed byte
+        ec.regs.lock().unwrap()[0x57] = 63;
+        actor.send(ActorCommand::ForcePoll);
+        let ec3 = wait_snapshot(&snap_rx);
+        assert_eq!(ec3.ec_dump_seq, 2);
+        assert!(ec3.ec_diff[0x57]);
+        assert_eq!(ec3.ec_dump[0x57], 63);
 
         actor.shutdown();
     }

@@ -1055,8 +1055,8 @@ unsafe fn create_u32_variant(val: u32) -> VARIANT {
     let mut var = unsafe { VariantInit() };
     unsafe {
         let anon = &mut *var.Anonymous.Anonymous;
-        anon.vt = VT_UI4;
-        anon.Anonymous.ulVal = val;
+        anon.vt = VT_I4;
+        anon.Anonymous.lVal = val as i32;
     }
     var
 }
@@ -1593,6 +1593,19 @@ mod tests {
                 anon.vt = VARENUM(VT_ARRAY.0 | VT_UI1.0 | VT_BYREF.0);
             }
             assert!(get_bytes_from_variant(&byref_var).is_empty());
+        }
+    }
+
+    #[test]
+    fn test_create_u32_variant_uses_vt_i4_for_wmi_cim_uint32() {
+        unsafe {
+            for val in [0u32, 1, 0x20008, 0x8000_0001, u32::MAX] {
+                let guard = VariantGuard::new(create_u32_variant(val));
+                let raw = &*guard.as_ref().Anonymous.Anonymous;
+                assert_eq!(raw.vt, VT_I4);
+                assert_eq!(raw.Anonymous.lVal, val as i32);
+                assert_eq!(get_i32_from_variant(guard.as_ref()), val as i32);
+            }
         }
     }
 }

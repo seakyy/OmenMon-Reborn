@@ -162,6 +162,26 @@ export component PowerGpuView inherits VerticalLayout {
     in-out property <string> gpu-power: "Maximum";
     in-out property <int> pl1-limit: 65;
     in-out property <int> pl4-limit: 115;
+    in-out property <bool> pl-slider-dragging: false;
+    in-out property <float> pl1-slider-val: 65;
+    in-out property <float> pl4-slider-val: 115;
+
+    init => {
+        root.pl1-slider-val = root.pl1-limit;
+        root.pl4-slider-val = root.pl4-limit;
+    }
+
+    changed pl1-limit => {
+        if Math.round(root.pl1-slider-val) != root.pl1-limit {
+            root.pl1-slider-val = root.pl1-limit;
+        }
+    }
+
+    changed pl4-limit => {
+        if Math.round(root.pl4-slider-val) != root.pl4-limit {
+            root.pl4-slider-val = root.pl4-limit;
+        }
+    }
     in-out property <bool> memory-xmp-enabled: false;
     in-out property <bool> idle-enabled: false;
     in property <int> current-refresh-hz: 60;
@@ -306,8 +326,16 @@ export component PowerGpuView inherits VerticalLayout {
                 Slider {
                     minimum: 15;
                     maximum: 150;
-                    value: root.pl1-limit;
+                    value <=> root.pl1-slider-val;
                     changed(v) => {
+                        root.pl-slider-dragging = true;
+                        root.pl1-limit = Math.round(v);
+                        if root.pl4-limit < root.pl1-limit {
+                            root.pl4-limit = root.pl1-limit;
+                        }
+                    }
+                    released(v) => {
+                        root.pl-slider-dragging = false;
                         root.pl1-limit = Math.round(v);
                         if root.pl4-limit < root.pl1-limit {
                             root.pl4-limit = root.pl1-limit;
@@ -325,8 +353,16 @@ export component PowerGpuView inherits VerticalLayout {
                 Slider {
                     minimum: 35;
                     maximum: 220;
-                    value: root.pl4-limit;
+                    value <=> root.pl4-slider-val;
                     changed(v) => {
+                        root.pl-slider-dragging = true;
+                        root.pl4-limit = Math.round(v);
+                        if root.pl1-limit > root.pl4-limit {
+                            root.pl1-limit = root.pl4-limit;
+                        }
+                    }
+                    released(v) => {
+                        root.pl-slider-dragging = false;
                         root.pl4-limit = Math.round(v);
                         if root.pl1-limit > root.pl4-limit {
                             root.pl1-limit = root.pl4-limit;
@@ -334,13 +370,17 @@ export component PowerGpuView inherits VerticalLayout {
                     }
                 }
             }
-            HorizontalLayout {
+            if !root.compact-layout : HorizontalLayout {
                 spacing: 16px;
                 alignment: space-between;
                 AuroraButton {
                     text: "Apply CPU Power Limits";
                     primary: true;
-                    clicked => { root.apply-power-limits(root.pl1-limit, root.pl4-limit); }
+                    horizontal-stretch: 0;
+                    clicked => {
+                        root.pl-slider-dragging = false;
+                        root.apply-power-limits(root.pl1-limit, root.pl4-limit);
+                    }
                 }
                 AuroraSwitch {
                     text: "Memory XMP";
@@ -356,6 +396,39 @@ export component PowerGpuView inherits VerticalLayout {
                     checked <=> root.idle-enabled;
                     toggled => {
                         root.set-idle(root.idle-enabled);
+                    }
+                }
+            }
+            if root.compact-layout : VerticalLayout {
+                spacing: 10px;
+                HorizontalLayout {
+                    alignment: start;
+                    AuroraButton {
+                        text: "Apply CPU Power Limits";
+                        primary: true;
+                        clicked => {
+                            root.pl-slider-dragging = false;
+                            root.apply-power-limits(root.pl1-limit, root.pl4-limit);
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 16px;
+                    AuroraSwitch {
+                        text: "Memory XMP";
+                        subtitle: "High-speed RAM profile";
+                        checked <=> root.memory-xmp-enabled;
+                        toggled => {
+                            root.set-memory-xmp(root.memory-xmp-enabled);
+                        }
+                    }
+                    AuroraSwitch {
+                        text: "BIOS Idle Mode";
+                        subtitle: "Lower idle power draw";
+                        checked <=> root.idle-enabled;
+                        toggled => {
+                            root.set-idle(root.idle-enabled);
+                        }
                     }
                 }
             }
