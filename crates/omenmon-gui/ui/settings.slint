@@ -44,6 +44,8 @@ export component SettingsView inherits VerticalLayout {
     in-out property <bool> use-fahrenheit: false;
     in-out property <bool> auto-config: false;
     in-out property <bool> close-window-exit: false;
+    in-out property <int> ui-update-interval-ms: 250;
+    in-out property <string> ui-update-interval-text: "250";
 
     // Task Scheduler
     in-out property <bool> task-gui-enabled: false;
@@ -56,6 +58,7 @@ export component SettingsView inherits VerticalLayout {
     callback save-settings();
     callback request-reset-defaults();
     callback toggle-sensor-use(string, bool);
+    callback set-ui-update-interval(int);
     callback set-task-enabled(string, bool);
     callback advanced-mode-changed(bool);
 
@@ -89,10 +92,14 @@ export component SettingsView inherits VerticalLayout {
                         font-size: 11px;
                     }
                 }
-                AuroraButton {
-                    text: "Save All Settings";
-                    primary: true;
-                    clicked => { root.save-settings(); }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    AuroraButton {
+                        text: "Save All Settings";
+                        primary: true;
+                        clicked => { root.save-settings(); }
+                    }
                 }
             }
 
@@ -121,6 +128,96 @@ export component SettingsView inherits VerticalLayout {
                 checked <=> root.use-fahrenheit;
                 toggled => { root.save-settings(); }
             }
+
+            Rectangle { height: 1px; background: #1e263d; }
+
+            // Live Configurable UI Update Interval (100ms - 5000ms)
+            VerticalLayout {
+                spacing: 6px;
+                HorizontalLayout {
+                    alignment: space-between;
+                    spacing: 8px;
+                    VerticalLayout {
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+                        Text {
+                            text: "UI Update Interval";
+                            color: #e2e8f0;
+                            font-size: 12px;
+                            font-weight: 500;
+                        }
+                        Text {
+                            text: "Controls live sensor & fan refresh cadence (100–5000 ms). Applies immediately without restart.";
+                            color: #7c849d;
+                            font-size: 10px;
+                            wrap: word-wrap;
+                        }
+                    }
+                    Text {
+                        text: root.ui-update-interval-ms + " ms";
+                        color: #03ef9b;
+                        font-family: "Consolas";
+                        font-size: 11px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+                    for preset in [100, 250, 500, 1000, 2000, 5000] : VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        ActionChip {
+                            text: preset >= 1000 ? Math.round(preset / 1000) + " s" : preset + " ms";
+                            active: root.ui-update-interval-ms == preset;
+                            clicked => {
+                                root.ui-update-interval-ms = preset;
+                                root.ui-update-interval-text = preset + "";
+                                root.set-ui-update-interval(preset);
+                            }
+                        }
+                    }
+                    AuroraInput {
+                        width: 68px;
+                        horizontal-stretch: 0;
+                        placeholder-text: "250";
+                        text <=> root.ui-update-interval-text;
+                        accepted(txt) => {
+                            if txt.is-float() {
+                                root.ui-update-interval-ms = Math.min(5000, Math.max(100, Math.round(txt.to-float())));
+                                root.ui-update-interval-text = root.ui-update-interval-ms + "";
+                                root.set-ui-update-interval(root.ui-update-interval-ms);
+                            }
+                        }
+                    }
+                    Text {
+                        text: "ms";
+                        color: #9ca3af;
+                        font-family: "Consolas";
+                        font-size: 11px;
+                        vertical-alignment: center;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        ActionChip {
+                            text: "Apply";
+                            active: true;
+                            clicked => {
+                                if root.ui-update-interval-text.is-float() {
+                                    root.ui-update-interval-ms = Math.min(5000, Math.max(100, Math.round(root.ui-update-interval-text.to-float())));
+                                    root.ui-update-interval-text = root.ui-update-interval-ms + "";
+                                    root.set-ui-update-interval(root.ui-update-interval-ms);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Rectangle { height: 1px; background: #1e263d; }
+
             AuroraSwitch {
                 text: "Keep Window Always on Top";
                 subtitle: "Pins OmenMon above other desktop windows while monitoring.";
@@ -171,10 +268,27 @@ export component SettingsView inherits VerticalLayout {
                     horizontal-stretch: 0;
                     Text { text: "Plugged-In (AC):"; color: #9ca3af; font-size: 12px; width: 120px; }
                 }
-                ScrollView {
-                    height: 36px;
+                if root.fan-program-names.length <= 5 : VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        for name in root.fan-program-names : ActionChip {
+                            text: name;
+                            active: root.fan-program-default == name;
+                            clicked => {
+                                root.fan-program-default = name;
+                                root.save-settings();
+                            }
+                        }
+                    }
+                }
+                if root.fan-program-names.length > 5 : ScrollView {
+                    height: 30px;
                     min-width: 100px;
                     horizontal-stretch: 1;
+                    vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                     HorizontalLayout {
                         height: 28px;
                         spacing: 8px;
@@ -197,10 +311,27 @@ export component SettingsView inherits VerticalLayout {
                     horizontal-stretch: 0;
                     Text { text: "On Battery:"; color: #9ca3af; font-size: 12px; width: 120px; }
                 }
-                ScrollView {
-                    height: 36px;
+                if root.fan-program-names.length <= 5 : VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        for name in root.fan-program-names : ActionChip {
+                            text: name;
+                            active: root.fan-program-default-alt == name;
+                            clicked => {
+                                root.fan-program-default-alt = name;
+                                root.save-settings();
+                            }
+                        }
+                    }
+                }
+                if root.fan-program-names.length > 5 : ScrollView {
+                    height: 30px;
                     min-width: 100px;
                     horizontal-stretch: 1;
+                    vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                     HorizontalLayout {
                         height: 28px;
                         spacing: 8px;
@@ -263,9 +394,13 @@ export component SettingsView inherits VerticalLayout {
                         wrap: word-wrap;
                     }
                 }
-                AuroraButton {
-                    text: "Save Thresholds";
-                    clicked => { root.save-settings(); }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    AuroraButton {
+                        text: "Save Thresholds";
+                        clicked => { root.save-settings(); }
+                    }
                 }
             }
 
@@ -495,10 +630,14 @@ export component SettingsView inherits VerticalLayout {
                         wrap: word-wrap;
                     }
                 }
-                AuroraButton {
-                    text: "Reset to Safe Defaults...";
-                    danger: true;
-                    clicked => { root.request-reset-defaults(); }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    AuroraButton {
+                        text: "Reset to Safe Defaults...";
+                        danger: true;
+                        clicked => { root.request-reset-defaults(); }
+                    }
                 }
             }
 
@@ -552,11 +691,14 @@ export component SettingsView inherits VerticalLayout {
                         wrap: word-wrap;
                     }
 
-                    // Row 1: Primary 5 sensors
+                    // Row 1: Primary 5 sensors (equal 5-column grid)
                     if root.sensors.length >= 5 : HorizontalLayout {
                         spacing: 8px;
                         for idx in [0, 1, 2, 3, 4] : Rectangle {
                             height: 58px;
+                            min-width: 0px;
+                            preferred-width: 60px;
+                            horizontal-stretch: 1;
                             background: #171d32;
                             border-radius: 6px;
                             border-width: 1px;
@@ -583,11 +725,14 @@ export component SettingsView inherits VerticalLayout {
                         }
                     }
 
-                    // Row 2: Auxiliary 4 sensors (TNT2-TNT5)
+                    // Row 2: Auxiliary 4 sensors (TNT2-TNT5), aligned 1:1 to columns 1-4 of Row 1
                     if root.sensors.length >= 9 : HorizontalLayout {
                         spacing: 8px;
                         for idx in [5, 6, 7, 8] : Rectangle {
                             height: 58px;
+                            min-width: 0px;
+                            preferred-width: 60px;
+                            horizontal-stretch: 1;
                             background: #171d32;
                             border-radius: 6px;
                             border-width: 1px;
@@ -611,6 +756,13 @@ export component SettingsView inherits VerticalLayout {
                                     horizontal-alignment: center;
                                 }
                             }
+                        }
+                        Rectangle {
+                            height: 58px;
+                            min-width: 0px;
+                            preferred-width: 60px;
+                            horizontal-stretch: 1;
+                            background: Colors.transparent;
                         }
                     }
                 }

@@ -39,7 +39,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const MONITOR_POWER_OFF: isize = 2;
 
+/// Short settle delay before issuing `SC_MONITORPOWER(MONITOR_POWER_OFF)` so mouse-up / key-up
+/// from triggering the Display Off button finishes without immediately waking the display.
+pub const DISPLAY_OFF_SETTLE_DELAY: Duration = Duration::from_millis(300);
+
 static DISPLAY_OFF_KEEP_AWAKE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` while the Win32 display-off Modern Standby keep-awake guard is actively
+/// holding `ES_SYSTEM_REQUIRED`.
+pub fn is_display_off_keep_awake_active() -> bool {
+    DISPLAY_OFF_KEEP_AWAKE_ACTIVE.load(Ordering::Acquire)
+}
 
 /// Hardware-abstracted display controller for refresh-rate switching and display standby.
 pub trait DisplayController: Send + Sync {
@@ -57,6 +67,11 @@ pub trait DisplayController: Send + Sync {
     /// When `keep_awake` is `true`, holds `ES_SYSTEM_REQUIRED` on a background thread
     /// until user input returns so Modern Standby (S0) laptops do not sleep (Issue #103).
     fn set_display_off(&self, keep_awake: bool) -> Result<()>;
+
+    /// Returns `true` while the controller's display-off Modern Standby keep-awake guard is active.
+    fn is_display_off_keep_awake_active(&self) -> bool {
+        false
+    }
 
     /// Applies the configured high refresh rate preset (or nearest supported rate if listed).
     fn set_refresh_rate_high(&self, cfg: &AppConfig) -> Result<u32> {
@@ -270,40 +285,30 @@ impl DisplayController for Win32DisplayController {
     }
 
     fn set_display_off(&self, keep_awake: bool) -> Result<()> {
-        if keep_awake
-            && DISPLAY_OFF_KEEP_AWAKE_ACTIVE
+        if keep_awake {
+            if DISPLAY_OFF_KEEP_AWAKE_ACTIVE
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
-        {
-            let spawned = std::thread::Builder::new()
-                .name("omenmon-display-keep-awake".into())
-                .spawn(run_display_off_keep_awake);
-            if spawned.is_err() {
-                DISPLAY_OFF_KEEP_AWAKE_ACTIVE.store(false, Ordering::Release);
-            }
-        }
-
-        unsafe {
-            // Avoid HWND_BROADCAST (which wakes/blocks unrelated top-level windows);
-            // target the active foreground window or desktop window per Win32 guidance.
-            let fg = GetForegroundWindow();
-            let target_hwnd = if !fg.0.is_null() {
-                fg
+            {
+                let spawned = std::thread::Builder::new()
+                    .name("omenmon-display-keep-awake".into())
+                    .spawn(run_display_off_keep_awake);
+                if spawned.is_err() {
+                    DISPLAY_OFF_KEEP_AWAKE_ACTIVE.store(false, Ordering::Release);
+                    send_monitor_power_off();
+                }
             } else {
-                GetDesktopWindow()
-            };
-            let mut _result = 0usize;
-            let _ = SendMessageTimeoutW(
-                target_hwnd,
-                WM_SYSCOMMAND,
-                WPARAM(SC_MONITORPOWER as usize),
-                LPARAM(MONITOR_POWER_OFF),
-                SMTO_ABORTIFHUNG,
-                2000,
-                Some(&mut _result),
-            );
+                // Keep-awake thread is already running; still schedule the settled power-off.
+                spawn_settled_monitor_power_off();
+            }
+        } else {
+            spawn_settled_monitor_power_off();
         }
         Ok(())
+    }
+
+    fn is_display_off_keep_awake_active(&self) -> bool {
+        is_display_off_keep_awake_active()
     }
 
     fn reload_color_settings(&self) -> Result<()> {
@@ -337,6 +342,42 @@ impl Drop for KeepAwakeResetGuard {
     }
 }
 
+fn send_monitor_power_off() {
+    unsafe {
+        // Avoid HWND_BROADCAST (which wakes/blocks unrelated top-level windows);
+        // target the active foreground window or desktop window per Win32 guidance.
+        let fg = GetForegroundWindow();
+        let target_hwnd = if !fg.0.is_null() {
+            fg
+        } else {
+            GetDesktopWindow()
+        };
+        let mut _result = 0usize;
+        let _ = SendMessageTimeoutW(
+            target_hwnd,
+            WM_SYSCOMMAND,
+            WPARAM(SC_MONITORPOWER as usize),
+            LPARAM(MONITOR_POWER_OFF),
+            SMTO_ABORTIFHUNG,
+            2000,
+            Some(&mut _result),
+        );
+    }
+}
+
+fn spawn_settled_monitor_power_off() {
+    let spawned = std::thread::Builder::new()
+        .name("omenmon-display-off".into())
+        .spawn(|| {
+            std::thread::sleep(DISPLAY_OFF_SETTLE_DELAY);
+            send_monitor_power_off();
+        });
+    if spawned.is_err() {
+        std::thread::sleep(DISPLAY_OFF_SETTLE_DELAY);
+        send_monitor_power_off();
+    }
+}
+
 fn run_display_off_keep_awake() {
     let mut guard = KeepAwakeResetGuard { held: false };
     unsafe {
@@ -350,8 +391,13 @@ fn run_display_off_keep_awake() {
         }
     }
 
-    // Let the triggering click / keypress age out before capturing baseline input tick.
-    std::thread::sleep(Duration::from_secs(1));
+    // Let button mouse-up / key-up settle before powering off the monitor so the release event
+    // never immediately wakes the display back up.
+    std::thread::sleep(DISPLAY_OFF_SETTLE_DELAY);
+    send_monitor_power_off();
+
+    // Let any trailing cursor micro-movement age out before capturing baseline input tick.
+    std::thread::sleep(Duration::from_millis(700));
 
     let mut info = LASTINPUTINFO {
         cbSize: size_of::<LASTINPUTINFO>() as u32,
@@ -634,5 +680,9 @@ mod tests {
         assert!(ctrl.reload_color_settings().is_ok());
         // Default restart_system returns explicit unsupported error on mocks (never silently pretends to reboot)
         assert!(ctrl.restart_system().is_err());
+        // Default keep-awake status reports false unless overridden / active on Win32
+        assert!(!ctrl.is_display_off_keep_awake_active());
+        assert!(!Win32DisplayController::new().is_display_off_keep_awake_active());
+        assert!(DISPLAY_OFF_SETTLE_DELAY >= Duration::from_millis(200));
     }
 }

@@ -124,13 +124,17 @@ export component LightingView inherits VerticalLayout {
                         wrap: word-wrap;
                     }
                 }
-                AuroraSwitch {
-                    text: root.backlight-enabled ? "Backlight ON" : "Backlight OFF";
-                    stretch-label: false;
+                VerticalLayout {
+                    alignment: center;
                     horizontal-stretch: 0;
-                    enabled: root.kbd-backlight-supported;
-                    checked <=> root.backlight-enabled;
-                    toggled => { root.toggle-backlight(); }
+                    AuroraSwitch {
+                        text: root.backlight-enabled ? "Backlight ON" : "Backlight OFF";
+                        stretch-label: false;
+                        horizontal-stretch: 0;
+                        enabled: root.kbd-backlight-supported;
+                        checked <=> root.backlight-enabled;
+                        toggled => { root.toggle-backlight(); }
+                    }
                 }
             }
 
@@ -297,10 +301,9 @@ export component LightingView inherits VerticalLayout {
                 }
             }
 
-            // RGB Sliders + Live Preview Swatch
+            // RGB Sliders + Live Preview Swatch (single-layer disabled dimming — no opacity compounding!)
             HorizontalLayout {
                 spacing: 14px;
-                opacity: root.kbd-color-supported ? 1.0 : 0.45;
 
                 // Live Preview Swatch
                 VerticalLayout {
@@ -309,7 +312,8 @@ export component LightingView inherits VerticalLayout {
                         width: 64px;
                         height: 68px;
                         border-radius: 8px;
-                        background: Colors.rgb(root.slider-r, root.slider-g, root.slider-b);
+                        opacity: root.kbd-color-supported ? 1.0 : 0.48;
+                        background: root.kbd-color-supported ? Colors.rgb(root.slider-r, root.slider-g, root.slider-b) : #263047;
                         border-width: 2px;
                         border-color: #2c3758;
                     }
@@ -320,7 +324,7 @@ export component LightingView inherits VerticalLayout {
                     horizontal-stretch: 1;
                     HorizontalLayout {
                         spacing: 10px;
-                        Text { text: "R: " + root.slider-r; color: #f87171; font-family: "Consolas"; width: 52px; font-size: 12px; vertical-alignment: center; }
+                        Text { text: "R: " + root.slider-r; color: root.kbd-color-supported ? #f87171 : #64748b; font-family: "Consolas"; width: 52px; font-size: 12px; vertical-alignment: center; }
                         Slider {
                             enabled: root.kbd-color-supported;
                             minimum: 0;
@@ -332,7 +336,7 @@ export component LightingView inherits VerticalLayout {
                     }
                     HorizontalLayout {
                         spacing: 10px;
-                        Text { text: "G: " + root.slider-g; color: #03ef9b; font-family: "Consolas"; width: 52px; font-size: 12px; vertical-alignment: center; }
+                        Text { text: "G: " + root.slider-g; color: root.kbd-color-supported ? #03ef9b : #64748b; font-family: "Consolas"; width: 52px; font-size: 12px; vertical-alignment: center; }
                         Slider {
                             enabled: root.kbd-color-supported;
                             minimum: 0;
@@ -344,7 +348,7 @@ export component LightingView inherits VerticalLayout {
                     }
                     HorizontalLayout {
                         spacing: 10px;
-                        Text { text: "B: " + root.slider-b; color: #60a5fa; font-family: "Consolas"; width: 52px; font-size: 12px; vertical-alignment: center; }
+                        Text { text: "B: " + root.slider-b; color: root.kbd-color-supported ? #60a5fa : #64748b; font-family: "Consolas"; width: 52px; font-size: 12px; vertical-alignment: center; }
                         Slider {
                             enabled: root.kbd-color-supported;
                             minimum: 0;
@@ -360,7 +364,6 @@ export component LightingView inherits VerticalLayout {
             HorizontalLayout {
                 spacing: 8px;
                 alignment: start;
-                opacity: root.kbd-color-supported ? 1.0 : 0.45;
                 AuroraButton {
                     text: "Apply to Zone";
                     primary: true;
@@ -380,17 +383,17 @@ export component LightingView inherits VerticalLayout {
                         root.set-all-zones-rgb(root.slider-r, root.slider-g, root.slider-b);
                     }
                 }
-                // Quick Swatches (centered cleanly inside HorizontalLayout)
+                // Quick Swatches (desaturated cleanly when RGB unsupported)
                 VerticalLayout {
                     alignment: center;
                     HorizontalLayout {
                         spacing: 8px;
-                        Rectangle { width: 24px; height: 24px; border-radius: 12px; background: #03ef9b; TouchArea { enabled: root.kbd-color-supported; clicked => { root.rgb-slider-dragging = false; root.slider-r = 3; root.slider-g = 239; root.slider-b = 155; root.hex-dirty = false; root.set-zone-rgb(root.selected-zone, 3, 239, 155); } mouse-cursor: pointer; } }
-                        Rectangle { width: 24px; height: 24px; border-radius: 12px; background: #4182c9; TouchArea { enabled: root.kbd-color-supported; clicked => { root.rgb-slider-dragging = false; root.slider-r = 65; root.slider-g = 130; root.slider-b = 201; root.hex-dirty = false; root.set-zone-rgb(root.selected-zone, 65, 130, 201); } mouse-cursor: pointer; } }
-                        Rectangle { width: 24px; height: 24px; border-radius: 12px; background: #8804ff; TouchArea { enabled: root.kbd-color-supported; clicked => { root.rgb-slider-dragging = false; root.slider-r = 136; root.slider-g = 4; root.slider-b = 255; root.hex-dirty = false; root.set-zone-rgb(root.selected-zone, 136, 4, 255); } mouse-cursor: pointer; } }
-                        Rectangle { width: 24px; height: 24px; border-radius: 12px; background: #ff2a5f; TouchArea { enabled: root.kbd-color-supported; clicked => { root.rgb-slider-dragging = false; root.slider-r = 255; root.slider-g = 42; root.slider-b = 95; root.hex-dirty = false; root.set-zone-rgb(root.selected-zone, 255, 42, 95); } mouse-cursor: pointer; } }
-                        Rectangle { width: 24px; height: 24px; border-radius: 12px; background: #f59e0b; TouchArea { enabled: root.kbd-color-supported; clicked => { root.rgb-slider-dragging = false; root.slider-r = 245; root.slider-g = 158; root.slider-b = 11; root.hex-dirty = false; root.set-zone-rgb(root.selected-zone, 245, 158, 11); } mouse-cursor: pointer; } }
-                        Rectangle { width: 24px; height: 24px; border-radius: 12px; background: #ffffff; TouchArea { enabled: root.kbd-color-supported; clicked => { root.rgb-slider-dragging = false; root.slider-r = 255; root.slider-g = 255; root.slider-b = 255; root.hex-dirty = false; root.set-zone-rgb(root.selected-zone, 255, 255, 255); } mouse-cursor: pointer; } }
+                        Rectangle { width: 24px; height: 24px; border-radius: 12px; opacity: root.kbd-color-supported ? 1.0 : 0.45; background: root.kbd-color-supported ? #03ef9b : #334155; TouchArea { enabled: root.kbd-color-supported; clicked => { root.rgb-slider-dragging = false; root.slider-r = 3; root.slider-g = 239; root.slider-b = 155; root.hex-dirty = false; root.set-zone-rgb(root.selected-zone, 3, 239, 155); } mouse-cursor: root.kbd-color-supported ? pointer : default; } }
+                        Rectangle { width: 24px; height: 24px; border-radius: 12px; opacity: root.kbd-color-supported ? 1.0 : 0.45; background: root.kbd-color-supported ? #4182c9 : #334155; TouchArea { enabled: root.kbd-color-supported; clicked => { root.rgb-slider-dragging = false; root.slider-r = 65; root.slider-g = 130; root.slider-b = 201; root.hex-dirty = false; root.set-zone-rgb(root.selected-zone, 65, 130, 201); } mouse-cursor: root.kbd-color-supported ? pointer : default; } }
+                        Rectangle { width: 24px; height: 24px; border-radius: 12px; opacity: root.kbd-color-supported ? 1.0 : 0.45; background: root.kbd-color-supported ? #8804ff : #334155; TouchArea { enabled: root.kbd-color-supported; clicked => { root.rgb-slider-dragging = false; root.slider-r = 136; root.slider-g = 4; root.slider-b = 255; root.hex-dirty = false; root.set-zone-rgb(root.selected-zone, 136, 4, 255); } mouse-cursor: root.kbd-color-supported ? pointer : default; } }
+                        Rectangle { width: 24px; height: 24px; border-radius: 12px; opacity: root.kbd-color-supported ? 1.0 : 0.45; background: root.kbd-color-supported ? #ff2a5f : #334155; TouchArea { enabled: root.kbd-color-supported; clicked => { root.rgb-slider-dragging = false; root.slider-r = 255; root.slider-g = 42; root.slider-b = 95; root.hex-dirty = false; root.set-zone-rgb(root.selected-zone, 255, 42, 95); } mouse-cursor: root.kbd-color-supported ? pointer : default; } }
+                        Rectangle { width: 24px; height: 24px; border-radius: 12px; opacity: root.kbd-color-supported ? 1.0 : 0.45; background: root.kbd-color-supported ? #f59e0b : #334155; TouchArea { enabled: root.kbd-color-supported; clicked => { root.rgb-slider-dragging = false; root.slider-r = 245; root.slider-g = 158; root.slider-b = 11; root.hex-dirty = false; root.set-zone-rgb(root.selected-zone, 245, 158, 11); } mouse-cursor: root.kbd-color-supported ? pointer : default; } }
+                        Rectangle { width: 24px; height: 24px; border-radius: 12px; opacity: root.kbd-color-supported ? 1.0 : 0.45; background: root.kbd-color-supported ? #ffffff : #334155; TouchArea { enabled: root.kbd-color-supported; clicked => { root.rgb-slider-dragging = false; root.slider-r = 255; root.slider-g = 255; root.slider-b = 255; root.hex-dirty = false; root.set-zone-rgb(root.selected-zone, 255, 255, 255); } mouse-cursor: root.kbd-color-supported ? pointer : default; } }
                     }
                 }
             }
@@ -427,16 +430,15 @@ export component LightingView inherits VerticalLayout {
         }
     }
 
-    // Card 2: Color Presets & Brightness/Animation Controls
+    // Card 2: Color Presets & Brightness/Animation Controls (no outer opacity compounding!)
     Card {
         VerticalLayout {
             padding: 16px;
             spacing: 12px;
-            opacity: root.kbd-color-supported ? 1.0 : 0.45;
 
             Text {
                 text: "Color Presets & Effects";
-                color: #f5f7fb;
+                color: root.kbd-color-supported ? #f5f7fb : #64748b;
                 font-size: 14px;
                 font-weight: 700;
             }
@@ -445,15 +447,35 @@ export component LightingView inherits VerticalLayout {
                 VerticalLayout {
                     alignment: center;
                     horizontal-stretch: 0;
-                    Text { text: "Presets:"; color: #9ca3af; font-size: 12px; }
+                    Text { text: "Presets:"; color: root.kbd-color-supported ? #9ca3af : #64748b; font-size: 12px; }
                 }
-                ScrollView {
-                    height: 36px;
-                    min-width: 100px;
+                if root.color-preset-names.length <= 6 : VerticalLayout {
+                    alignment: center;
                     horizontal-stretch: 1;
                     HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
+                        for name in root.color-preset-names : ActionChip {
+                            text: name;
+                            enabled: root.kbd-color-supported;
+                            active: root.selected-preset-name == name;
+                            clicked => {
+                                root.selected-preset-name = name;
+                                root.preset-name-input = name;
+                                root.hex-dirty = false;
+                                root.apply-color-preset(name);
+                            }
+                        }
+                    }
+                }
+                if root.color-preset-names.length > 6 : ScrollView {
+                    height: 30px;
+                    min-width: 100px;
+                    horizontal-stretch: 1;
+                    vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+                    HorizontalLayout {
                         height: 28px;
-                        spacing: 8px;
+                        spacing: 6px;
                         alignment: start;
                         for name in root.color-preset-names : ActionChip {
                             text: name;
@@ -507,7 +529,7 @@ export component LightingView inherits VerticalLayout {
             }
             HorizontalLayout {
                 spacing: 12px;
-                Text { text: "Brightness: " + root.backlight-brightness + "%"; color: #d1d5db; width: 112px; font-size: 12px; vertical-alignment: center; }
+                Text { text: "Brightness: " + root.backlight-brightness + "%"; color: root.kbd-color-supported ? #d1d5db : #64748b; width: 112px; font-size: 12px; vertical-alignment: center; }
                 Slider {
                     enabled: root.kbd-color-supported;
                     minimum: 0;
@@ -527,7 +549,7 @@ export component LightingView inherits VerticalLayout {
             HorizontalLayout {
                 spacing: 8px;
                 alignment: start;
-                Text { text: "Effect:"; color: #9ca3af; font-size: 12px; vertical-alignment: center; }
+                Text { text: "Effect:"; color: root.kbd-color-supported ? #9ca3af : #64748b; font-size: 12px; vertical-alignment: center; }
                 ActionChip { text: "Static"; enabled: root.kbd-color-supported; active: root.anim-mode == 0; clicked => { root.anim-mode = 0; root.set-animation(0, root.anim-speed); } }
                 ActionChip { text: "Breathing"; enabled: root.kbd-color-supported; active: root.anim-mode == 1; clicked => { root.anim-mode = 1; root.set-animation(1, root.anim-speed); } }
                 ActionChip { text: "Color Cycle"; enabled: root.kbd-color-supported; active: root.anim-mode == 2; clicked => { root.anim-mode = 2; root.set-animation(2, root.anim-speed); } }

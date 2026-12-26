@@ -766,7 +766,7 @@ mod tests {
             "OmenMon: CPU 65°C | GPU N/A | Quiet"
         );
 
-        snap.config.temperature_use_fahrenheit = true;
+        Arc::make_mut(&mut snap.config).temperature_use_fahrenheit = true;
         snap.gpu_parked = false;
         snap.gpu_temp_c = 50;
         snap.guards.thermal_panic_active = true;

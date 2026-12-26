@@ -206,7 +206,7 @@
                 </Level>
                 <Level Temperature="84">
                     <Cpu>55</Cpu>
-                    <Gpu>57</Gpu>
+                    <Gpu>55</Gpu>
                 </Level>
             </Program>
             <Program Name="Silent">
@@ -246,7 +246,7 @@
                 </Level>
                 <Level Temperature="85">
                     <Cpu>55</Cpu>
-                    <Gpu>57</Gpu>
+                    <Gpu>55</Gpu>
                 </Level>
             </Program>
         </FanPrograms>
@@ -1624,7 +1624,10 @@
         <!-- Update Interval -->
         <UpdateIconInterval>3</UpdateIconInterval>
         <UpdateMonitorInterval>3</UpdateMonitorInterval>
+        <UpdateMonitorIntervalMs>250</UpdateMonitorIntervalMs>
         <UpdateProgramInterval>15</UpdateProgramInterval>
+        <!-- Advanced UI Mode (reveals raw EC Inspector and expert controls) -->
+        <AdvancedMode>false</AdvancedMode>
     </Config>
     <!-- Localizable Messages -->
     <Messages>

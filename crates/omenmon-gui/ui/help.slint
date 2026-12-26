@@ -196,17 +196,21 @@ export component HelpView inherits VerticalLayout {
                         wrap: word-wrap;
                     }
                 }
-                HorizontalLayout {
-                    spacing: 6px;
-                    alignment: end;
-                    ActionChip {
-                        text: root.raw-markdown-mode ? "Formatted View" : "Raw Markdown";
-                        active: root.raw-markdown-mode;
-                        clicked => { root.raw-markdown-mode = !root.raw-markdown-mode; }
-                    }
-                    ActionChip {
-                        text: "Copy Page";
-                        clicked => { root.copy-text(root.page-markdown); }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: end;
+                        ActionChip {
+                            text: root.raw-markdown-mode ? "Formatted View" : "Raw Markdown";
+                            active: root.raw-markdown-mode;
+                            clicked => { root.raw-markdown-mode = !root.raw-markdown-mode; }
+                        }
+                        ActionChip {
+                            text: "Copy Page";
+                            clicked => { root.copy-text(root.page-markdown); }
+                        }
                     }
                 }
             }
@@ -408,9 +412,13 @@ export component HelpView inherits VerticalLayout {
                                 horizontal-stretch: 1;
                                 wrap: word-wrap;
                             }
-                            ActionChip {
-                                text: "Copy";
-                                clicked => { root.copy-text(blk.text); }
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 0;
+                                ActionChip {
+                                    text: "Copy";
+                                    clicked => { root.copy-text(blk.text); }
+                                }
                             }
                         }
                     }
@@ -434,10 +442,24 @@ export component HelpView inherits VerticalLayout {
                                 font-weight: 700;
                             }
                         }
-                        ScrollView {
-                            height: 36px;
+                        if root.page-see-also.length <= 6 : VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 1;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: start;
+                                for ref-topic in root.page-see-also : ActionChip {
+                                    text: ref-topic;
+                                    active-accent: #4182c9;
+                                    clicked => { root.select-topic(ref-topic); }
+                                }
+                            }
+                        }
+                        if root.page-see-also.length > 6 : ScrollView {
+                            height: 30px;
                             min-width: 100px;
                             horizontal-stretch: 1;
+                            vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                             HorizontalLayout {
                                 height: 28px;
                                 spacing: 6px;

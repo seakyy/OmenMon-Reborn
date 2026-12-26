@@ -1,14 +1,12 @@
 use crate::error::{BiosError, BiosResult, OmenError, Result};
 use crate::hw::bios_types::BiosCmd;
 use crate::hw::traits::BiosClient;
-use crate::os::com::{ensure_thread_com_mta, set_wmi_proxy_blanket};
+use crate::os::com::{create_bstr_variant, ensure_thread_com_mta, set_wmi_proxy_blanket};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use windows::core::BSTR;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
-use windows::Win32::System::Variant::{
-    VariantClear, VariantInit, VARIANT, VT_BSTR, VT_I4, VT_UI1, VT_UI4,
-};
+use windows::Win32::System::Variant::{VariantClear, VariantInit, VT_BSTR, VT_I4, VT_UI1, VT_UI4};
 use windows::Win32::System::Wmi::{
     IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator, WBEM_FLAG_FORWARD_ONLY,
     WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_GENERIC_FLAG_TYPE, WBEM_INFINITE,
@@ -114,6 +112,56 @@ impl BiosBatterySetting {
     }
 }
 
+/// Combined HP Battery Care / Adaptive Battery Extender state derived from a single
+/// `HP_BIOSSetting` WMI enumeration (avoiding 3 separate full-table queries at startup).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatteryCareStatusSnapshot {
+    pub limit: Option<BatteryCareLimit>,
+    pub detected_setting_name: Option<String>,
+    pub adaptive_battery_extender: Option<bool>,
+}
+
+/// Extracts `limit`, `detected_setting_name`, and `adaptive_battery_extender` from an already
+/// fetched slice of `HP_BIOSSetting` entries without issuing additional WMI queries.
+pub fn extract_battery_care_status(settings: &[BiosBatterySetting]) -> BatteryCareStatusSnapshot {
+    let battery_care_row = settings
+        .iter()
+        .find(|s| s.name.eq_ignore_ascii_case(BATTERY_CARE_SETTING_NAME))
+        .or_else(|| {
+            settings
+                .iter()
+                .find(|s| s.name.to_ascii_lowercase().contains("battery care"))
+        });
+
+    let abe_row = settings
+        .iter()
+        .find(|s| s.name.eq_ignore_ascii_case(ADAPTIVE_BATTERY_EXTENDER_SETTING_NAME));
+
+    let adaptive_battery_extender = abe_row.and_then(|s| parse_enable_disable(&s.raw_value));
+
+    let detected_setting_name = battery_care_row
+        .map(|s| s.name.clone())
+        .or_else(|| abe_row.map(|s| s.name.clone()));
+
+    let limit = if let Some(found) = battery_care_row {
+        BatteryCareLimit::parse_str(&found.raw_value)
+    } else {
+        adaptive_battery_extender.map(|enabled| {
+            if enabled {
+                BatteryCareLimit::Percent80
+            } else {
+                BatteryCareLimit::Percent100
+            }
+        })
+    };
+
+    BatteryCareStatusSnapshot {
+        limit,
+        detected_setting_name,
+        adaptive_battery_extender,
+    }
+}
+
 /// Decodes the unsigned return code from `HP_BIOSSettingInterface.SetBiosSetting`.
 pub fn describe_hp_bios_setting_return_code(code: u32) -> &'static str {
     match code {
@@ -198,6 +246,13 @@ pub trait BatteryCareClient: Send + Sync {
             return Ok(Some(s.name.clone()));
         }
         Ok(None)
+    }
+
+    /// Queries `limit`, `detected_setting_name`, and `adaptive_battery_extender` in a single
+    /// `HP_BIOSSetting` WMI enumeration instead of 3 separate full-table queries.
+    fn get_status_snapshot(&self) -> Result<BatteryCareStatusSnapshot> {
+        let settings = self.list_battery_settings()?;
+        Ok(extract_battery_care_status(&settings))
     }
 }
 
@@ -285,7 +340,7 @@ impl WmiBatteryCareTransport {
 unsafe fn query_interface_relpath(services: &IWbemServices) -> Option<String> {
     unsafe {
         let lang = BSTR::from("WQL");
-        let query = BSTR::from("SELECT __RELPATH FROM HP_BIOSSettingInterface");
+        let query = BSTR::from("SELECT __RELPATH, InstanceName FROM HP_BIOSSettingInterface");
         let enumerator = services
             .ExecQuery(
                 &lang,
@@ -304,7 +359,16 @@ unsafe fn query_interface_relpath(services: &IWbemServices) -> Option<String> {
             && count > 0
             && let Some(obj) = objs[0].as_ref()
         {
-            return get_bstr_property(obj, "__RELPATH").filter(|s| !s.is_empty());
+            if let Some(relpath) = get_bstr_property(obj, "__RELPATH").filter(|s| !s.is_empty()) {
+                return Some(relpath);
+            }
+            if let Some(inst) = get_bstr_property(obj, "InstanceName").filter(|s| !s.is_empty()) {
+                let escaped = inst.replace('\\', "\\\\");
+                return Some(format!(
+                    r#"{}.InstanceName="{}""#,
+                    HP_BIOS_SETTING_INTERFACE_CLASS, escaped
+                ));
+            }
         }
         None
     }
@@ -588,16 +652,6 @@ pub fn legacy_set_battery_care(bios: &dyn BiosClient, enable_80_percent: bool) -
 pub fn legacy_get_battery_care(bios: &dyn BiosClient) -> BiosResult<bool> {
     let data = bios.send_raw(BiosCmd::Default as u32, 0x24, &[0, 0, 0, 0], 4)?;
     Ok(data.first().map(|&b| b != 0).unwrap_or(false))
-}
-
-unsafe fn create_bstr_variant(val: &str) -> VARIANT {
-    let mut var = unsafe { VariantInit() };
-    unsafe {
-        let anon = &mut *var.Anonymous.Anonymous;
-        anon.vt = VT_BSTR;
-        anon.Anonymous.bstrVal = std::mem::ManuallyDrop::new(BSTR::from(val));
-    }
-    var
 }
 
 unsafe fn put_bstr_property(obj: &IWbemClassObject, name: &str, value: &str) -> Result<()> {
@@ -1031,5 +1085,79 @@ mod tests {
         assert_eq!(calls[0], (BiosCmd::Default as u32, 0x24, vec![1, 0, 0, 0], 0));
         assert_eq!(calls[1], (BiosCmd::Default as u32, 0x24, vec![1, 0, 0, 0], 4));
         assert_eq!(calls[2], (BiosCmd::Default as u32, 0x24, vec![1, 1, 0, 0], 0));
+    }
+
+    #[test]
+    fn test_battery_care_bstr_variant_empty_password_is_non_null() {
+        use windows::Win32::Foundation::SysStringLen;
+
+        unsafe {
+            let mut empty_pw = create_bstr_variant("");
+            {
+                let raw = &*empty_pw.Anonymous.Anonymous;
+                assert_eq!(raw.vt, VT_BSTR);
+                let raw_ptr: *const u16 = std::mem::transmute_copy(&raw.Anonymous.bstrVal);
+                assert!(!raw_ptr.is_null(), "empty BSTR pointer must be non-null");
+                assert_eq!(SysStringLen(&raw.Anonymous.bstrVal), 0);
+            }
+            VariantClear(&mut empty_pw).expect("VariantClear empty password BSTR");
+
+            let mut non_empty = create_bstr_variant("test123");
+            {
+                let raw = &*non_empty.Anonymous.Anonymous;
+                assert_eq!(raw.vt, VT_BSTR);
+                let raw_ptr: *const u16 = std::mem::transmute_copy(&raw.Anonymous.bstrVal);
+                assert!(!raw_ptr.is_null(), "non-empty BSTR pointer must be non-null");
+                assert_eq!(SysStringLen(&raw.Anonymous.bstrVal), 7);
+                assert_eq!(raw.Anonymous.bstrVal.to_string(), "test123");
+            }
+            VariantClear(&mut non_empty).expect("VariantClear non-empty BSTR");
+        }
+    }
+
+    #[test]
+    fn test_get_status_snapshot_executes_single_wmi_enumeration() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingTransport {
+            rows: Vec<(String, String)>,
+            queries: AtomicUsize,
+        }
+        impl BatteryCareTransport for CountingTransport {
+            fn query_all_bios_settings(&self) -> Result<Vec<(String, String)>> {
+                self.queries.fetch_add(1, Ordering::SeqCst);
+                Ok(self.rows.clone())
+            }
+            fn invoke_set_bios_setting(&self, _: &str, _: &str, _: &str) -> Result<u32> {
+                Ok(0)
+            }
+        }
+
+        let transport = Arc::new(CountingTransport {
+            rows: vec![
+                ("Battery Care Function".into(), "50%,*80%,100%".into()),
+                ("Adaptive Battery Extender".into(), "Enable".into()),
+            ],
+            queries: AtomicUsize::new(0),
+        });
+        struct ArcWrap(Arc<CountingTransport>);
+        impl BatteryCareTransport for ArcWrap {
+            fn query_all_bios_settings(&self) -> Result<Vec<(String, String)>> {
+                self.0.query_all_bios_settings()
+            }
+            fn invoke_set_bios_setting(&self, n: &str, v: &str, p: &str) -> Result<u32> {
+                self.0.invoke_set_bios_setting(n, v, p)
+            }
+        }
+
+        let client = WmiBatteryCareClient::with_transport(Box::new(ArcWrap(transport.clone())));
+        let snap = client.get_status_snapshot().unwrap();
+        assert_eq!(transport.queries.load(Ordering::SeqCst), 1);
+        assert_eq!(snap.limit, Some(BatteryCareLimit::Percent80));
+        assert_eq!(
+            snap.detected_setting_name.as_deref(),
+            Some("Battery Care Function")
+        );
+        assert_eq!(snap.adaptive_battery_extender, Some(true));
     }
 }

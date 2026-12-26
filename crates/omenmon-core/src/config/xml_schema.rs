@@ -273,6 +273,8 @@ pub fn parse_omenmon_xml(xml: &str) -> Result<AppConfig> {
     let mut saw_key_action = false;
     let mut cur_custom_preset = CustomPresetConfig::default();
     let mut saw_custom_preset = false;
+    let mut saw_update_monitor_interval = false;
+    let mut saw_update_monitor_interval_ms = false;
 
     loop {
         match reader.read_event() {
@@ -489,7 +491,14 @@ pub fn parse_omenmon_xml(xml: &str) -> Result<AppConfig> {
                     }
                     ParseContext::Other(tag) => {
                         match parent {
-                            ParseContext::Config => apply_config_scalar(&mut cfg, &tag, &val),
+                            ParseContext::Config => {
+                                if tag == "UpdateMonitorInterval" {
+                                    saw_update_monitor_interval = true;
+                                } else if tag == "UpdateMonitorIntervalMs" {
+                                    saw_update_monitor_interval_ms = true;
+                                }
+                                apply_config_scalar(&mut cfg, &tag, &val);
+                            }
                             ParseContext::KeyCustomAction => {
                                 apply_key_action_field(&mut cur_key_action, &tag, &val);
                             }
@@ -559,6 +568,11 @@ pub fn parse_omenmon_xml(xml: &str) -> Result<AppConfig> {
     }
     if saw_custom_preset {
         cfg.custom_preset = cur_custom_preset;
+    }
+    // Backward compatibility: existing OmenMon.xml files specifying only legacy
+    // <UpdateMonitorInterval> (seconds) without <UpdateMonitorIntervalMs> derive ms from seconds.
+    if !saw_update_monitor_interval_ms && saw_update_monitor_interval {
+        cfg.update_monitor_interval_ms = u32::from(cfg.update_monitor_interval).saturating_mul(1000);
     }
 
     cfg.sanitize_bounds();
@@ -919,9 +933,19 @@ fn apply_config_scalar(cfg: &mut AppConfig, tag: &str, val: &str) {
                 cfg.update_monitor_interval = v;
             }
         }
+        "UpdateMonitorIntervalMs" => {
+            if let Some(v) = parse_u32_conv(val) {
+                cfg.update_monitor_interval_ms = v;
+            }
+        }
         "UpdateProgramInterval" => {
             if let Some(v) = parse_u16_conv(val) {
                 cfg.update_program_interval = v;
+            }
+        }
+        "AdvancedMode" => {
+            if let Some(b) = parse_bool_conv(val) {
+                cfg.advanced_mode = b;
             }
         }
         _ => {}
@@ -1495,9 +1519,15 @@ pub fn serialize_omenmon_xml(cfg: &AppConfig) -> Result<String> {
     )?;
     write_text_elem(
         &mut writer,
+        "UpdateMonitorIntervalMs",
+        &cfg.update_monitor_interval_ms.to_string(),
+    )?;
+    write_text_elem(
+        &mut writer,
         "UpdateProgramInterval",
         &cfg.update_program_interval.to_string(),
     )?;
+    write_bool_elem(&mut writer, "AdvancedMode", cfg.advanced_mode)?;
 
     writer
         .write_event(Event::End(BytesEnd::new("Config")))

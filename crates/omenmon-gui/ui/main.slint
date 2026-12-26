@@ -19,7 +19,7 @@ export {
 
 export component MainWindow inherits Window {
     title: "OmenMon Reborn v2.0.0";
-    icon: @image-url("../../../Resources/Logo.png");
+    icon: @image-url("../../../Resources/Logo128.png");
     preferred-width: 1100px;
     preferred-height: 720px;
     min-width: 880px;
@@ -90,6 +90,7 @@ export component MainWindow inherits Window {
     in-out property <string> gpu-rpm-str: "0";
     in-out property <float> gpu-rpm-progress: 0.0;
     in-out property <[SensorItem]> sensors;
+    in-out property <bool> show-all-sensors: false;
 
     // Fan control & curves
     in-out property <string> current-fan-mode: "Default";
@@ -187,6 +188,8 @@ export component MainWindow inherits Window {
     in-out property <bool> icon-dyn-bg: false;
     in-out property <bool> auto-config: false;
     in-out property <bool> close-window-exit: false;
+    in-out property <int> ui-update-interval-ms: 250;
+    in-out property <string> ui-update-interval-text: "250";
     in-out property <bool> task-gui-enabled: false;
     in-out property <bool> task-key-enabled: false;
     in-out property <bool> task-mux-enabled: false;
@@ -273,6 +276,9 @@ export component MainWindow inherits Window {
     callback reset-safe-defaults();
     callback toggle-fahrenheit();
     callback toggle-sensor-use(string, bool);
+    callback toggle-show-all-sensors(bool);
+    callback set-ui-update-interval(int);
+    callback toggle-advanced-mode(bool);
     callback set-task-enabled(string, bool);
 
     callback help-search-changed(string);
@@ -341,14 +347,14 @@ export component MainWindow inherits Window {
 
                 VerticalLayout {
                     padding: 12px;
-                    spacing: 4px;
+                    spacing: 6px;
 
                     HorizontalLayout {
                         spacing: 9px;
                         alignment: start;
-                        padding-bottom: 8px;
+                        padding-bottom: 6px;
                         Image {
-                            source: @image-url("../../../Resources/Logo.png");
+                            source: @image-url("../../../Resources/Logo128.png");
                             width: 28px;
                             height: 28px;
                             image-fit: contain;
@@ -399,7 +405,7 @@ export component MainWindow inherits Window {
                     }
                     NavItem { title: "Help & Manual"; glyph: "?"; active: root.active-tab == 6; clicked => { root.active-tab = 6; root.active-tab-changed(6); idle-focus.focus(); } }
 
-                    Rectangle { }
+                    Rectangle { vertical-stretch: 1; }
 
                     // Compact Power Source status card
                     Rectangle {
@@ -474,20 +480,24 @@ export component MainWindow inherits Window {
                             horizontal-stretch: 1;
                             overflow: elide;
                         }
-                        HorizontalLayout {
-                            spacing: 6px;
-                            alignment: end;
-                            ActionChip {
-                                text: root.use-fahrenheit ? "°F" : "°C";
-                                clicked => { root.toggle-fahrenheit(); }
-                            }
-                            ActionChip {
-                                text: "Auto-Cal";
-                                clicked => { root.active-dialog = 1; }
-                            }
-                            ActionChip {
-                                text: "Diagnostics";
-                                clicked => { root.active-dialog = 2; root.generate-diag(false); }
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 0;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: end;
+                                ActionChip {
+                                    text: root.use-fahrenheit ? "°F" : "°C";
+                                    clicked => { root.toggle-fahrenheit(); }
+                                }
+                                ActionChip {
+                                    text: "Auto-Cal";
+                                    clicked => { root.active-dialog = 1; }
+                                }
+                                ActionChip {
+                                    text: "Diagnostics";
+                                    clicked => { root.active-dialog = 2; root.generate-diag(false); }
+                                }
                             }
                         }
                     }
@@ -514,27 +524,21 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                if root.last-warning != "" || !root.is-admin || !root.ec-available || root.bios-init-error != "" || root.in-resume-grace : Rectangle {
-                    background: root.last-warning != "" ? #3b1d12 : #221b09;
+                // Persistent Environment / Hardware Status Strip (transient warnings float cleanly at bottom-right with zero layout shift!)
+                if !root.is-admin || !root.ec-available || root.bios-init-error != "" || root.in-resume-grace : Rectangle {
+                    background: #221b09;
                     border-width: 1px;
-                    border-color: root.last-warning != "" ? #ea580c : #854d0e;
+                    border-color: #854d0e;
                     HorizontalLayout {
                         padding-left: 18px;
                         padding-right: 14px;
-                        padding-top: 8px;
-                        padding-bottom: 8px;
+                        padding-top: 7px;
+                        padding-bottom: 7px;
                         spacing: 10px;
                         alignment: space-between;
                         VerticalLayout {
                             spacing: 3px;
                             horizontal-stretch: 1;
-                            if root.last-warning != "" : Text {
-                                text: "Notice: " + root.last-warning;
-                                color: #fed7aa;
-                                font-size: 11px;
-                                font-weight: 600;
-                                wrap: word-wrap;
-                            }
                             if !root.is-admin || !root.ec-available : Text {
                                 text: !root.is-admin
                                     ? "Running without Administrator privileges — direct EC fan/sensor I/O requires elevation."
@@ -558,20 +562,13 @@ export component MainWindow inherits Window {
                                 wrap: word-wrap;
                             }
                         }
-                        if root.last-warning != "" : VerticalLayout {
-                            alignment: center;
-                            horizontal-stretch: 0;
-                            ActionChip {
-                                text: "Dismiss";
-                                clicked => { root.clear-warning(); }
-                            }
-                        }
                     }
                 }
 
                 main-scroll := ScrollView {
                     VerticalLayout {
                         padding: 16px;
+                        alignment: start;
 
                         if root.active-tab == 0 : DashboardView {
                             has-max-fan-freeze: root.has-max-fan-freeze;
@@ -593,6 +590,7 @@ export component MainWindow inherits Window {
                             gpu-rpm-str: root.gpu-rpm-str;
                             gpu-rpm-progress: root.gpu-rpm-progress;
                             sensors: root.sensors;
+                            show-all-sensors <=> root.show-all-sensors;
                             current-fan-mode: root.current-fan-mode;
                             is-fan-max: root.is-fan-max;
                             is-fan-off: root.is-fan-off;
@@ -614,6 +612,7 @@ export component MainWindow inherits Window {
                             run-autodetect() => { root.run-autodetect(); }
                             open-autocal-dialog() => { root.active-dialog = 1; }
                             open-contribute-dialog() => { root.active-dialog = 2; root.generate-probe(false); }
+                            toggle-show-all-sensors(v) => { root.toggle-show-all-sensors(v); }
                         }
 
                         if root.active-tab == 1 : FanCurvesView {
@@ -760,6 +759,8 @@ export component MainWindow inherits Window {
                             use-fahrenheit <=> root.use-fahrenheit;
                             auto-config <=> root.auto-config;
                             close-window-exit <=> root.close-window-exit;
+                            ui-update-interval-ms <=> root.ui-update-interval-ms;
+                            ui-update-interval-text <=> root.ui-update-interval-text;
                             task-gui-enabled <=> root.task-gui-enabled;
                             task-key-enabled <=> root.task-key-enabled;
                             task-mux-enabled <=> root.task-mux-enabled;
@@ -767,8 +768,10 @@ export component MainWindow inherits Window {
                             save-settings() => { root.save-settings(); }
                             request-reset-defaults() => { root.active-dialog = 7; }
                             toggle-sensor-use(n, e) => { root.toggle-sensor-use(n, e); }
+                            set-ui-update-interval(ms) => { root.set-ui-update-interval(ms); }
                             set-task-enabled(k, e) => { root.set-task-enabled(k, e); }
                             advanced-mode-changed(on) => {
+                                root.toggle-advanced-mode(on);
                                 if !on && root.active-tab == 4 {
                                     root.active-tab = 5;
                                     root.active-tab-changed(5);
@@ -799,6 +802,44 @@ export component MainWindow inherits Window {
                 }
             }
         }
+        }
+
+        // Non-jolting Floating Warning Banner (bottom-right, never shifts scrollable buttons mid-click!)
+        if root.last-warning != "" && root.active-dialog == 0 : Rectangle {
+            x: parent.width - self.width - 20px;
+            y: parent.height - self.height - 16px;
+            width: Math.min(540px, parent.width - 244px);
+            height: Math.max(44px, self.preferred-height);
+            background: #3b1d12;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: #ea580c;
+
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 12px;
+                padding-top: 9px;
+                padding-bottom: 9px;
+                spacing: 10px;
+                alignment: space-between;
+                Text {
+                    text: "Notice: " + root.last-warning;
+                    color: #fed7aa;
+                    font-size: 11px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    wrap: word-wrap;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    ActionChip {
+                        text: "Dismiss";
+                        clicked => { root.clear-warning(); }
+                    }
+                }
+            }
         }
 
         DialogOverlays {
@@ -836,12 +877,12 @@ export component MainWindow inherits Window {
             }
         }
 
-        // Auto-Height In-App OSD Toast Banner (top-right, rendered ABOVE modals!)
+        // Compact Auto-Height In-App OSD Toast Banner (top-right, rendered ABOVE modals!)
         if root.toast-visible : Rectangle {
             x: parent.width - self.width - 20px;
             y: 54px;
-            width: 340px;
-            min-height: 56px;
+            width: Math.min(360px, parent.width - 40px);
+            height: Math.max(56px, self.preferred-height);
             background: root.toast-is-warning ? #3b1313 : #121c33;
             border-radius: 8px;
             border-width: 1px;
@@ -871,6 +912,7 @@ export component MainWindow inherits Window {
                 }
                 VerticalLayout {
                     alignment: center;
+                    horizontal-stretch: 0;
                     ActionChip {
                         text: "OK";
                         clicked => { root.toast-visible = false; }

@@ -22,7 +22,7 @@ use omenmon_gui::tray_icon_gen::celsius_to_fahrenheit;
 use omenmon_gui::win32_ui::{default_gui_log_path, RotatingLogWriter};
 use omenmon_gui::win32_ui::{
     apply_dark_titlebar, find_current_thread_main_hwnd, is_valid_hwnd, pick_open_file,
-    pick_save_file, TrayBalloonNotifier,
+    pick_save_file, trim_working_set, TrayBalloonNotifier,
 };
 use slint::{CloseRequestResponse, Color, ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
@@ -30,7 +30,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::core::w;
@@ -72,6 +72,26 @@ thread_local! {
 
 static POWER_TX: OnceLock<Sender<ActorCommand>> = OnceLock::new();
 static SHUTDOWN_COMPLETE: AtomicBool = AtomicBool::new(false);
+static FILE_DIALOG_OPEN: AtomicBool = AtomicBool::new(false);
+
+struct FileDialogGuard;
+impl Drop for FileDialogGuard {
+    fn drop(&mut self) {
+        FILE_DIALOG_OPEN.store(false, Ordering::Release);
+    }
+}
+
+/// Drops the Win32 system tray icon and transient balloon helper BEFORE exiting the Slint
+/// event loop so `Shell_NotifyIconW(NIM_DELETE)` succeeds cleanly with zero stderr spam.
+fn request_clean_quit() {
+    BALLOON_NOTIFIER.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+    TRAY_HANDLE.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+    let _ = slint::quit_event_loop();
+}
 
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
@@ -472,10 +492,29 @@ fn notify_visibility(tx: &Sender<ActorCommand>, visible: bool, active_tab: i32) 
     });
 }
 
+fn on_window_hidden(tx: &Sender<ActorCommand>, active_tab: i32) {
+    WINDOW_VISIBLE.with(|v| *v.borrow_mut() = false);
+    // With SLINT_DESTROY_WINDOW_ON_HIDE=1, hiding destroys the native Win32 HWND and frees
+    // the softbuffer DIB framebuffer (~4.7 MB). Invalidate cached HWND & style flags so dark
+    // titlebar and stay-on-top reapply cleanly on the freshly created HWND on next show().
+    CACHED_HWND.with(|h| *h.borrow_mut() = None);
+    DARK_TITLEBAR_APPLIED.with(|d| *d.borrow_mut() = false);
+    LAST_STAY_ON_TOP.with(|s| *s.borrow_mut() = false);
+    notify_visibility(tx, false, active_tab);
+    trim_working_set();
+    slint::Timer::single_shot(Duration::from_millis(50), || {
+        if !WINDOW_VISIBLE.with(|v| *v.borrow()) {
+            trim_working_set();
+        }
+    });
+}
+
 fn show_main_window(window: &MainWindow, tx: &Sender<ActorCommand>) {
     let _ = window.show();
     WINDOW_VISIBLE.with(|v| *v.borrow_mut() = true);
     ensure_dark_titlebar();
+    let stay_on_top = LAST_SNAPSHOT.with(|s| s.borrow().config.gui_stay_on_top);
+    apply_stay_on_top(stay_on_top);
     if let Some(hwnd) = cached_main_hwnd() {
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOW);
@@ -490,8 +529,7 @@ fn show_main_window(window: &MainWindow, tx: &Sender<ActorCommand>) {
 
 fn hide_main_window(window: &MainWindow, tx: &Sender<ActorCommand>) {
     let _ = window.hide();
-    WINDOW_VISIBLE.with(|v| *v.borrow_mut() = false);
-    notify_visibility(tx, false, window.get_active_tab());
+    on_window_hidden(tx, window.get_active_tab());
 }
 
 fn toggle_main_window(window: &MainWindow, tx: &Sender<ActorCommand>) {
@@ -710,9 +748,7 @@ unsafe extern "system" fn power_wnd_proc(
                 if let Some(tx) = POWER_TX.get() {
                     let _ = tx.send(ActorCommand::Shutdown);
                 }
-                let _ = slint::invoke_from_event_loop(|| {
-                    let _ = slint::quit_event_loop();
-                });
+                let _ = slint::invoke_from_event_loop(request_clean_quit);
                 // Give main teardown up to 2s to finish restoring fans cleanly before OS exit.
                 let deadline = Instant::now() + Duration::from_secs(2);
                 while !SHUTDOWN_COMPLETE.load(Ordering::Acquire) && Instant::now() < deadline {
@@ -806,6 +842,10 @@ fn prepopulate_window_from_config(
 
     w.set_use_fahrenheit(use_f);
     w.set_temp_unit(if use_f { "°F" } else { "°C" }.into());
+    w.set_ui_update_interval_ms(cfg.update_monitor_interval_ms as i32);
+    w.set_ui_update_interval_text(format!("{}", cfg.update_monitor_interval_ms).into());
+    w.set_advanced_mode(cfg.advanced_mode);
+    w.set_show_all_sensors(false);
     w.set_stay_on_top(cfg.gui_stay_on_top);
     w.set_icon_dyn(cfg.gui_dynamic_icon);
     w.set_icon_dyn_bg(cfg.gui_dynamic_icon_has_background);
@@ -876,194 +916,305 @@ fn should_accept_pending<T: PartialEq>(
 
 fn apply_snapshot_to_ui(
     w: &MainWindow,
+    prev: Option<&MonitorSnapshot>,
     snap: &MonitorSnapshot,
     curve_state: &Rc<RefCell<CurveEditorState>>,
     tx: &Sender<ActorCommand>,
 ) {
     let use_f = snap.config.temperature_use_fahrenheit;
     let unit = if use_f { "°F" } else { "°C" };
+    let unit_changed = prev.is_none_or(|p| p.config.temperature_use_fahrenheit != use_f);
+    let same_config_ptr = prev.is_some_and(|p| Arc::ptr_eq(&p.config, &snap.config));
 
-    w.set_product_name(snap.product_name.clone().into());
-    w.set_board_id(snap.board_id.clone().into());
-    w.set_preset_display_name(snap.preset_display_name.clone().into());
-    w.set_temp_policy_label(snap.temp_policy_label.clone().into());
-    w.set_active_guards_summary(build_active_guards_summary(&snap.config).into());
-    w.set_unknown_model(snap.unknown_model);
-    w.set_is_admin(snap.is_admin);
-    w.set_ec_available(snap.ec_available);
-    w.set_bios_available(snap.bios_available);
-    w.set_ec_init_error(snap.ec_init_error.clone().unwrap_or_default().into());
-    w.set_bios_init_error(snap.bios_init_error.clone().unwrap_or_default().into());
-    w.set_has_max_fan_freeze(snap.has_max_fan_freeze);
-    w.set_thermal_panic_active(snap.guards.thermal_panic_active);
-    w.set_in_resume_grace(snap.guards.in_resume_grace);
-    w.set_power_source(snap.power_source.clone().into());
-    w.set_last_warning(snap.last_warning.clone().unwrap_or_default().into());
-    w.set_status_message(snap.status_message.clone().into());
-
-    w.set_use_fahrenheit(use_f);
-    w.set_temp_unit(unit.into());
-    w.set_cpu_temp_str(format_temp_value(snap.cpu_temp_c, use_f).into());
-    w.set_cpu_temp_progress((snap.cpu_temp_c as f32) / 100.0);
-    w.set_cpu_temp_raw(i32::from(snap.cpu_temp_c));
-    w.set_gpu_parked(snap.gpu_parked);
-    w.set_gpu_temp_observed(snap.gpu_temp_observed);
-    w.set_gpu_temp_raw(i32::from(snap.gpu_temp_c));
-    w.set_gpu_temp_str(
-        if snap.gpu_parked {
-            "N/A".into()
-        } else {
-            format_temp_value(snap.gpu_temp_c, use_f)
-        }
-        .into(),
-    );
-    w.set_gpu_temp_progress(if snap.gpu_parked {
-        0.0
-    } else {
-        (snap.gpu_temp_c as f32) / 100.0
-    });
-    w.set_cpu_rpm_str(format!("{}", snap.cpu_rpm).into());
-    w.set_cpu_rpm_progress((snap.cpu_rpm as f32) / 6000.0);
-    w.set_gpu_rpm_str(format!("{}", snap.gpu_rpm).into());
-    w.set_gpu_rpm_progress((snap.gpu_rpm as f32) / 6000.0);
-
-    // 9 temperature sensors (with friendly names; hot only meaningful when use_flag == true)
-    let sensor_items: Vec<SensorItem> = snap
-        .sensors
-        .iter()
-        .map(|s| {
-            let temp_str = match s.temp_c {
-                Some(t) => format!("{}{}", format_temp_value(t, use_f), unit),
-                None => "N/A".into(),
-            };
-            SensorItem {
-                name: s.name.clone().into(),
-                friendly_name: friendly_sensor_label(&s.name).into(),
-                source: s.source.clone().into(),
-                reg_hex: if s.source == "BIOS" {
-                    "WMI".into()
-                } else {
-                    format!("0x{:02X}", s.reg).into()
-                },
-                temp_str: temp_str.into(),
-                use_flag: s.use_flag,
-                hot: s.use_flag && s.temp_c.is_some_and(|t| t >= 85),
-            }
-        })
-        .collect();
-    update_vec_model(&w.get_sensors(), sensor_items, |m| w.set_sensors(m));
-
-    // Fan status (sync manual_fan_percent + manual_override_active cleanly with drag/pending guards!)
-    w.set_current_fan_mode(snap.fan_mode.clone().into());
-    w.set_is_fan_max(snap.is_fan_max);
-    w.set_is_fan_off(snap.is_fan_off);
-    w.set_manual_override_active(snap.manual_override_active);
-    let can_sync_manual_fan = !w.get_manual_fan_dragging()
-        && PENDING_MANUAL_FAN.with(|p| should_accept_pending(p, &snap.manual_fan_percent));
-    if can_sync_manual_fan {
-        w.set_manual_fan_percent(i32::from(snap.manual_fan_percent));
+    if prev.is_none_or(|p| p.product_name != snap.product_name) {
+        w.set_product_name(snap.product_name.clone().into());
     }
-    w.set_active_fan_program(snap.active_fan_program.clone().unwrap_or_default().into());
-    sync_string_list_model(&w.get_fan_program_names(), &snap.fan_program_names, |m| {
-        w.set_fan_program_names(m);
-    });
-    w.set_fan_level_cpu(i32::from(snap.fan_levels.0));
-    w.set_fan_level_gpu(i32::from(snap.fan_levels.1));
-    w.set_fan_writable_ceiling(i32::from(snap.fan_writable_ceiling));
-    w.set_fan_shared_temp(snap.config.fan_program_shared_temperature);
+    if prev.is_none_or(|p| p.board_id != snap.board_id) {
+        w.set_board_id(snap.board_id.clone().into());
+    }
+    if prev.is_none_or(|p| p.preset_display_name != snap.preset_display_name) {
+        w.set_preset_display_name(snap.preset_display_name.clone().into());
+    }
+    if prev.is_none_or(|p| p.temp_policy_label != snap.temp_policy_label) {
+        w.set_temp_policy_label(snap.temp_policy_label.clone().into());
+    }
+    if !same_config_ptr {
+        w.set_active_guards_summary(build_active_guards_summary(&snap.config).into());
+    }
+    if prev.is_none_or(|p| p.unknown_model != snap.unknown_model) {
+        w.set_unknown_model(snap.unknown_model);
+    }
+    if prev.is_none_or(|p| p.is_admin != snap.is_admin) {
+        w.set_is_admin(snap.is_admin);
+    }
+    if prev.is_none_or(|p| p.ec_available != snap.ec_available) {
+        w.set_ec_available(snap.ec_available);
+    }
+    if prev.is_none_or(|p| p.bios_available != snap.bios_available) {
+        w.set_bios_available(snap.bios_available);
+    }
+    if prev.is_none_or(|p| p.ec_init_error != snap.ec_init_error) {
+        w.set_ec_init_error(snap.ec_init_error.clone().unwrap_or_default().into());
+    }
+    if prev.is_none_or(|p| p.bios_init_error != snap.bios_init_error) {
+        w.set_bios_init_error(snap.bios_init_error.clone().unwrap_or_default().into());
+    }
+    if prev.is_none_or(|p| p.has_max_fan_freeze != snap.has_max_fan_freeze) {
+        w.set_has_max_fan_freeze(snap.has_max_fan_freeze);
+    }
+    if prev.is_none_or(|p| p.guards.thermal_panic_active != snap.guards.thermal_panic_active) {
+        w.set_thermal_panic_active(snap.guards.thermal_panic_active);
+    }
+    if prev.is_none_or(|p| p.guards.in_resume_grace != snap.guards.in_resume_grace) {
+        w.set_in_resume_grace(snap.guards.in_resume_grace);
+    }
+    if prev.is_none_or(|p| p.power_source != snap.power_source) {
+        w.set_power_source(snap.power_source.clone().into());
+    }
+    if prev.is_none_or(|p| p.last_warning != snap.last_warning) {
+        w.set_last_warning(snap.last_warning.clone().unwrap_or_default().into());
+    }
+    if prev.is_none_or(|p| p.status_message != snap.status_message) {
+        w.set_status_message(snap.status_message.clone().into());
+    }
 
-    // Power & GPU
-    w.set_gpu_mode(snap.gpu_mode.clone().into());
-    w.set_gpu_mode_supported(snap.gpu_mode_supported);
-    w.set_gpu_power(snap.gpu_power.clone().into());
-    w.set_memory_xmp_enabled(snap.memory_xmp_enabled);
-    w.set_idle_enabled(snap.idle_enabled);
-    w.set_current_refresh_hz(snap.display_refresh_rate_hz as i32);
-    w.set_preset_refresh_high(i32::from(snap.config.preset_refresh_rate_high));
-    w.set_preset_refresh_low(i32::from(snap.config.preset_refresh_rate_low));
-    w.set_battery_care_available(snap.battery_care_available);
-    let setting_label = snap.battery_care_setting_name.clone().unwrap_or_default();
-    let is_abe_only = setting_label.eq_ignore_ascii_case(ADAPTIVE_BATTERY_EXTENDER_SETTING_NAME);
-    w.set_battery_care_setting_name(setting_label.into());
-    w.set_is_adaptive_extender_only(is_abe_only);
-    w.set_battery_care_str(
-        snap.battery_care_limit
-            .map(|l| l.as_bios_value().to_string())
-            .unwrap_or_else(|| {
-                if snap.battery_care_available {
-                    "Unknown".into()
-                } else {
-                    "Unavailable".into()
+    if unit_changed {
+        w.set_use_fahrenheit(use_f);
+        w.set_temp_unit(unit.into());
+    }
+    if unit_changed || prev.is_none_or(|p| p.cpu_temp_c != snap.cpu_temp_c) {
+        w.set_cpu_temp_str(format_temp_value(snap.cpu_temp_c, use_f).into());
+        w.set_cpu_temp_progress((snap.cpu_temp_c as f32) / 100.0);
+        w.set_cpu_temp_raw(i32::from(snap.cpu_temp_c));
+    }
+    if prev.is_none_or(|p| p.gpu_parked != snap.gpu_parked) {
+        w.set_gpu_parked(snap.gpu_parked);
+    }
+    if prev.is_none_or(|p| p.gpu_temp_observed != snap.gpu_temp_observed) {
+        w.set_gpu_temp_observed(snap.gpu_temp_observed);
+    }
+    if unit_changed
+        || prev.is_none_or(|p| p.gpu_temp_c != snap.gpu_temp_c || p.gpu_parked != snap.gpu_parked)
+    {
+        w.set_gpu_temp_raw(i32::from(snap.gpu_temp_c));
+        w.set_gpu_temp_str(
+            if snap.gpu_parked {
+                "N/A".into()
+            } else {
+                format_temp_value(snap.gpu_temp_c, use_f)
+            }
+            .into(),
+        );
+        w.set_gpu_temp_progress(if snap.gpu_parked {
+            0.0
+        } else {
+            (snap.gpu_temp_c as f32) / 100.0
+        });
+    }
+    if prev.is_none_or(|p| p.cpu_rpm != snap.cpu_rpm) {
+        w.set_cpu_rpm_str(format!("{}", snap.cpu_rpm).into());
+        w.set_cpu_rpm_progress((snap.cpu_rpm as f32) / 6000.0);
+    }
+    if prev.is_none_or(|p| p.gpu_rpm != snap.gpu_rpm) {
+        w.set_gpu_rpm_str(format!("{}", snap.gpu_rpm).into());
+        w.set_gpu_rpm_progress((snap.gpu_rpm as f32) / 6000.0);
+    }
+
+    // 9 temperature sensors — skip Vec rebuild completely when sensors & unit are unchanged!
+    if unit_changed || prev.is_none_or(|p| p.sensors != snap.sensors) {
+        let sensor_items: Vec<SensorItem> = snap
+            .sensors
+            .iter()
+            .map(|s| {
+                let temp_str = match s.temp_c {
+                    Some(t) => format!("{}{}", format_temp_value(t, use_f), unit),
+                    None => "N/A".into(),
+                };
+                SensorItem {
+                    name: s.name.clone().into(),
+                    friendly_name: friendly_sensor_label(&s.name).into(),
+                    source: s.source.clone().into(),
+                    reg_hex: if s.source == "BIOS" {
+                        "WMI".into()
+                    } else {
+                        format!("0x{:02X}", s.reg).into()
+                    },
+                    temp_str: temp_str.into(),
+                    use_flag: s.use_flag,
+                    hot: s.use_flag && s.temp_c.is_some_and(|t| t >= 85),
                 }
             })
-            .into(),
-    );
+            .collect();
+        update_vec_model(&w.get_sensors(), sensor_items, |m| w.set_sensors(m));
+    }
+
+    // Fan status (sync manual_fan_percent + manual_override_active cleanly with drag/pending guards!)
+    if prev.is_none_or(|p| p.fan_mode != snap.fan_mode) {
+        w.set_current_fan_mode(snap.fan_mode.clone().into());
+    }
+    if prev.is_none_or(|p| p.is_fan_max != snap.is_fan_max) {
+        w.set_is_fan_max(snap.is_fan_max);
+    }
+    if prev.is_none_or(|p| p.is_fan_off != snap.is_fan_off) {
+        w.set_is_fan_off(snap.is_fan_off);
+    }
+    if prev.is_none_or(|p| p.manual_override_active != snap.manual_override_active) {
+        w.set_manual_override_active(snap.manual_override_active);
+    }
+    let can_sync_manual_fan = !w.get_manual_fan_dragging()
+        && PENDING_MANUAL_FAN.with(|p| should_accept_pending(p, &snap.manual_fan_percent));
+    if can_sync_manual_fan && w.get_manual_fan_percent() != i32::from(snap.manual_fan_percent) {
+        w.set_manual_fan_percent(i32::from(snap.manual_fan_percent));
+    }
+    if prev.is_none_or(|p| p.active_fan_program != snap.active_fan_program) {
+        w.set_active_fan_program(snap.active_fan_program.clone().unwrap_or_default().into());
+    }
+    if !same_config_ptr || prev.is_none_or(|p| p.fan_program_names != snap.fan_program_names) {
+        sync_string_list_model(&w.get_fan_program_names(), &snap.fan_program_names, |m| {
+            w.set_fan_program_names(m);
+        });
+    }
+    if prev.is_none_or(|p| p.fan_levels != snap.fan_levels) {
+        w.set_fan_level_cpu(i32::from(snap.fan_levels.0));
+        w.set_fan_level_gpu(i32::from(snap.fan_levels.1));
+    }
+    if prev.is_none_or(|p| p.fan_writable_ceiling != snap.fan_writable_ceiling) {
+        w.set_fan_writable_ceiling(i32::from(snap.fan_writable_ceiling));
+    }
+    if !same_config_ptr {
+        w.set_fan_shared_temp(snap.config.fan_program_shared_temperature);
+    }
+
+    // Power & GPU
+    if prev.is_none_or(|p| p.gpu_mode != snap.gpu_mode) {
+        w.set_gpu_mode(snap.gpu_mode.clone().into());
+    }
+    if prev.is_none_or(|p| p.gpu_mode_supported != snap.gpu_mode_supported) {
+        w.set_gpu_mode_supported(snap.gpu_mode_supported);
+    }
+    if prev.is_none_or(|p| p.gpu_power != snap.gpu_power) {
+        w.set_gpu_power(snap.gpu_power.clone().into());
+    }
+    if prev.is_none_or(|p| p.memory_xmp_enabled != snap.memory_xmp_enabled) {
+        w.set_memory_xmp_enabled(snap.memory_xmp_enabled);
+    }
+    if prev.is_none_or(|p| p.idle_enabled != snap.idle_enabled) {
+        w.set_idle_enabled(snap.idle_enabled);
+    }
+    if prev.is_none_or(|p| p.display_refresh_rate_hz != snap.display_refresh_rate_hz) {
+        w.set_current_refresh_hz(snap.display_refresh_rate_hz as i32);
+    }
+    if !same_config_ptr {
+        w.set_preset_refresh_high(i32::from(snap.config.preset_refresh_rate_high));
+        w.set_preset_refresh_low(i32::from(snap.config.preset_refresh_rate_low));
+    }
+    if prev.is_none_or(|p| {
+        p.battery_care_available != snap.battery_care_available
+            || p.battery_care_setting_name != snap.battery_care_setting_name
+            || p.battery_care_limit != snap.battery_care_limit
+    }) {
+        w.set_battery_care_available(snap.battery_care_available);
+        let setting_label = snap.battery_care_setting_name.clone().unwrap_or_default();
+        let is_abe_only = setting_label.eq_ignore_ascii_case(ADAPTIVE_BATTERY_EXTENDER_SETTING_NAME);
+        w.set_battery_care_setting_name(setting_label.into());
+        w.set_is_adaptive_extender_only(is_abe_only);
+        w.set_battery_care_str(
+            snap.battery_care_limit
+                .map(|l| l.as_bios_value().to_string())
+                .unwrap_or_else(|| {
+                    if snap.battery_care_available {
+                        "Unknown".into()
+                    } else {
+                        "Unavailable".into()
+                    }
+                })
+                .into(),
+        );
+    }
 
     // Lighting (HP Zone 0=Right, 1=Mid, 2=Left, 3=WASD) + brightness/anim/hex/drag guards
-    w.set_backlight_enabled(snap.backlight_enabled);
+    if prev.is_none_or(|p| p.backlight_enabled != snap.backlight_enabled) {
+        w.set_backlight_enabled(snap.backlight_enabled);
+    }
     let can_sync_brightness = !w.get_brightness_slider_dragging()
         && PENDING_BRIGHTNESS.with(|p| should_accept_pending(p, &snap.backlight_brightness));
-    if can_sync_brightness {
+    if can_sync_brightness && w.get_backlight_brightness() != i32::from(snap.backlight_brightness) {
         w.set_backlight_brightness(i32::from(snap.backlight_brightness));
     }
-    w.set_anim_mode(i32::from(snap.kbd_anim_mode));
+    if prev.is_none_or(|p| p.kbd_anim_mode != snap.kbd_anim_mode) {
+        w.set_anim_mode(i32::from(snap.kbd_anim_mode));
+    }
     let can_sync_anim_speed = !w.get_anim_slider_dragging()
         && PENDING_ANIM_SPEED.with(|p| should_accept_pending(p, &snap.kbd_anim_speed));
-    if can_sync_anim_speed {
+    if can_sync_anim_speed && w.get_anim_speed() != i32::from(snap.kbd_anim_speed) {
         w.set_anim_speed(i32::from(snap.kbd_anim_speed));
     }
-    w.set_kbd_color_supported(snap.kbd_color_supported);
-    w.set_kbd_backlight_supported(snap.kbd_backlight_supported);
-    w.set_kbd_unsupported_reason(
-        snap.kbd_unsupported_reason
-            .clone()
-            .unwrap_or_default()
-            .into(),
-    );
-    w.set_zone0_color(to_slint_color(snap.color_table.zones[0]));
-    w.set_zone1_color(to_slint_color(snap.color_table.zones[1]));
-    w.set_zone2_color(to_slint_color(snap.color_table.zones[2]));
-    w.set_zone3_color(to_slint_color(snap.color_table.zones[3]));
-    let live_hex = format_color_table_hex(&snap.color_table);
-    let rgb_pending = PENDING_RGB.with(|cell| {
-        let mut g = cell.borrow_mut();
-        if let Some(at) = *g {
-            if at.elapsed() > Duration::from_secs(2) {
-                *g = None;
-                false
+    if prev.is_none_or(|p| p.kbd_color_supported != snap.kbd_color_supported) {
+        w.set_kbd_color_supported(snap.kbd_color_supported);
+    }
+    if prev.is_none_or(|p| p.kbd_backlight_supported != snap.kbd_backlight_supported) {
+        w.set_kbd_backlight_supported(snap.kbd_backlight_supported);
+    }
+    if prev.is_none_or(|p| p.kbd_unsupported_reason != snap.kbd_unsupported_reason) {
+        w.set_kbd_unsupported_reason(
+            snap.kbd_unsupported_reason
+                .clone()
+                .unwrap_or_default()
+                .into(),
+        );
+    }
+    if prev.is_none_or(|p| p.color_table != snap.color_table) {
+        w.set_zone0_color(to_slint_color(snap.color_table.zones[0]));
+        w.set_zone1_color(to_slint_color(snap.color_table.zones[1]));
+        w.set_zone2_color(to_slint_color(snap.color_table.zones[2]));
+        w.set_zone3_color(to_slint_color(snap.color_table.zones[3]));
+        let live_hex = format_color_table_hex(&snap.color_table);
+        let rgb_pending = PENDING_RGB.with(|cell| {
+            let mut g = cell.borrow_mut();
+            if let Some(at) = *g {
+                if at.elapsed() > Duration::from_secs(2) {
+                    *g = None;
+                    false
+                } else {
+                    true
+                }
             } else {
-                true
+                false
             }
-        } else {
-            false
-        }
-    });
-    LAST_HEX_SYNCED.with(|cell| {
-        let mut prev = cell.borrow_mut();
-        if *prev != live_hex {
-            if !w.get_hex_dirty() {
-                *prev = live_hex.clone();
+        });
+        LAST_HEX_SYNCED.with(|cell| {
+            let mut prev_hex = cell.borrow_mut();
+            if *prev_hex != live_hex {
+                if !w.get_hex_dirty() {
+                    *prev_hex = live_hex.clone();
+                    w.set_hex_input(live_hex.into());
+                }
+                if !w.get_rgb_slider_dragging() {
+                    PENDING_RGB.with(|p| *p.borrow_mut() = None);
+                    sync_rgb_sliders_for_selected_zone(w, snap);
+                }
+            } else if !rgb_pending
+                && !w.get_rgb_slider_dragging()
+                && w.get_hex_input().is_empty()
+                && !w.get_hex_dirty()
+            {
                 w.set_hex_input(live_hex.into());
             }
-            if !w.get_rgb_slider_dragging() {
-                PENDING_RGB.with(|p| *p.borrow_mut() = None);
-                sync_rgb_sliders_for_selected_zone(w, snap);
-            }
-        } else if !rgb_pending && !w.get_rgb_slider_dragging() && w.get_hex_input().is_empty() && !w.get_hex_dirty() {
-            w.set_hex_input(live_hex.into());
-        }
-    });
-    sync_string_list_model(&w.get_color_preset_names(), &snap.color_preset_names, |m| {
-        w.set_color_preset_names(m);
-    });
+        });
+    }
+    if !same_config_ptr || prev.is_none_or(|p| p.color_preset_names != snap.color_preset_names) {
+        sync_string_list_model(&w.get_color_preset_names(), &snap.color_preset_names, |m| {
+            w.set_color_preset_names(m);
+        });
+    }
 
     // EC 16x16 hex grid — ONLY update in-place when EC tab is active & dump changed!
     let on_ec_tab = WINDOW_VISIBLE.with(|v| *v.borrow()) && w.get_active_tab() == 4;
     if on_ec_tab {
         let should_rebuild_ec = LAST_EC_DUMP_SEQ.with(|seq| {
-            let mut prev = seq.borrow_mut();
-            if snap.ec_dump_seq != *prev || w.get_ec_bytes().row_count() != 256 {
-                *prev = snap.ec_dump_seq;
+            let mut prev_seq = seq.borrow_mut();
+            if snap.ec_dump_seq != *prev_seq || w.get_ec_bytes().row_count() != 256 {
+                *prev_seq = snap.ec_dump_seq;
                 true
             } else {
                 false
@@ -1080,35 +1231,39 @@ fn apply_snapshot_to_ui(
             update_vec_model(&w.get_ec_bytes(), ec_cells, |m| w.set_ec_bytes(m));
         }
 
-        let newest_ts = snap.ec_trace.last().map(|e| e.timestamp_ms).unwrap_or(0) as i64;
-        let start = snap.ec_trace.len().saturating_sub(24);
-        let trace_rows: Vec<EcTraceRow> = snap.ec_trace[start..]
-            .iter()
-            .rev()
-            .map(|e| EcTraceRow {
-                delta: format!("{} ms", (e.timestamp_ms as i64) - newest_ts).into(),
-                op: match e.op {
-                    EcTraceOp::Read => "READ".into(),
-                    EcTraceOp::Write => "WRITE".into(),
-                },
-                reg: format!("0x{:02X}", e.register).into(),
-                val: format!("0x{:02X}", e.value).into(),
-            })
-            .collect();
-        update_vec_model(&w.get_ec_trace_rows(), trace_rows, |m| {
-            w.set_ec_trace_rows(m);
-        });
+        if prev.is_none_or(|p| p.ec_trace != snap.ec_trace) {
+            let newest_ts = snap.ec_trace.last().map(|e| e.timestamp_ms).unwrap_or(0) as i64;
+            let start = snap.ec_trace.len().saturating_sub(24);
+            let trace_rows: Vec<EcTraceRow> = snap.ec_trace[start..]
+                .iter()
+                .rev()
+                .map(|e| EcTraceRow {
+                    delta: format!("{} ms", (e.timestamp_ms as i64) - newest_ts).into(),
+                    op: match e.op {
+                        EcTraceOp::Read => "READ".into(),
+                        EcTraceOp::Write => "WRITE".into(),
+                    },
+                    reg: format!("0x{:02X}", e.register).into(),
+                    val: format!("0x{:02X}", e.value).into(),
+                })
+                .collect();
+            update_vec_model(&w.get_ec_trace_rows(), trace_rows, |m| {
+                w.set_ec_trace_rows(m);
+            });
+        }
     }
-    if let Some((reg, val)) = snap.ec_last_read {
+    if prev.is_none_or(|p| p.ec_last_read != snap.ec_last_read)
+        && let Some((reg, val)) = snap.ec_last_read
+    {
         w.set_ec_last_read_str(format!("0x{:02X} = 0x{:02X} ({})", reg, val, val).into());
     }
 
     // Re-sync editable settings text fields & PL1/PL4 on initial snapshot AND after every
     // Save / ResetSafeDefaults / PL error so clamped values ALWAYS match what is persisted!
     let should_sync_fields = LAST_SETTINGS_SYNC_SEQ.with(|seq| {
-        let mut prev = seq.borrow_mut();
-        if snap.settings_sync_seq != *prev {
-            *prev = snap.settings_sync_seq;
+        let mut prev_seq = seq.borrow_mut();
+        if snap.settings_sync_seq != *prev_seq {
+            *prev_seq = snap.settings_sync_seq;
             true
         } else {
             false
@@ -1119,6 +1274,9 @@ fn apply_snapshot_to_ui(
             w.set_pl1_limit(i32::from(snap.pl1_limit));
             w.set_pl4_limit(i32::from(snap.pl4_limit));
         }
+        w.set_ui_update_interval_ms(snap.config.update_monitor_interval_ms as i32);
+        w.set_ui_update_interval_text(format!("{}", snap.config.update_monitor_interval_ms).into());
+        w.set_advanced_mode(snap.config.advanced_mode);
         w.set_battery_glitch_drop_pct(format!("{}", snap.config.battery_glitch_drop_percent).into());
         w.set_battery_glitch_hold_ms(format!("{}", snap.config.battery_glitch_hold_ms).into());
         w.set_ac_flicker_hold_ms(format!("{}", snap.config.ac_flicker_hold_ms).into());
@@ -1130,45 +1288,56 @@ fn apply_snapshot_to_ui(
         w.set_key_custom_action_exec_args(snap.config.key_custom_action.exec_args.clone().into());
     }
 
-    w.set_battery_glitch_guard(snap.config.battery_glitch_guard);
-    w.set_ac_flicker_guard(snap.config.ac_flicker_guard);
-    w.set_thermal_panic_enabled(snap.config.thermal_panic_enabled);
-    w.set_bios_heartbeat_pause_on_battery(snap.config.bios_heartbeat_pause_on_battery);
-    w.set_display_off_keep_awake(snap.config.display_off_keep_awake);
-    w.set_fan_data_pipe_server(snap.config.fan_data_pipe_server);
-    w.set_fan_program_default(snap.config.fan_program_default.clone().into());
-    w.set_fan_program_default_alt(snap.config.fan_program_default_alt.clone().into());
-    w.set_key_toggle_color_preset(snap.config.key_toggle_color_preset);
-    w.set_key_toggle_color_preset_silent(snap.config.key_toggle_color_preset_silent);
-    w.set_key_toggle_fan_program(snap.config.key_toggle_fan_program);
-    w.set_key_toggle_fan_program_cycle_all(snap.config.key_toggle_fan_program_cycle_all);
-    w.set_key_toggle_fan_program_show_gui_first(snap.config.key_toggle_fan_program_show_gui_first);
-    w.set_key_toggle_fan_program_silent(snap.config.key_toggle_fan_program_silent);
-    w.set_key_custom_action_enabled(snap.config.key_custom_action.enabled);
-    w.set_key_custom_action_minimized(snap.config.key_custom_action.minimized);
-    w.set_stay_on_top(snap.config.gui_stay_on_top);
-    w.set_icon_dyn(snap.config.gui_dynamic_icon);
-    w.set_icon_dyn_bg(snap.config.gui_dynamic_icon_has_background);
-    w.set_auto_config(snap.config.auto_config);
-    w.set_close_window_exit(snap.config.gui_close_window_exit);
-    w.set_task_gui_enabled(snap.tasks.gui_enabled);
-    w.set_task_key_enabled(snap.tasks.key_enabled);
-    w.set_task_mux_enabled(snap.tasks.mux_enabled);
+    if !same_config_ptr {
+        w.set_ui_update_interval_ms(snap.config.update_monitor_interval_ms as i32);
+        w.set_advanced_mode(snap.config.advanced_mode);
+        w.set_battery_glitch_guard(snap.config.battery_glitch_guard);
+        w.set_ac_flicker_guard(snap.config.ac_flicker_guard);
+        w.set_thermal_panic_enabled(snap.config.thermal_panic_enabled);
+        w.set_bios_heartbeat_pause_on_battery(snap.config.bios_heartbeat_pause_on_battery);
+        w.set_display_off_keep_awake(snap.config.display_off_keep_awake);
+        w.set_fan_data_pipe_server(snap.config.fan_data_pipe_server);
+        w.set_fan_program_default(snap.config.fan_program_default.clone().into());
+        w.set_fan_program_default_alt(snap.config.fan_program_default_alt.clone().into());
+        w.set_key_toggle_color_preset(snap.config.key_toggle_color_preset);
+        w.set_key_toggle_color_preset_silent(snap.config.key_toggle_color_preset_silent);
+        w.set_key_toggle_fan_program(snap.config.key_toggle_fan_program);
+        w.set_key_toggle_fan_program_cycle_all(snap.config.key_toggle_fan_program_cycle_all);
+        w.set_key_toggle_fan_program_show_gui_first(
+            snap.config.key_toggle_fan_program_show_gui_first,
+        );
+        w.set_key_toggle_fan_program_silent(snap.config.key_toggle_fan_program_silent);
+        w.set_key_custom_action_enabled(snap.config.key_custom_action.enabled);
+        w.set_key_custom_action_minimized(snap.config.key_custom_action.minimized);
+        w.set_stay_on_top(snap.config.gui_stay_on_top);
+        w.set_icon_dyn(snap.config.gui_dynamic_icon);
+        w.set_icon_dyn_bg(snap.config.gui_dynamic_icon_has_background);
+        w.set_auto_config(snap.config.auto_config);
+        w.set_close_window_exit(snap.config.gui_close_window_exit);
+    }
+    if prev.is_none_or(|p| p.tasks != snap.tasks) {
+        w.set_task_gui_enabled(snap.tasks.gui_enabled);
+        w.set_task_key_enabled(snap.tasks.key_enabled);
+        w.set_task_mux_enabled(snap.tasks.mux_enabled);
+    }
 
     // AutoCal & Diag overlays
-    w.set_autocal_running(snap.autocal.running);
-    w.set_autocal_phase(snap.autocal.phase.clone().into());
-    if !snap.autocal.detail.is_empty() {
-        w.set_autocal_detail(snap.autocal.detail.clone().into());
+    if prev.is_none_or(|p| p.autocal != snap.autocal) {
+        w.set_autocal_running(snap.autocal.running);
+        w.set_autocal_phase(snap.autocal.phase.clone().into());
+        if !snap.autocal.detail.is_empty() {
+            w.set_autocal_detail(snap.autocal.detail.clone().into());
+        }
+        w.set_autocal_percent(i32::from(snap.autocal.percent));
+        if !snap.autocal.report_markdown.is_empty() {
+            w.set_autocal_report(snap.autocal.report_markdown.clone().into());
+        }
     }
-    w.set_autocal_percent(i32::from(snap.autocal.percent));
-    if !snap.autocal.report_markdown.is_empty() {
-        w.set_autocal_report(snap.autocal.report_markdown.clone().into());
-    }
-    if !snap.diag_title.is_empty() {
+    if prev.is_none_or(|p| p.diag_title != snap.diag_title) && !snap.diag_title.is_empty() {
         w.set_diag_title(snap.diag_title.clone().into());
     }
-    if !snap.diag_markdown.is_empty() {
+    if prev.is_none_or(|p| p.diag_markdown != snap.diag_markdown) && !snap.diag_markdown.is_empty()
+    {
         w.set_diag_markdown(snap.diag_markdown.clone().into());
     }
 
@@ -1232,7 +1401,9 @@ fn apply_snapshot_to_ui(
         }
     }
 
-    curve_state.borrow_mut().sync_from_snapshot(snap, w);
+    if !same_config_ptr || prev.is_none_or(|p| p.fan_programs != snap.fan_programs) {
+        curve_state.borrow_mut().sync_from_snapshot(snap, w);
+    }
     apply_stay_on_top(snap.config.gui_stay_on_top);
 }
 
@@ -1284,45 +1455,87 @@ fn collect_settings_from_ui(w: &MainWindow, base: &AppConfig) -> SettingsUpdate 
     patch.auto_config = w.get_auto_config();
     patch.gui_close_window_exit = w.get_close_window_exit();
     patch.fan_program_shared_temperature = w.get_fan_shared_temp();
+    let fallback_ms = w.get_ui_update_interval_ms().clamp(100, 5000) as u32;
+    patch.update_monitor_interval_ms = w
+        .get_ui_update_interval_text()
+        .as_str()
+        .trim()
+        .parse::<u32>()
+        .unwrap_or(fallback_ms)
+        .clamp(100, 5000);
+    patch.advanced_mode = w.get_advanced_mode();
     patch
 }
 
-fn trigger_browse_import_profile(tx: &Sender<ActorCommand>) {
-    if let Some(path) = pick_open_file(
-        cached_main_hwnd(),
-        "Import OmenMon Fan Profile",
-        "OmenMon Fan Profile (*.xml)",
-        "*.xml",
-        "xml",
-    ) {
-        let _ = tx.send(ActorCommand::ImportFanProfilePath(path));
+fn spawn_file_dialog_worker<F>(task: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    if FILE_DIALOG_OPEN
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("omenmon-file-dialog".into())
+        .spawn(move || {
+            let _guard = FileDialogGuard;
+            task();
+        });
+    if spawned.is_err() {
+        FILE_DIALOG_OPEN.store(false, Ordering::Release);
     }
 }
 
+fn trigger_browse_import_profile(tx: &Sender<ActorCommand>) {
+    let tx = tx.clone();
+    spawn_file_dialog_worker(move || {
+        if let Some(path) = pick_open_file(
+            None,
+            "Import OmenMon Fan Profile",
+            "OmenMon Fan Profile (*.xml)",
+            "*.xml",
+            "xml",
+        ) {
+            let _ = tx.send(ActorCommand::ImportFanProfilePath(path));
+        }
+    });
+}
+
 fn trigger_browse_export_profile(name: &str, tx: &Sender<ActorCommand>) {
-    let clean = name.trim();
+    let clean = name.trim().to_string();
     if clean.is_empty() {
         return;
     }
-    let default_file = format!("{}_FanProfile.xml", clean.replace(' ', "_"));
-    if let Some(path) = pick_save_file(
-        cached_main_hwnd(),
-        &format!("Export Fan Profile — {}", clean),
-        &default_file,
-        "OmenMon Fan Profile (*.xml)",
-        "*.xml",
-        "xml",
-    ) {
-        let _ = tx.send(ActorCommand::ExportFanProfile {
-            name: clean.to_string(),
-            path,
-        });
-    }
+    let tx = tx.clone();
+    spawn_file_dialog_worker(move || {
+        let default_file = format!("{}_FanProfile.xml", clean.replace(' ', "_"));
+        if let Some(path) = pick_save_file(
+            None,
+            &format!("Export Fan Profile — {}", clean),
+            &default_file,
+            "OmenMon Fan Profile (*.xml)",
+            "*.xml",
+            "xml",
+        ) {
+            let _ = tx.send(ActorCommand::ExportFanProfile { name: clean, path });
+        }
+    });
 }
 
 fn main() -> anyhow::Result<()> {
     install_panic_hook();
     init_logging();
+
+    // Free Slint's WinitSoftwareRenderer DIB framebuffer (~4.7 MB) whenever the main window is
+    // hidden to tray so background memory stays ~1-2 MB Private WS.
+    if std::env::var_os("SLINT_DESTROY_WINDOW_ON_HIDE").is_none() {
+        // SAFETY: Called on the main thread before spawning any worker threads.
+        unsafe {
+            std::env::set_var("SLINT_DESTROY_WINDOW_ON_HIDE", "1");
+        }
+    }
 
     let args: Vec<String> = std::env::args().collect();
     let (start_minimized, toggle_flag) = parse_start_flags(&args);
@@ -1351,6 +1564,7 @@ fn main() -> anyhow::Result<()> {
 
     thread_local! {
         static CURVE_STATE: Rc<RefCell<CurveEditorState>> = Rc::new(RefCell::new(CurveEditorState::default()));
+        static HAS_APPLIED_FIRST_SNAPSHOT: RefCell<bool> = const { RefCell::new(false) };
     }
 
     CURVE_STATE.with(|cs| {
@@ -1359,27 +1573,55 @@ fn main() -> anyhow::Result<()> {
 
     let actor_tx_holder: Arc<OnceLock<Sender<ActorCommand>>> = Arc::new(OnceLock::new());
 
-    // Spawn dedicated MTA HardwareActor pushing snapshots back onto the Slint UI thread
+    // Latest-slot coalesced snapshot bridge: actor overwrites the single slot and schedules
+    // at most ONE pending UI drain closure so 100 ms polling never builds a backlog.
+    let latest_slot: Arc<Mutex<Option<MonitorSnapshot>>> = Arc::new(Mutex::new(None));
+    let ui_drain_scheduled = Arc::new(AtomicBool::new(false));
     let weak_for_actor = main_window.as_weak();
     let tx_holder_for_actor = Arc::clone(&actor_tx_holder);
-    let actor = HardwareActor::spawn(move |snapshot| {
-        let weak = weak_for_actor.clone();
-        let tx_holder = Arc::clone(&tx_holder_for_actor);
-        let _ = slint::invoke_from_event_loop(move || {
-            LAST_SNAPSHOT.with(|slot| *slot.borrow_mut() = snapshot.clone());
-            TRAY_HANDLE.with(|tray_cell| {
-                if let Some(ref mut tray) = *tray_cell.borrow_mut() {
-                    tray.sync_from_snapshot(&snapshot);
+    let actor = HardwareActor::spawn_with_config(initial_cfg.clone(), move |snapshot| {
+        *latest_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(snapshot);
+        if !ui_drain_scheduled.swap(true, Ordering::AcqRel) {
+            let slot = Arc::clone(&latest_slot);
+            let scheduled = Arc::clone(&ui_drain_scheduled);
+            let weak = weak_for_actor.clone();
+            let tx_holder = Arc::clone(&tx_holder_for_actor);
+            if slint::invoke_from_event_loop(move || {
+                // Clear scheduled flag BEFORE draining so any snapshot published right after
+                // `take()` schedules a fresh UI wakeup (race-free, zero lost updates).
+                scheduled.store(false, Ordering::Release);
+                while let Some(snapshot) =
+                    slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+                {
+                    let prev_snap = HAS_APPLIED_FIRST_SNAPSHOT.with(|applied| {
+                        let mut flag = applied.borrow_mut();
+                        if *flag {
+                            Some(LAST_SNAPSHOT.with(|s| s.borrow().clone()))
+                        } else {
+                            *flag = true;
+                            None
+                        }
+                    });
+                    LAST_SNAPSHOT.with(|slot_tl| *slot_tl.borrow_mut() = snapshot.clone());
+                    TRAY_HANDLE.with(|tray_cell| {
+                        if let Some(ref mut tray) = *tray_cell.borrow_mut() {
+                            tray.sync_from_snapshot(&snapshot);
+                        }
+                    });
+                    if let Some(w) = weak.upgrade()
+                        && let Some(tx) = tx_holder.get()
+                    {
+                        CURVE_STATE.with(|cs| {
+                            apply_snapshot_to_ui(&w, prev_snap.as_ref(), &snapshot, cs, tx);
+                        });
+                    }
                 }
-            });
-            if let Some(w) = weak.upgrade()
-                && let Some(tx) = tx_holder.get()
+            })
+            .is_err()
             {
-                CURVE_STATE.with(|cs| {
-                    apply_snapshot_to_ui(&w, &snapshot, cs, tx);
-                });
+                ui_drain_scheduled.store(false, Ordering::Release);
             }
-        });
+        }
     });
 
     let actor_tx = actor.sender();
@@ -1579,9 +1821,7 @@ fn main() -> anyhow::Result<()> {
                     });
                 }
                 TrayAction::Exit => {
-                    let _ = slint::invoke_from_event_loop(|| {
-                        let _ = slint::quit_event_loop();
-                    });
+                    let _ = slint::invoke_from_event_loop(request_clean_quit);
                 }
             }
         })?;
@@ -1595,10 +1835,9 @@ fn main() -> anyhow::Result<()> {
         main_window.window().on_close_requested(move || {
             if let Some(w) = weak.upgrade() {
                 if w.get_close_window_exit() {
-                    let _ = slint::quit_event_loop();
+                    request_clean_quit();
                 } else {
-                    WINDOW_VISIBLE.with(|v| *v.borrow_mut() = false);
-                    notify_visibility(&tx, false, w.get_active_tab());
+                    on_window_hidden(&tx, w.get_active_tab());
                 }
             }
             CloseRequestResponse::HideWindow
@@ -2179,6 +2418,25 @@ fn main() -> anyhow::Result<()> {
     }
     {
         let tx = actor_tx.clone();
+        main_window.on_set_ui_update_interval(move |ms| {
+            let clamped = ms.clamp(100, 5000) as u32;
+            let _ = tx.send(ActorCommand::SetUiUpdateInterval(clamped));
+        });
+    }
+    {
+        let tx = actor_tx.clone();
+        main_window.on_toggle_show_all_sensors(move |show_all| {
+            let _ = tx.send(ActorCommand::SetShowAllSensors(show_all));
+        });
+    }
+    {
+        let tx = actor_tx.clone();
+        main_window.on_toggle_advanced_mode(move |enabled| {
+            let _ = tx.send(ActorCommand::SetAdvancedMode(enabled));
+        });
+    }
+    {
+        let tx = actor_tx.clone();
         main_window.on_toggle_sensor_use(move |name, enabled| {
             let _ = tx.send(ActorCommand::SetSensorUse {
                 name: name.to_string(),
@@ -2294,16 +2552,19 @@ fn main() -> anyhow::Result<()> {
             } else {
                 "Save Diagnostic Report"
             };
-            if let Some(path) = pick_save_file(
-                cached_main_hwnd(),
-                dialog_title,
-                default_name,
-                "Markdown Report (*.md)",
-                "*.md",
-                "md",
-            ) {
-                let _ = tx.send(ActorCommand::SaveCurrentDiagToPath(path));
-            }
+            let tx_worker = tx.clone();
+            spawn_file_dialog_worker(move || {
+                if let Some(path) = pick_save_file(
+                    None,
+                    dialog_title,
+                    default_name,
+                    "Markdown Report (*.md)",
+                    "*.md",
+                    "md",
+                ) {
+                    let _ = tx_worker.send(ActorCommand::SaveCurrentDiagToPath(path));
+                }
+            });
         });
     }
     {
@@ -2386,9 +2647,7 @@ fn main() -> anyhow::Result<()> {
                     });
                 }
                 IpcCommand::Quit => {
-                    let _ = slint::invoke_from_event_loop(|| {
-                        let _ = slint::quit_event_loop();
-                    });
+                    let _ = slint::invoke_from_event_loop(request_clean_quit);
                 }
                 IpcCommand::OmenKey => {
                     let _ = tx_inner.send(ActorCommand::TriggerOmenKey);
@@ -2406,6 +2665,8 @@ fn main() -> anyhow::Result<()> {
 
     if !start_minimized {
         show_main_window(&main_window, &actor_tx);
+    } else {
+        trim_working_set();
     }
 
     slint::run_event_loop_until_quit()?;

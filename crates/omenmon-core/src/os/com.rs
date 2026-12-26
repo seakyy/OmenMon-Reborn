@@ -5,15 +5,19 @@
 //! and applies `CoSetProxyBlanket` consistently across `IWbemServices` and `IEnumWbemClassObject`.
 
 use std::marker::PhantomData;
+use std::mem::ManuallyDrop;
 use std::sync::Once;
 use windows::core::{IUnknown, Interface, HRESULT};
-use windows::Win32::Foundation::{E_POINTER, RPC_E_CHANGED_MODE, RPC_E_TOO_LATE, S_FALSE, S_OK};
+use windows::Win32::Foundation::{
+    SysAllocStringLen, E_POINTER, RPC_E_CHANGED_MODE, RPC_E_TOO_LATE, S_FALSE, S_OK,
+};
 use windows::Win32::System::Com::{
     CoInitializeEx, CoInitializeSecurity, CoSetProxyBlanket, CoUninitialize, COINIT_MULTITHREADED,
     EOAC_NONE, EOLE_AUTHENTICATION_CAPABILITIES, RPC_C_AUTHN_LEVEL_CALL,
     RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_IMP_LEVEL_IMPERSONATE,
 };
 use windows::Win32::System::Rpc::{RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE};
+use windows::Win32::System::Variant::{VariantInit, VARIANT, VT_BSTR};
 
 static COM_SECURITY_INIT: Once = Once::new();
 
@@ -122,9 +126,30 @@ pub(crate) unsafe fn set_wmi_proxy_blanket<I: Interface>(proxy: &I) -> windows::
     }
 }
 
+/// Builds an owning `VT_BSTR` `VARIANT` with an allocated `BSTR` (never NULL).
+///
+/// Unlike `windows::core::BSTR::from("")` (which wraps a NULL pointer), calling
+/// `SysAllocStringLen` with an empty UTF-16 slice allocates a valid zero-length
+/// `BSTR` (`[len=0, 0x0000]`) so WMI `IWbemClassObject::Put` accepts empty string
+/// properties such as `Password = ""` without returning `WBEM_E_OUT_OF_MEMORY` (`0x80041006`).
+/// Callers must free the returned `VARIANT` via `VariantClear`.
+pub(crate) unsafe fn create_bstr_variant(val: &str) -> VARIANT {
+    let mut var = unsafe { VariantInit() };
+    let utf16: Vec<u16> = val.encode_utf16().collect();
+    let bstr = unsafe { SysAllocStringLen(Some(&utf16)) };
+    unsafe {
+        let anon = &mut *var.Anonymous.Anonymous;
+        anon.vt = VT_BSTR;
+        anon.Anonymous.bstrVal = ManuallyDrop::new(bstr);
+    }
+    var
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Foundation::SysStringLen;
+    use windows::Win32::System::Variant::VariantClear;
 
     #[test]
     fn test_com_init_guard_balanced_on_worker_thread() {
@@ -141,5 +166,32 @@ mod tests {
             ensure_com_security();
         });
         handle.join().expect("COM worker thread must not panic");
+    }
+
+    #[test]
+    fn test_create_bstr_variant_empty_and_non_empty_are_non_null() {
+        unsafe {
+            let mut empty_var = create_bstr_variant("");
+            {
+                let raw = &*empty_var.Anonymous.Anonymous;
+                assert_eq!(raw.vt, VT_BSTR);
+                let raw_ptr: *const u16 = std::mem::transmute_copy(&raw.Anonymous.bstrVal);
+                assert!(!raw_ptr.is_null(), "empty BSTR pointer must be non-null");
+                assert_eq!(SysStringLen(&raw.Anonymous.bstrVal), 0);
+                assert_eq!(raw.Anonymous.bstrVal.to_string(), "");
+            }
+            VariantClear(&mut empty_var).expect("VariantClear empty BSTR");
+
+            let mut text_var = create_bstr_variant("test123");
+            {
+                let raw = &*text_var.Anonymous.Anonymous;
+                assert_eq!(raw.vt, VT_BSTR);
+                let raw_ptr: *const u16 = std::mem::transmute_copy(&raw.Anonymous.bstrVal);
+                assert!(!raw_ptr.is_null(), "non-empty BSTR pointer must be non-null");
+                assert_eq!(SysStringLen(&raw.Anonymous.bstrVal), 7);
+                assert_eq!(raw.Anonymous.bstrVal.to_string(), "test123");
+            }
+            VariantClear(&mut text_var).expect("VariantClear text BSTR");
+        }
     }
 }

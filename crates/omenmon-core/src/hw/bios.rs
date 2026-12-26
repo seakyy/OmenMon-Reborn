@@ -3,6 +3,7 @@ use crate::hw::bios_types::*;
 use crate::hw::traits::{BiosClient, Clock, SystemClock};
 use crate::hw::wmi_info::WmiInfo;
 use crate::os::com::{ensure_thread_com_mta, set_wmi_proxy_blanket};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use windows::core::{Interface, BSTR};
@@ -31,9 +32,25 @@ pub trait BiosTransport: Send + Sync {
     ) -> BiosResult<(i32, Vec<u8>)>;
 }
 
+struct WmiBiosCache {
+    hpqbintm_class: Option<IWbemClassObject>,
+    data_in_class: Option<IWbemClassObject>,
+    method_defs: HashMap<usize, (BSTR, IWbemClassObject)>,
+}
+
 pub struct WmiBiosTransport {
     services: IWbemServices,
     instance_path: BSTR,
+    cache: Mutex<WmiBiosCache>,
+    prop_sign: BSTR,
+    prop_command: BSTR,
+    prop_command_type: BSTR,
+    prop_size: BSTR,
+    prop_hpq_bdata: BSTR,
+    prop_in_data: BSTR,
+    prop_out_data: BSTR,
+    prop_rw_return_code: BSTR,
+    prop_data: BSTR,
 }
 
 unsafe impl Send for WmiBiosTransport {}
@@ -63,12 +80,112 @@ impl WmiBiosTransport {
                 .unwrap_or_else(|| FALLBACK_HPQBINTM_PATH.to_string());
             let instance_path = BSTR::from(path_str);
 
+            // Pre-populate class & standard method templates once to avoid 2 of 3 cross-process
+            // WMI RPC round-trips on every steady-state `send_raw()` call.
+            let hpqbintm_class = get_wmi_class_object(&services, "hpqBIntM").ok();
+            let data_in_class = get_wmi_class_object(&services, "hpqBDataIn").ok();
+            let mut method_defs = HashMap::new();
+            if let Some(ref cls) = hpqbintm_class {
+                for out_size in [0usize, 4, 128] {
+                    if let Ok(entry) = get_wmi_method_in_param_def(cls, out_size) {
+                        method_defs.insert(out_size, entry);
+                    }
+                }
+            }
+
             Ok(Self {
                 services,
                 instance_path,
+                cache: Mutex::new(WmiBiosCache {
+                    hpqbintm_class,
+                    data_in_class,
+                    method_defs,
+                }),
+                prop_sign: BSTR::from("Sign"),
+                prop_command: BSTR::from("Command"),
+                prop_command_type: BSTR::from("CommandType"),
+                prop_size: BSTR::from("Size"),
+                prop_hpq_bdata: BSTR::from("hpqBData"),
+                prop_in_data: BSTR::from("InData"),
+                prop_out_data: BSTR::from("OutData"),
+                prop_rw_return_code: BSTR::from("rwReturnCode"),
+                prop_data: BSTR::from("Data"),
             })
         }
     }
+
+    unsafe fn spawn_cached_inputs(
+        &self,
+        out_data_size: usize,
+    ) -> BiosResult<(BSTR, IWbemClassObject, IWbemClassObject)> {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+
+        if cache.hpqbintm_class.is_none() {
+            cache.hpqbintm_class = Some(unsafe { get_wmi_class_object(&self.services, "hpqBIntM") }?);
+        }
+        if cache.data_in_class.is_none() {
+            cache.data_in_class = Some(unsafe { get_wmi_class_object(&self.services, "hpqBDataIn") }?);
+        }
+        if !cache.method_defs.contains_key(&out_data_size) {
+            let cls = cache
+                .hpqbintm_class
+                .as_ref()
+                .ok_or_else(|| BiosError::WmiNotFound("hpqBIntM".into()))?;
+            let entry = unsafe { get_wmi_method_in_param_def(cls, out_data_size) }?;
+            cache.method_defs.insert(out_data_size, entry);
+        }
+
+        let (method_name, in_param_def) = cache
+            .method_defs
+            .get(&out_data_size)
+            .ok_or_else(|| BiosError::WmiNotFound(format!("hpqBIOSInt{}:InParamDef", out_data_size)))?;
+        let data_in_class = cache
+            .data_in_class
+            .as_ref()
+            .ok_or_else(|| BiosError::WmiNotFound("hpqBDataIn".into()))?;
+
+        let in_params = unsafe { in_param_def.SpawnInstance(0) }.map_err(BiosError::WmiQuery)?;
+        let data_in_instance =
+            unsafe { data_in_class.SpawnInstance(0) }.map_err(BiosError::WmiQuery)?;
+
+        Ok((method_name.clone(), in_params, data_in_instance))
+    }
+}
+
+unsafe fn get_wmi_class_object(
+    services: &IWbemServices,
+    name: &str,
+) -> BiosResult<IWbemClassObject> {
+    let class_name = BSTR::from(name);
+    let mut class_obj: Option<IWbemClassObject> = None;
+    unsafe {
+        services
+            .GetObject(
+                &class_name,
+                WBEM_GENERIC_FLAG_TYPE(0),
+                None,
+                Some(&mut class_obj),
+                None,
+            )
+            .map_err(BiosError::WmiQuery)?;
+    }
+    class_obj.ok_or_else(|| BiosError::WmiNotFound(name.into()))
+}
+
+unsafe fn get_wmi_method_in_param_def(
+    class_obj: &IWbemClassObject,
+    out_data_size: usize,
+) -> BiosResult<(BSTR, IWbemClassObject)> {
+    let method_name = BSTR::from(format!("hpqBIOSInt{}", out_data_size));
+    let mut in_param_def: Option<IWbemClassObject> = None;
+    unsafe {
+        class_obj
+            .GetMethod(&method_name, 0, &mut in_param_def, std::ptr::null_mut())
+            .map_err(|e| BiosError::MethodInvoke(method_name.to_string(), e))?;
+    }
+    let in_param_def = in_param_def
+        .ok_or_else(|| BiosError::WmiNotFound(format!("{}:InParamDef", method_name)))?;
+    Ok((method_name, in_param_def))
 }
 
 unsafe fn query_hpqbintm_instance_path(services: &IWbemServices) -> Option<String> {
@@ -136,69 +253,30 @@ impl BiosTransport for WmiBiosTransport {
         // non-reentrant, so the transport itself must NOT lock).
         ensure_thread_com_mta();
         unsafe {
-            let class_name = BSTR::from("hpqBIntM");
-            let mut class_obj: Option<IWbemClassObject> = None;
-            self.services
-                .GetObject(
-                    &class_name,
-                    WBEM_GENERIC_FLAG_TYPE(0),
-                    None,
-                    Some(&mut class_obj),
-                    None,
-                )
-                .map_err(BiosError::WmiQuery)?;
-            let class_obj = class_obj.ok_or_else(|| BiosError::WmiNotFound("hpqBIntM".into()))?;
-
-            let method_name = BSTR::from(format!("hpqBIOSInt{}", out_data_size));
-            let mut in_param_def: Option<IWbemClassObject> = None;
-            class_obj
-                .GetMethod(&method_name, 0, &mut in_param_def, std::ptr::null_mut())
-                .map_err(|e| BiosError::MethodInvoke(method_name.to_string(), e))?;
-            let in_param_def = in_param_def
-                .ok_or_else(|| BiosError::WmiNotFound(format!("{}:InParamDef", method_name)))?;
-
-            let in_params = in_param_def.SpawnInstance(0).map_err(BiosError::WmiQuery)?;
-
-            let data_in_class_name = BSTR::from("hpqBDataIn");
-            let mut data_in_class: Option<IWbemClassObject> = None;
-            self.services
-                .GetObject(
-                    &data_in_class_name,
-                    WBEM_GENERIC_FLAG_TYPE(0),
-                    None,
-                    Some(&mut data_in_class),
-                    None,
-                )
-                .map_err(BiosError::WmiQuery)?;
-            let data_in_class = data_in_class
-                .ok_or_else(|| BiosError::WmiNotFound("hpqBDataIn".into()))?;
-
-            let data_in_instance = data_in_class.SpawnInstance(0).map_err(BiosError::WmiQuery)?;
+            let (method_name, in_params, data_in_instance) =
+                self.spawn_cached_inputs(out_data_size)?;
 
             // Set Sign: 4 bytes SECU [0x53, 0x45, 0x43, 0x55]
             {
                 let sign_var = VariantGuard::new(create_byte_array_variant(&[0x53, 0x45, 0x43, 0x55])?);
-                let sign_prop = BSTR::from("Sign");
                 data_in_instance
-                    .Put(&sign_prop, 0, sign_var.as_ref(), 0)
+                    .Put(&self.prop_sign, 0, sign_var.as_ref(), 0)
                     .map_err(BiosError::WmiQuery)?;
             }
 
             // Set Command
             {
                 let cmd_var = VariantGuard::new(create_u32_variant(cmd));
-                let cmd_prop = BSTR::from("Command");
                 data_in_instance
-                    .Put(&cmd_prop, 0, cmd_var.as_ref(), 0)
+                    .Put(&self.prop_command, 0, cmd_var.as_ref(), 0)
                     .map_err(BiosError::WmiQuery)?;
             }
 
             // Set CommandType
             {
                 let type_var = VariantGuard::new(create_u32_variant(cmd_type));
-                let type_prop = BSTR::from("CommandType");
                 data_in_instance
-                    .Put(&type_prop, 0, type_var.as_ref(), 0)
+                    .Put(&self.prop_command_type, 0, type_var.as_ref(), 0)
                     .map_err(BiosError::WmiQuery)?;
             }
 
@@ -206,30 +284,27 @@ impl BiosTransport for WmiBiosTransport {
             let size = in_data.map(|d| d.len()).unwrap_or(0) as u32;
             {
                 let size_var = VariantGuard::new(create_u32_variant(size));
-                let size_prop = BSTR::from("Size");
                 data_in_instance
-                    .Put(&size_prop, 0, size_var.as_ref(), 0)
+                    .Put(&self.prop_size, 0, size_var.as_ref(), 0)
                     .map_err(BiosError::WmiQuery)?;
             }
 
             if let Some(data) = in_data {
                 let data_var = VariantGuard::new(create_byte_array_variant(data)?);
-                let data_prop = BSTR::from("hpqBData");
                 data_in_instance
-                    .Put(&data_prop, 0, data_var.as_ref(), 0)
+                    .Put(&self.prop_hpq_bdata, 0, data_var.as_ref(), 0)
                     .map_err(BiosError::WmiQuery)?;
             }
 
             // Put InData into in_params
             {
-                let in_data_prop = BSTR::from("InData");
                 let in_data_var = VariantGuard::new(create_object_variant(&data_in_instance)?);
                 in_params
-                    .Put(&in_data_prop, 0, in_data_var.as_ref(), 0)
+                    .Put(&self.prop_in_data, 0, in_data_var.as_ref(), 0)
                     .map_err(BiosError::WmiQuery)?;
             }
 
-            // Invoke Method
+            // Invoke Method (the ONLY cross-process WMI RPC needed on steady-state calls)
             let mut out_params: Option<IWbemClassObject> = None;
             self.services
                 .ExecMethod(
@@ -247,30 +322,27 @@ impl BiosTransport for WmiBiosTransport {
                 .ok_or_else(|| BiosError::WmiNotFound(format!("{}:OutParams", method_name)))?;
 
             // Retrieve OutData (RAII VariantGuard guarantees VariantClear on every exit path)
-            let out_data_prop = BSTR::from("OutData");
             let mut out_data_var = VariantGuard::init();
             out_params
-                .Get(&out_data_prop, 0, out_data_var.as_mut(), None, None)
+                .Get(&self.prop_out_data, 0, out_data_var.as_mut(), None, None)
                 .map_err(BiosError::WmiQuery)?;
 
             let out_instance = get_object_from_variant(out_data_var.as_ref())
                 .ok_or_else(|| BiosError::WmiNotFound("OutData instance".into()))?;
 
             // Read return code
-            let ret_code_prop = BSTR::from("rwReturnCode");
             let mut ret_code_var = VariantGuard::init();
             out_instance
-                .Get(&ret_code_prop, 0, ret_code_var.as_mut(), None, None)
+                .Get(&self.prop_rw_return_code, 0, ret_code_var.as_mut(), None, None)
                 .map_err(BiosError::WmiQuery)?;
             let code = get_i32_from_variant(ret_code_var.as_ref());
 
             // Read output Data buffer if expected
             let mut out_buffer = Vec::new();
             if out_data_size > 0 {
-                let data_prop = BSTR::from("Data");
                 let mut data_var = VariantGuard::init();
                 if out_instance
-                    .Get(&data_prop, 0, data_var.as_mut(), None, None)
+                    .Get(&self.prop_data, 0, data_var.as_mut(), None, None)
                     .is_ok()
                 {
                     out_buffer = get_bytes_from_variant(data_var.as_ref());
@@ -410,13 +482,21 @@ impl BiosSession {
         self.transport.send_raw(cmd, cmd_type, in_data, out_size)
     }
 
-    /// Validates the BIOS return code with soft-failure for known benign codes (1, 4, 6, 46)
+    /// Validates the BIOS return code.
+    ///
+    /// Benign unsupported-feature codes (`1, 4, 6, 46`, observed on Transcend 14) soft-fail to
+    /// `Ok(())` only on non-forced read probes (`force == false`). Explicit write operations
+    /// (`force == true`) surface `Err(BiosError::ErrorCode(code))` so unsupported controls never
+    /// report fake success.
     pub fn check(&self, code: i32, force: bool) -> BiosResult<()> {
         match code {
             0 => Ok(()),
             1 | 4 | 6 | 46 => {
-                // Soft-failure: feature not supported on this platform/firmware (observed on Transcend 14)
-                Ok(())
+                if force {
+                    Err(BiosError::ErrorCode(code))
+                } else {
+                    Ok(())
+                }
             }
             3 => {
                 if force {
@@ -1370,13 +1450,21 @@ mod tests {
         assert_eq!(session.get_gpu_mode().unwrap(), GpuMode::Discrete);
         assert_eq!(calls.lock().unwrap().len(), 2);
 
-        // Soft-fail codes 1, 4, 6, 46 must succeed even when force == true
+        // Soft-fail codes 1, 4, 6, 46 succeed on read probes (force == false)
+        // but return explicit ErrorCode(code) on write operations (force == true).
         for code in [1, 4, 6, 46] {
-            assert!(session.check(code, true).is_ok());
+            assert!(session.check(code, false).is_ok());
+            assert!(matches!(session.check(code, true), Err(BiosError::ErrorCode(c)) if c == code));
         }
         assert!(matches!(session.check(3, true), Err(BiosError::CommandUnavailable)));
         assert!(matches!(session.check(5, true), Err(BiosError::BufferSizeInsufficient)));
         assert!(matches!(session.check(-1, false), Err(BiosError::ClientException)));
+
+        // Write method returning rc=46 must return Err(BiosError::ErrorCode(46)) rather than fake Ok(())
+        assert!(matches!(
+            session.set_memory_xmp(true),
+            Err(BiosError::ErrorCode(46))
+        ));
     }
 
     #[test]

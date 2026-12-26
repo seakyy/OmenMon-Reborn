@@ -1,4 +1,4 @@
-use crate::error::{EcError, EcResult};
+use crate::error::{EcError, EcResult, Result};
 use crate::hw::ec_mutex::{is_ec_lock_quiet, EcMutex, EcMutexGuard};
 use crate::hw::ec_trace::{EcTrace, EcTraceEntry};
 use crate::hw::pawnio::PawnIoDriver;
@@ -104,6 +104,7 @@ pub struct EmbeddedController {
     driver: Box<dyn EcPortIo>,
     mutex: Box<dyn EcLockBackend>,
     trace: EcTrace,
+    pawnio_version: Option<u32>,
     resume_grace_until: Mutex<Option<Instant>>,
     lock_timeout_count: AtomicU64,
     wait_read_fail_count: AtomicU64,
@@ -124,13 +125,13 @@ impl EmbeddedController {
 
     pub fn open_with_timing(timing: EcTimingConfig) -> EcResult<Self> {
         let driver = PawnIoDriver::open()?;
+        let pawnio_version = driver.pawnio_version().ok();
         let mutex = EcMutex::open()?;
 
-        Ok(Self::with_backends_and_timing(
-            Box::new(driver),
-            Box::new(mutex),
-            timing,
-        ))
+        Ok(
+            Self::with_backends_and_timing(Box::new(driver), Box::new(mutex), timing)
+                .with_pawnio_version(pawnio_version),
+        )
     }
 
     pub fn with_backends(driver: Box<dyn EcPortIo>, mutex: Box<dyn EcLockBackend>) -> Self {
@@ -147,6 +148,7 @@ impl EmbeddedController {
             driver,
             mutex,
             trace: EcTrace::new(),
+            pawnio_version: None,
             resume_grace_until: Mutex::new(None),
             lock_timeout_count: AtomicU64::new(0),
             wait_read_fail_count: AtomicU64::new(0),
@@ -156,6 +158,16 @@ impl EmbeddedController {
             wait_yield_count: timing.wait_yield_count,
             mutex_timeout_ms: timing.mutex_timeout_ms,
         }
+    }
+
+    pub fn with_pawnio_version(mut self, version: Option<u32>) -> Self {
+        self.pawnio_version = version;
+        self
+    }
+
+    /// Returns the cached PawnIO version word queried when opening the EC handle.
+    pub fn pawnio_version(&self) -> Option<u32> {
+        self.pawnio_version
     }
 
     pub fn set_timing_config(&mut self, timing: EcTimingConfig) {
@@ -243,6 +255,35 @@ impl EmbeddedController {
         let val = self.read_byte_internal(register)?;
         self.trace.record_read(register, val);
         Ok(val)
+    }
+
+    /// Reads multiple EC registers under a SINGLE `Global\Access_EC` mutex acquisition.
+    ///
+    /// Bypasses the trace ring buffer (like `dump()`) so high-frequency telemetry polling
+    /// never floods out explicit EC Inspector reads/writes.
+    pub fn read_registers(&self, regs: &[u8], out: &mut [u8]) -> Result<()> {
+        if regs.len() != out.len() {
+            return Err(EcError::InvalidRegister(
+                0,
+                format!(
+                    "read_registers slice length mismatch: regs={} out={}",
+                    regs.len(),
+                    out.len()
+                ),
+            )
+            .into());
+        }
+        if regs.is_empty() {
+            return Ok(());
+        }
+
+        let _local_guard = EC_LOCAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _mutex_guard = self.acquire_lock(self.mutex_timeout_ms)?;
+
+        for (&reg, slot) in regs.iter().zip(out.iter_mut()) {
+            *slot = self.read_byte_internal(reg)?;
+        }
+        Ok(())
     }
 
     /// Read a 16-bit little-endian word from two consecutive registers (reg and reg+1)
@@ -493,6 +534,14 @@ impl EcIo for EmbeddedController {
 
     fn lock_timeout_count(&self) -> u64 {
         EmbeddedController::lock_timeout_count(self)
+    }
+
+    fn read_registers(&self, regs: &[u8], out: &mut [u8]) -> Result<()> {
+        EmbeddedController::read_registers(self, regs, out)
+    }
+
+    fn pawnio_version(&self) -> Option<u32> {
+        EmbeddedController::pawnio_version(self)
     }
 }
 
@@ -1085,5 +1134,47 @@ mod tests {
             ec_obf.read_byte(0x57),
             Err(EcError::WaitTimeout(_))
         ));
+    }
+
+    #[test]
+    fn test_read_registers_batches_under_single_lock_and_caches_pawnio_version() {
+        let mut init = [0u8; 256];
+        init[0x57] = 61;
+        init[0xB7] = 54;
+        init[0x58] = 48;
+        init[0x59] = 44;
+        init[0x34] = 28;
+        init[0x35] = 31;
+
+        let locks = std::sync::Arc::new(AtomicU64::new(0));
+        let ec = EmbeddedController::with_backends(
+            Box::new(MockEcPortIo::new(init)),
+            Box::new(CountingLock {
+                locks: locks.clone(),
+            }),
+        )
+        .with_pawnio_version(Some(0x0002_0001));
+
+        assert_eq!(ec.pawnio_version(), Some(0x0002_0001));
+        let trait_obj: &dyn EcIo = &ec;
+        assert_eq!(trait_obj.pawnio_version(), Some(0x0002_0001));
+
+        // Empty slice acquires zero locks
+        let mut empty = [];
+        trait_obj.read_registers(&[], &mut empty).unwrap();
+        assert_eq!(locks.load(Ordering::SeqCst), 0);
+
+        // Slice length mismatch returns InvalidRegister without acquiring any lock
+        let mut bad = [0u8; 2];
+        assert!(trait_obj.read_registers(&[0x57, 0xB7, 0x58], &mut bad).is_err());
+        assert_eq!(locks.load(Ordering::SeqCst), 0);
+
+        // 6-register batch acquires Global\Access_EC mutex exactly ONCE and does not flood trace
+        let regs = [0x57, 0xB7, 0x58, 0x59, 0x34, 0x35];
+        let mut out = [0u8; 6];
+        trait_obj.read_registers(&regs, &mut out).unwrap();
+        assert_eq!(out, [61, 54, 48, 44, 28, 31]);
+        assert_eq!(locks.load(Ordering::SeqCst), 1);
+        assert!(ec.trace_snapshot().is_empty());
     }
 }

@@ -1,6 +1,8 @@
 use crate::error::{BiosError, OmenError, Result};
 use crate::hw::traits::TaskKind;
-use crate::os::com::{ensure_thread_com_mta, set_wmi_proxy_blanket, ComInitGuard};
+use crate::os::com::{
+    create_bstr_variant, ensure_thread_com_mta, set_wmi_proxy_blanket, ComInitGuard,
+};
 use crate::os::task_scheduler::task_name;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +22,14 @@ use windows::Win32::System::Wmi::{
     WBEM_E_NOT_FOUND, WBEM_FLAG_CREATE_OR_UPDATE, WBEM_FLAG_FORWARD_ONLY,
     WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_GENERIC_FLAG_TYPE, WBEM_INFINITE, WBEM_S_TIMEDOUT,
 };
+
+/// Recommended WMI event `IEnumWbemClassObject::Next` / multiplexer poll interval (500 ms),
+/// reducing idle wakeups & cross-process WMI RPCs by >4x compared to 120 ms while keeping
+/// shutdown responsiveness sub-second.
+pub const DEFAULT_WMI_EVENT_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Minimum non-zero timeout enforced on live `Win32WmiEventWatcher::poll_event` `Next()` calls.
+pub const MIN_WIN32_WMI_NEXT_TIMEOUT: Duration = DEFAULT_WMI_EVENT_POLL_INTERVAL;
 
 /// WMI namespace for HP Omen Key (`hpqBEvnt`) events.
 pub const WMI_NS_OMEN_KEY: &str = r"root\wmi";
@@ -415,13 +425,7 @@ impl VariantGuard {
     }
 
     fn from_bstr(val: &str) -> Self {
-        let mut var = unsafe { VariantInit() };
-        unsafe {
-            let anon = &mut *var.Anonymous.Anonymous;
-            anon.vt = VT_BSTR;
-            anon.Anonymous.bstrVal = std::mem::ManuallyDrop::new(BSTR::from(val));
-        }
-        Self(var)
+        Self(unsafe { create_bstr_variant(val) })
     }
 }
 
@@ -637,7 +641,12 @@ impl WmiEventSource for Win32WmiEventWatcher {
             return Ok(None);
         }
 
-        let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+        let effective_timeout = if timeout.is_zero() {
+            Duration::ZERO
+        } else {
+            timeout.max(MIN_WIN32_WMI_NEXT_TIMEOUT)
+        };
+        let timeout_ms = effective_timeout.as_millis().min(i32::MAX as u128) as i32;
         let enum_guard = self.enumerator.lock().unwrap_or_else(|e| e.into_inner());
         let mut objs = [None; 1];
         let mut count = 0u32;

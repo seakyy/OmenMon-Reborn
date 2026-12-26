@@ -3,6 +3,7 @@ use omenmon_core::hw::battery_care::BatteryCareLimit;
 use omenmon_core::hw::bios_types::{ColorTable, FanMode, RgbColor};
 use omenmon_core::hw::ec_trace::EcTraceEntry;
 use omenmon_core::hw::fan_curve::LEVEL_MAX_DEFAULT;
+use std::sync::Arc;
 
 /// Canonical HP 4-zone RGB keyboard ordering matching `INSTRUCTION.md` / HP WMI `KbdZone`.
 /// Zone 0 = Right, Zone 1 = Mid, Zone 2 = Left, Zone 3 = WASD.
@@ -206,6 +207,8 @@ pub struct SettingsUpdate {
     pub gui_dynamic_icon: bool,
     pub gui_dynamic_icon_has_background: bool,
     pub gui_stay_on_top: bool,
+    pub update_monitor_interval_ms: u32,
+    pub advanced_mode: bool,
 }
 
 impl SettingsUpdate {
@@ -243,6 +246,8 @@ impl SettingsUpdate {
             gui_dynamic_icon: cfg.gui_dynamic_icon,
             gui_dynamic_icon_has_background: cfg.gui_dynamic_icon_has_background,
             gui_stay_on_top: cfg.gui_stay_on_top,
+            update_monitor_interval_ms: cfg.update_monitor_interval_ms,
+            advanced_mode: cfg.advanced_mode,
         }
     }
 
@@ -279,6 +284,8 @@ impl SettingsUpdate {
         cfg.gui_dynamic_icon = self.gui_dynamic_icon;
         cfg.gui_dynamic_icon_has_background = self.gui_dynamic_icon_has_background;
         cfg.gui_stay_on_top = self.gui_stay_on_top;
+        cfg.update_monitor_interval_ms = self.update_monitor_interval_ms;
+        cfg.advanced_mode = self.advanced_mode;
         cfg.sanitize_bounds();
     }
 }
@@ -353,7 +360,9 @@ pub struct MonitorSnapshot {
 
     pub guards: GuardStatus,
     pub tasks: TaskStatuses,
-    pub config: AppConfig,
+    /// Shared immutable `AppConfig` wrapped in `Arc` so high-frequency 100–250ms snapshots
+    /// never deep-clone the 69-board hardware model table on every tick.
+    pub config: Arc<AppConfig>,
     pub settings_sync_seq: u64,
     pub last_warning: Option<String>,
     pub status_message: String,
@@ -444,7 +453,7 @@ impl Default for MonitorSnapshot {
             ec_last_read: None,
             guards: GuardStatus::default(),
             tasks: TaskStatuses::default(),
-            config: cfg,
+            config: Arc::new(cfg),
             settings_sync_seq: 0,
             last_warning: None,
             status_message: "Initializing hardware interface...".into(),
@@ -521,6 +530,8 @@ mod tests {
         patch.key_custom_action_exec_cmd = "notepad.exe".into();
         patch.key_custom_action_exec_args = "/a".into();
         patch.key_custom_action_minimized = true;
+        patch.update_monitor_interval_ms = 100;
+        patch.advanced_mode = true;
         patch.apply_to(&mut cfg);
 
         assert_eq!(cfg.fan_program_default, "Power");
@@ -532,5 +543,7 @@ mod tests {
         assert_eq!(cfg.key_custom_action.exec_cmd, "notepad.exe");
         assert_eq!(cfg.key_custom_action.exec_args, "/a");
         assert!(cfg.key_custom_action.minimized);
+        assert_eq!(cfg.update_monitor_interval_ms, 100);
+        assert!(cfg.advanced_mode);
     }
 }

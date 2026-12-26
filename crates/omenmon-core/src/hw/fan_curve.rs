@@ -747,10 +747,26 @@ mod tests {
     fn test_conversion_from_shipped_program_config_and_freeze_clamping() {
         let cfg = AppConfig::default();
         let power = cfg.fan_programs.get("Power").expect("Power program");
+        let silent = cfg.fan_programs.get("Silent").expect("Silent program");
 
-        // Shipped OmenMon.xml Power has <Gpu>57</Gpu> at 84 C: strict validation catches >55
+        // Shipped OmenMon.xml Power & Silent curves stay strictly within 0..=55 ceiling
+        let strict_power = FanCurve::from_program_config(power, 55).unwrap();
+        assert_eq!(strict_power.evaluate_level(84), 55);
+        assert_eq!(strict_power.evaluate_gpu_level(84), 55);
+        let strict_silent = FanCurve::from_program_config(silent, 55).unwrap();
+        assert_eq!(strict_silent.evaluate_level(85), 55);
+        assert_eq!(strict_silent.evaluate_gpu_level(85), 55);
+
+        // Legacy/out-of-range <Gpu>57</Gpu> is caught by strict validation and clamped by helper
+        let mut legacy_power = power.clone();
+        legacy_power
+            .levels
+            .iter_mut()
+            .find(|l| l.temperature == 84)
+            .expect("84 C level")
+            .gpu_level = 57;
         assert_eq!(
-            FanCurve::from_program_config(power, 55),
+            FanCurve::from_program_config(&legacy_power, 55),
             Err(FanCurveError::GpuLevelOutOfRange { level: 57, max: 55 })
         );
 
@@ -758,7 +774,7 @@ mod tests {
         let mut normal_preset = PlatformPreset::default_2022();
         normal_preset.product_id = "8BCD".into();
         let normal_curve =
-            FanCurve::from_program_config_clamped(power, &normal_preset, 55).unwrap();
+            FanCurve::from_program_config_clamped(&legacy_power, &normal_preset, 55).unwrap();
         assert_eq!(normal_curve.evaluate_level(84), 55);
         assert_eq!(normal_curve.evaluate_gpu_level(84), 55);
         assert_eq!(normal_curve.to_level_configs().len(), power.levels.len());
@@ -767,7 +783,7 @@ mod tests {
         let mut freeze_preset = PlatformPreset::default_2022();
         freeze_preset.product_id = "8C30".into();
         let safe_curve =
-            FanCurve::from_program_config_clamped(power, &freeze_preset, 55).unwrap();
+            FanCurve::from_program_config_clamped(&legacy_power, &freeze_preset, 55).unwrap();
         assert_eq!(safe_curve.evaluate_level(84), 54);
         assert_eq!(safe_curve.evaluate_gpu_level(84), 54);
     }

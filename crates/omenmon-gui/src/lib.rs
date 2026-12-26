@@ -536,4 +536,276 @@ mod visual_tests {
             "Second Esc when no TextInput is focused must request hide"
         );
     }
+
+    fn px_at(rgba: &[u8], w: usize, x: usize, y: usize) -> (u8, u8, u8) {
+        let i = (y * w + x) * 4;
+        (rgba[i], rgba[i + 1], rgba[i + 2])
+    }
+
+    fn click_logical(sw: &MinimalSoftwareWindow, x: f32, y: f32) {
+        sw.dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(x, y),
+        });
+        sw.dispatch_event(WindowEvent::PointerPressed {
+            position: LogicalPosition::new(x, y),
+            button: PointerEventButton::Left,
+        });
+        sw.dispatch_event(WindowEvent::PointerReleased {
+            position: LogicalPosition::new(x, y),
+            button: PointerEventButton::Left,
+        });
+    }
+
+    #[test]
+    fn test_sidebar_nav_items_have_clean_separation_without_overlap() {
+        const W: usize = 1100;
+        const H: usize = 720;
+        let (w, sw) = create_headless_window(W as u32, H as u32);
+        populate_demo_state(&w);
+        w.set_advanced_mode(true);
+        w.set_active_tab(0);
+        w.show().expect("Show headless window");
+
+        let mut buf = vec![PremultipliedRgbaColor::default(); W * H];
+        // Hover over the second NavItem (Fan Curves, y=154..190) while Dashboard (y=112..148) is active
+        sw.dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(100.0, 172.0),
+        });
+        let (_, rgba) = render_and_check(&sw, W, H, &mut buf);
+
+        // Scan x=165 (right side of NavItem pill, clear of text/glyph) across Dashboard -> gap -> Fan Curves
+        let sidebar_bg = (0x0du8, 0x12u8, 0x22u8);
+        let is_bg = |rgb: (u8, u8, u8)| {
+            rgb.0.abs_diff(sidebar_bg.0) <= 2
+                && rgb.1.abs_diff(sidebar_bg.1) <= 2
+                && rgb.2.abs_diff(sidebar_bg.2) <= 2
+        };
+
+        let mut saw_first_pill = false;
+        let mut gap_after_first = 0usize;
+        let mut saw_second_pill = false;
+        for y in 105..205 {
+            let rgb = px_at(&rgba, W, 165, y);
+            if !saw_first_pill {
+                if !is_bg(rgb) {
+                    saw_first_pill = true;
+                }
+            } else if !saw_second_pill {
+                if is_bg(rgb) {
+                    gap_after_first += 1;
+                } else if gap_after_first > 0 {
+                    saw_second_pill = true;
+                }
+            }
+        }
+        assert!(saw_first_pill, "Expected active Dashboard pill in sidebar");
+        assert!(
+            saw_second_pill && gap_after_first >= 4,
+            "Expected >=4px clean sidebar gap between Dashboard and hovered Fan Curves (got gap={}, second={})",
+            gap_after_first,
+            saw_second_pill
+        );
+
+        // Clicking centers of all 7 sidebar tabs switches cleanly to each exact tab
+        for &(y, expected_tab) in &[
+            (130.0f32, 0),
+            (172.0, 1),
+            (214.0, 2),
+            (256.0, 3),
+            (326.0, 5),
+            (368.0, 4),
+            (410.0, 6),
+        ] {
+            click_logical(&sw, 100.0, y);
+            let _ = render_and_check(&sw, W, H, &mut buf);
+            assert_eq!(
+                w.get_active_tab(),
+                expected_tab,
+                "Clicking sidebar y={} should select tab {}",
+                y,
+                expected_tab
+            );
+        }
+    }
+
+    #[test]
+    fn test_osd_toast_warning_banner_and_auto_height_modals_stay_compact() {
+        const W: usize = 1100;
+        const H: usize = 720;
+        let (w, sw) = create_headless_window(W as u32, H as u32);
+        populate_demo_state(&w);
+        w.set_active_tab(0);
+        w.set_active_dialog(0);
+        w.set_toast_visible(false);
+        w.set_last_warning("".into());
+        w.show().expect("Show headless window");
+
+        let mut buf = vec![PremultipliedRgbaColor::default(); W * H];
+        let (_, base_rgba) = render_and_check(&sw, W, H, &mut buf);
+
+        // 1. OSD Toast must render compactly near y=54..220 (never 100%-height tower!)
+        w.set_toast_title("Clipboard Error".into());
+        w.set_toast_body("Compact toast regression check.".into());
+        w.set_toast_is_warning(true);
+        w.set_toast_visible(true);
+        let (_, toast_rgba) = render_and_check(&sw, W, H, &mut buf);
+
+        let mut min_y = H;
+        let mut max_y = 0usize;
+        for y in 0..H {
+            for x in 720..1090 {
+                if px_at(&toast_rgba, W, x, y) != px_at(&base_rgba, W, x, y) {
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        assert!(min_y <= 60 && max_y > min_y + 40, "Toast must be visibly drawn near top-right (min_y={}, max_y={})", min_y, max_y);
+        assert!(
+            max_y < 220,
+            "OSD Toast must remain compact (max_y={} >= 220 indicates full-height explosion!)",
+            max_y
+        );
+        w.set_toast_visible(false);
+
+        // 2. Floating Warning Notice banner must NOT shift Dashboard content in upper viewport
+        w.set_last_warning("SetFanMode failed: test non-jolting notice.".into());
+        let (_, warn_rgba) = render_and_check(&sw, W, H, &mut buf);
+        let mut upper_diff = 0usize;
+        for y in 60..350 {
+            for x in 220..1060 {
+                if px_at(&warn_rgba, W, x, y) != px_at(&base_rgba, W, x, y) {
+                    upper_diff += 1;
+                }
+            }
+        }
+        assert_eq!(
+            upper_diff, 0,
+            "Transient last_warning must float without shifting Dashboard viewport ({} upper pixels shifted)",
+            upper_diff
+        );
+        let mut lower_diff = 0usize;
+        for y in 600..715 {
+            for x in 520..1085 {
+                if px_at(&warn_rgba, W, x, y) != px_at(&base_rgba, W, x, y) {
+                    lower_diff += 1;
+                }
+            }
+        }
+        assert!(lower_diff > 500, "Floating Notice banner must render visibly at bottom-right");
+        w.set_last_warning("".into());
+
+        // 3. All 5 previously-exploded auto-height modals (3..=7) must preserve dark top & bottom scrim margins
+        for dlg in [3, 4, 5, 6, 7] {
+            w.set_active_dialog(dlg);
+            let (_, dlg_rgba) = render_and_check(&sw, W, H, &mut buf);
+            let top_scrim = px_at(&dlg_rgba, W, 550, 15);
+            let bot_scrim = px_at(&dlg_rgba, W, 550, H - 15);
+            let center_card = px_at(&dlg_rgba, W, 550, H / 2);
+            assert!(
+                top_scrim.2 < 22 && bot_scrim.2 < 22,
+                "Dialog {} exploded to window edges (top_scrim={:?}, bot_scrim={:?})",
+                dlg,
+                top_scrim,
+                bot_scrim
+            );
+            assert!(
+                center_card.2 >= 26 || center_card.0 >= 26 || center_card.1 >= 26,
+                "Dialog {} card must be visibly rendered at center (center={:?})",
+                dlg,
+                center_card
+            );
+        }
+        w.set_active_dialog(0);
+    }
+
+    #[test]
+    fn test_fan_curves_unobserved_fahrenheit_and_new_ui_callbacks() {
+        const W: usize = 1100;
+        const H: usize = 720;
+        let (w, sw) = create_headless_window(W as u32, H as u32);
+        populate_demo_state(&w);
+        w.show().expect("Show headless window");
+
+        assert_eq!(w.get_ui_update_interval_ms(), 250);
+        assert_eq!(w.get_ui_update_interval_text().as_str(), "250");
+        assert!(!w.get_show_all_sensors());
+
+        let mut buf = vec![PremultipliedRgbaColor::default(); W * H];
+
+        // 1. Fan Curves with unobserved CPU temp (0) in Fahrenheit must render cleanly (no "32 °F" regression)
+        w.set_active_tab(1);
+        w.set_use_fahrenheit(true);
+        w.set_gpu_parked(true);
+        w.set_cpu_temp_raw(0);
+        let (zero_cs, _) = render_and_check(&sw, W, H, &mut buf);
+        w.set_cpu_temp_raw(1);
+        let (one_cs, _) = render_and_check(&sw, W, H, &mut buf);
+        assert_ne!(
+            zero_cs, one_cs,
+            "Unobserved cpu_temp_raw=0 must render distinctly from valid temp in Fahrenheit"
+        );
+        w.set_use_fahrenheit(false);
+
+        // 2. Settings UI Update Interval preset click fires set-ui-update-interval callback
+        let interval_cb_val = Arc::new(AtomicU64::new(0));
+        let interval_cb_clone = Arc::clone(&interval_cb_val);
+        w.on_set_ui_update_interval(move |ms| {
+            interval_cb_clone.store(ms as u64, Ordering::SeqCst);
+        });
+
+        w.set_active_tab(5);
+        let _ = render_and_check(&sw, W, H, &mut buf);
+        // Click across the "500 ms" preset chip row inside Settings Card 1 (x~365, y~355)
+        let mut clicked_500 = false;
+        for y in (320..=400).step_by(6) {
+            for x in (340..=410).step_by(12) {
+                click_logical(&sw, x as f32, y as f32);
+                let _ = render_and_check(&sw, W, H, &mut buf);
+                if interval_cb_val.load(Ordering::SeqCst) == 500 {
+                    clicked_500 = true;
+                    break;
+                }
+            }
+            if clicked_500 {
+                break;
+            }
+        }
+        assert!(clicked_500, "Clicking 500 ms preset chip must invoke set_ui_update_interval(500)");
+        assert_eq!(w.get_ui_update_interval_ms(), 500);
+        assert_eq!(w.get_ui_update_interval_text().as_str(), "500");
+
+        // 3. Dashboard "Show All 9 Sensors" chip fires toggle-show-all-sensors callback
+        let sensors_toggled = Arc::new(AtomicUsize::new(0));
+        let sensors_cb = Arc::clone(&sensors_toggled);
+        w.on_toggle_show_all_sensors(move |expanded| {
+            if expanded {
+                sensors_cb.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        w.set_active_tab(0);
+        let _ = render_and_check(&sw, W, H, &mut buf);
+        let mut clicked_sensors = false;
+        for y in (600..=700).step_by(8) {
+            click_logical(&sw, 1005.0, y as f32);
+            let _ = render_and_check(&sw, W, H, &mut buf);
+            if w.get_show_all_sensors() {
+                clicked_sensors = true;
+                break;
+            }
+        }
+        assert!(clicked_sensors, "Clicking 'Show All 9 Sensors' must toggle show_all_sensors");
+        assert_eq!(sensors_toggled.load(Ordering::SeqCst), 1);
+
+        // 4. toggle-advanced-mode callback hooks cleanly on MainWindow
+        let adv_hits = Arc::new(AtomicUsize::new(0));
+        let adv_cb = Arc::clone(&adv_hits);
+        w.on_toggle_advanced_mode(move |on| {
+            if on {
+                adv_cb.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        w.invoke_toggle_advanced_mode(true);
+        assert_eq!(adv_hits.load(Ordering::SeqCst), 1);
+    }
 }

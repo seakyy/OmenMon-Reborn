@@ -3,7 +3,10 @@ use crate::state::{
     parse_ui_fan_mode, scale_fan_percent_to_level, AutoCalProgress, GuardStatus, MonitorSnapshot,
     PowerEvent, SensorReading, SettingsUpdate, TaskStatuses, UiAction,
 };
-use omenmon_core::config::{AppConfig, FanProgramConfig, SensorSource};
+use omenmon_core::config::{
+    AppConfig, FanProgramConfig, SensorSource, MAX_UPDATE_MONITOR_INTERVAL_MS,
+    MIN_UPDATE_MONITOR_INTERVAL_MS,
+};
 use omenmon_core::diag::{DiagEnvOptions, DiagReport, ProbeOptions, ProbeReport};
 use omenmon_core::{atomic_write_file, split_windows_args};
 use omenmon_core::guards::{
@@ -13,9 +16,11 @@ use omenmon_core::guards::{
 use omenmon_core::hw::autocal::AutoCalStore;
 use omenmon_core::hw::autodetector::AutoDetector;
 use omenmon_core::hw::battery_care::{BatteryCareClient, BatteryCareLimit, WmiBatteryCareClient};
+use omenmon_core::hw::bios::BiosSession;
 use omenmon_core::hw::bios_types::{
-    Backlight, ColorTable, GpuMode, GpuPowerData, GpuPowerLevel, RgbColor,
+    Backlight, ColorTable, CpuPowerData, GpuMode, GpuPowerData, GpuPowerLevel, RgbColor,
 };
+use omenmon_core::hw::ec::{EcTimingConfig, EmbeddedController};
 use omenmon_core::hw::ec_diff_scanner::{
     persist_to_autocal, EcDiffScanner, PersistOutcome, SweepConfig,
 };
@@ -24,15 +29,16 @@ use omenmon_core::hw::fan_program::FanProgramRunner;
 use omenmon_core::hw::platform::Platform;
 use omenmon_core::hw::preset::TempPolicy;
 use omenmon_core::hw::traits::{
-    Clock, PowerStatusSource, SystemClock, TaskKind, TaskSchedulerBackend, Win32PowerStatusSource,
-    WmiSysInfo,
+    BiosClient, Clock, EcIo, PowerStatus, PowerStatusSource, SystemClock, TaskKind,
+    TaskSchedulerBackend, Win32PowerStatusSource, WmiSysInfo,
 };
 use omenmon_core::hw::wmi_info::WmiInfo;
 use omenmon_core::ipc::pipe::FanDataPipeServer;
 use omenmon_core::os::display::{is_process_elevated, DisplayController, Win32DisplayController};
-use omenmon_core::os::task_scheduler::Win32TaskScheduler;
+use omenmon_core::os::task_scheduler::{query_single_task_enabled, Win32TaskScheduler};
 use omenmon_core::os::wmi_event::{
     is_omen_key_event, Win32WmiEventWatcher, WmiEventKind, WmiEventMultiplexer, WmiEventSource,
+    DEFAULT_WMI_EVENT_POLL_INTERVAL,
 };
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
@@ -41,7 +47,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
@@ -130,6 +136,9 @@ pub enum ActorCommand {
     },
 
     UpdateSettings(SettingsUpdate),
+    SetUiUpdateInterval(u32),
+    SetShowAllSensors(bool),
+    SetAdvancedMode(bool),
     ResetSafeDefaults,
     ClearWarning,
     SetSensorUse {
@@ -196,37 +205,63 @@ pub struct ActorDeps {
     pub autocal_sweep_config: Option<SweepConfig>,
 }
 
+struct LiveCoreInit {
+    platform: Platform,
+    bios_init_error: Option<String>,
+    ec_init_error: Option<String>,
+    wmi: Option<Arc<dyn WmiSysInfo>>,
+    config: AppConfig,
+    config_path: Option<PathBuf>,
+    autocal_path: Option<PathBuf>,
+}
+
 impl ActorDeps {
-    /// Connects fast core platform (`Platform::new()` + `board_id` + config) without slow WMI/Task probes.
-    fn connect_live_core() -> (Platform, AppConfig, Option<PathBuf>, Option<PathBuf>) {
-        let config = AppConfig::load_or_default();
+    /// Connects fast core platform reusing an already-loaded `AppConfig` and a SINGLE
+    /// `WmiInfo::connect()` session (eliminates 3x `OmenMon.xml` parsing & duplicate WMI connects).
+    fn connect_live_core(config: AppConfig) -> LiveCoreInit {
         let config_path = AppConfig::default_xml_path();
         let autocal_path = AutoCalStore::default_sidecar_path();
 
-        let platform = match Platform::new() {
-            Ok(p) => p,
-            Err(e) => {
-                warn!("Platform::new() returned non-fatal error: {}", e);
-                Platform::from_config_and_interfaces(
-                    "?",
-                    &config,
-                    None,
-                    None,
-                    autocal_path.as_deref(),
-                )
-            }
+        let wmi_live = WmiInfo::connect().ok();
+        let product_id = wmi_live
+            .as_ref()
+            .and_then(|w| w.get_baseboard().ok())
+            .map(|b| b.product)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "?".into());
+
+        let (bios, bios_init_error) = match BiosSession::connect_with_board_id(&product_id) {
+            Ok(b) => (Some(Arc::new(b) as Arc<dyn BiosClient>), None),
+            Err(e) => (None, Some(e.to_string())),
+        };
+        let timing = EcTimingConfig::from_app_config(&config);
+        let (ec, ec_init_error) = match EmbeddedController::open_with_timing(timing) {
+            Ok(e) => (Some(Arc::new(e) as Arc<dyn EcIo>), None),
+            Err(e) => (None, Some(e.to_string())),
         };
 
-        (platform, config, config_path, autocal_path)
+        let platform = Platform::from_config_and_interfaces(
+            product_id,
+            &config,
+            bios,
+            ec,
+            autocal_path.as_deref(),
+        );
+        let wmi = wmi_live.map(|w| Arc::new(w) as Arc<dyn WmiSysInfo>);
+
+        LiveCoreInit {
+            platform,
+            bios_init_error,
+            ec_init_error,
+            wmi,
+            config,
+            config_path,
+            autocal_path,
+        }
     }
 
-    /// Completes the slower WMI/BatteryCare/TaskScheduler/Display dependencies after fast platform init.
-    fn finish_live_deps(
-        platform: Platform,
-        config: AppConfig,
-        config_path: Option<PathBuf>,
-        autocal_path: Option<PathBuf>,
-    ) -> Self {
+    /// Completes the slower BatteryCare/TaskScheduler/Display dependencies reusing `wmi`.
+    fn finish_live_deps(core: LiveCoreInit) -> (Self, Option<String>, Option<String>) {
         let battery_care: Option<Arc<dyn BatteryCareClient>> = WmiBatteryCareClient::connect()
             .ok()
             .map(|c| Arc::new(c) as Arc<dyn BatteryCareClient>);
@@ -234,31 +269,38 @@ impl ActorDeps {
         let task_scheduler: Option<Arc<dyn TaskSchedulerBackend>> = Win32TaskScheduler::new()
             .ok()
             .map(|s| Arc::new(s) as Arc<dyn TaskSchedulerBackend>);
-        let wmi: Option<Arc<dyn WmiSysInfo>> = WmiInfo::connect()
-            .ok()
-            .map(|w| Arc::new(w) as Arc<dyn WmiSysInfo>);
 
-        let poll_secs = config.update_monitor_interval.clamp(1, 30) as u64;
-        Self {
-            platform,
-            config,
-            config_path,
-            autocal_path,
+        let poll_ms = core
+            .config
+            .update_monitor_interval_ms
+            .clamp(MIN_UPDATE_MONITOR_INTERVAL_MS, MAX_UPDATE_MONITOR_INTERVAL_MS)
+            as u64;
+        let deps = Self {
+            platform: core.platform,
+            config: core.config,
+            config_path: core.config_path,
+            autocal_path: core.autocal_path,
             battery_care,
             display,
             task_scheduler,
-            wmi,
+            wmi: core.wmi,
             power_source: Arc::new(Win32PowerStatusSource),
             exec_state: Arc::new(Win32ExecutionStateBackend),
             clock: Arc::new(SystemClock),
             fan_data_pipe_name: None,
-            poll_interval: Duration::from_secs(poll_secs),
+            poll_interval: Duration::from_millis(poll_ms),
             autocal_sweep_config: None,
-        }
+        };
+        (deps, core.bios_init_error, core.ec_init_error)
     }
 }
 
-fn build_preliminary_snapshot(platform: &Platform, config: &AppConfig) -> MonitorSnapshot {
+fn build_preliminary_snapshot(
+    platform: &Platform,
+    config: &AppConfig,
+    bios_init_error: Option<&str>,
+    ec_init_error: Option<&str>,
+) -> MonitorSnapshot {
     let board_id = if platform.product_id.trim().is_empty() {
         "?".to_string()
     } else {
@@ -296,8 +338,14 @@ fn build_preliminary_snapshot(platform: &Platform, config: &AppConfig) -> Monito
         is_admin: is_process_elevated(),
         ec_available: platform.ec.is_some(),
         bios_available: platform.bios.is_some(),
-        ec_init_error: platform.ec_init_error().map(str::to_string),
-        bios_init_error: platform.bios_init_error().map(str::to_string),
+        ec_init_error: platform
+            .ec_init_error()
+            .or(ec_init_error)
+            .map(str::to_string),
+        bios_init_error: platform
+            .bios_init_error()
+            .or(bios_init_error)
+            .map(str::to_string),
         has_max_fan_freeze: platform.has_max_fan_freeze(),
         is_transcend_14: platform.is_transcend_14(),
         fan_writable_ceiling,
@@ -305,7 +353,7 @@ fn build_preliminary_snapshot(platform: &Platform, config: &AppConfig) -> Monito
         fan_programs,
         color_table,
         color_preset_names,
-        config: config.clone(),
+        config: Arc::new(config.clone()),
         status_message: "Hardware detected; loading WMI & telemetry...".into(),
         ..MonitorSnapshot::default()
     }
@@ -333,6 +381,15 @@ impl HardwareActor {
     where
         F: Fn(MonitorSnapshot) + Send + Sync + 'static,
     {
+        Self::spawn_with_config(AppConfig::load_or_default(), on_snapshot)
+    }
+
+    /// Spawns the production `HardwareActor` reusing an already-loaded `AppConfig` so
+    /// `OmenMon.xml` is only parsed once on startup.
+    pub fn spawn_with_config<F>(initial_config: AppConfig, on_snapshot: F) -> Self
+    where
+        F: Fn(MonitorSnapshot) + Send + Sync + 'static,
+    {
         let (tx, rx) = mpsc::channel();
         let latest = Arc::new(Mutex::new(MonitorSnapshot::default()));
         let latest_worker = Arc::clone(&latest);
@@ -340,6 +397,7 @@ impl HardwareActor {
         let wmi_stop = Arc::new(AtomicBool::new(false));
         let wmi_stop_worker = Arc::clone(&wmi_stop);
         let tx_for_wmi = tx.clone();
+        let wake_tx = tx.clone();
 
         let wmi_bridge = thread::Builder::new()
             .name("omenmon-wmi-bridge".into())
@@ -355,7 +413,12 @@ impl HardwareActor {
                     Err(e) => debug!("InternalMuxState WMI event watcher unavailable: {}", e),
                 }
                 if !sources.is_empty() {
-                    forward_wmi_events(sources, wmi_stop_worker, tx_for_wmi);
+                    forward_wmi_events(
+                        sources,
+                        wmi_stop_worker,
+                        tx_for_wmi,
+                        DEFAULT_WMI_EVENT_POLL_INTERVAL,
+                    );
                 }
                 if com_init.is_ok() {
                     unsafe {
@@ -369,13 +432,27 @@ impl HardwareActor {
             .name("omenmon-hw-actor".into())
             .spawn(move || {
                 let com_init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-                let (platform, config, config_path, autocal_path) = ActorDeps::connect_live_core();
-                let prelim = build_preliminary_snapshot(&platform, &config);
+                let core = ActorDeps::connect_live_core(initial_config);
+                let prelim = build_preliminary_snapshot(
+                    &core.platform,
+                    &core.config,
+                    core.bios_init_error.as_deref(),
+                    core.ec_init_error.as_deref(),
+                );
                 *latest_worker.lock().unwrap_or_else(|e| e.into_inner()) = prelim.clone();
                 cb(prelim);
 
-                let deps = ActorDeps::finish_live_deps(platform, config, config_path, autocal_path);
-                run_actor_loop_inner(deps, rx, latest_worker, cb, true);
+                let (deps, bios_err, ec_err) = ActorDeps::finish_live_deps(core);
+                run_actor_loop_inner(
+                    deps,
+                    rx,
+                    wake_tx,
+                    latest_worker,
+                    cb,
+                    true,
+                    bios_err,
+                    ec_err,
+                );
                 if com_init.is_ok() {
                     unsafe {
                         CoUninitialize();
@@ -420,6 +497,7 @@ impl HardwareActor {
         let latest_worker = Arc::clone(&latest);
         let cb: SnapshotCallback = Arc::new(on_snapshot);
         let wmi_stop = Arc::new(AtomicBool::new(false));
+        let wake_tx = tx.clone();
 
         let wmi_bridge = if wmi_sources.is_empty() {
             None
@@ -429,7 +507,12 @@ impl HardwareActor {
             thread::Builder::new()
                 .name("omenmon-wmi-bridge-test".into())
                 .spawn(move || {
-                    forward_wmi_events(wmi_sources, stop_flag, tx_clone);
+                    forward_wmi_events(
+                        wmi_sources,
+                        stop_flag,
+                        tx_clone,
+                        Duration::from_millis(10),
+                    );
                 })
                 .ok()
         };
@@ -438,7 +521,7 @@ impl HardwareActor {
             .name("omenmon-hw-actor-test".into())
             .spawn(move || {
                 let com_init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-                run_actor_loop(deps, rx, latest_worker, cb);
+                run_actor_loop(deps, rx, wake_tx, latest_worker, cb);
                 if com_init.is_ok() {
                     unsafe {
                         CoUninitialize();
@@ -512,10 +595,11 @@ fn forward_wmi_events(
     sources: Vec<Arc<dyn WmiEventSource>>,
     stop: Arc<AtomicBool>,
     tx: Sender<ActorCommand>,
+    poll_interval: Duration,
 ) {
-    let mux = WmiEventMultiplexer::start(sources, Duration::from_millis(120));
+    let mux = WmiEventMultiplexer::start(sources, poll_interval);
     while !stop.load(Ordering::Acquire) {
-        if let Some(ev) = mux.recv_timeout(Duration::from_millis(120))
+        if let Some(ev) = mux.recv_timeout(poll_interval)
             && tx.send(ActorCommand::WmiEvent(ev)).is_err()
         {
             break;
@@ -524,9 +608,85 @@ fn forward_wmi_events(
     mux.stop();
 }
 
+/// Per-tick cached wrapper around `PowerStatusSource` so `AcFlickerGuard`, `BatteryGlitchGuard`,
+/// `PowerPolicy`, and `ActorRuntime` share a SINGLE `GetSystemPowerStatus` Win32 call per tick.
+struct TickCachedPowerSource {
+    inner: Arc<dyn PowerStatusSource>,
+    cached: Mutex<Option<PowerStatus>>,
+}
+
+impl TickCachedPowerSource {
+    fn new(inner: Arc<dyn PowerStatusSource>) -> Arc<Self> {
+        let initial = inner.power_status().ok();
+        Arc::new(Self {
+            inner,
+            cached: Mutex::new(initial),
+        })
+    }
+
+    fn refresh(&self) -> Option<PowerStatus> {
+        let live = self.inner.power_status().ok();
+        *self.cached.lock().unwrap_or_else(|e| e.into_inner()) = live;
+        live
+    }
+}
+
+impl PowerStatusSource for TickCachedPowerSource {
+    fn power_status(&self) -> omenmon_core::error::Result<PowerStatus> {
+        if let Some(st) = *self.cached.lock().unwrap_or_else(|e| e.into_inner()) {
+            return Ok(st);
+        }
+        let live = self.inner.power_status()?;
+        *self.cached.lock().unwrap_or_else(|e| e.into_inner()) = Some(live);
+        Ok(live)
+    }
+}
+
+/// Completion payloads returned from off-actor background worker threads (`SetTaskScheduler`,
+/// `GenerateDiagReport`, `GenerateProbeReport`, `SetBatteryCare`, `SetGpuPower`).
+enum BgJobResult {
+    AllTasksQueried(TaskStatuses),
+    SingleTaskUpdated {
+        kind: TaskKind,
+        requested_enabled: bool,
+        outcome: Result<bool, String>,
+    },
+    BatteryCareUpdated {
+        limit: BatteryCareLimit,
+        outcome: Result<Option<bool>, String>,
+    },
+    AdaptiveExtenderUpdated {
+        enabled: bool,
+        outcome: Result<(), String>,
+    },
+    GpuPowerUpdated {
+        level_label: String,
+        outcome: Result<(), String>,
+    },
+    DiagGenerated {
+        title: String,
+        markdown: String,
+        is_probe: bool,
+        status: String,
+        warning: Option<String>,
+        notification: Option<(String, String, bool)>,
+    },
+}
+
+fn make_fan_runner_config(cfg: &AppConfig) -> AppConfig {
+    let mut runner_cfg = cfg.clone();
+    // Single BIOS heartbeat authority lives in `PowerPolicy::tick()`; disable duplicate
+    // heartbeat timer inside `FanProgramRunner` so BIOS isn't pinged twice.
+    runner_cfg.bios_heartbeat_interval_ms = 0;
+    runner_cfg
+}
+
 struct ActorRuntime {
     platform: Platform,
+    bios_init_error: Option<String>,
+    ec_init_error: Option<String>,
     config: AppConfig,
+    config_arc: Arc<AppConfig>,
     config_path: Option<PathBuf>,
     autocal_path: Option<PathBuf>,
     fan_runner: FanProgramRunner,
@@ -536,12 +696,27 @@ struct ActorRuntime {
     display: Arc<dyn DisplayController>,
     task_scheduler: Option<Arc<dyn TaskSchedulerBackend>>,
     wmi: Option<Arc<dyn WmiSysInfo>>,
-    power_source: Arc<dyn PowerStatusSource>,
+    power_cache: Arc<TickCachedPowerSource>,
     clock: Arc<dyn Clock>,
     autocal_sweep_config: Option<SweepConfig>,
 
+    live_mode: bool,
+    use_dynamic_poll_interval: bool,
+    initial_poll_interval: Duration,
+    fast_repoll_at: Option<Instant>,
+    last_medium_poll: Option<Instant>,
+    last_slow_poll: Option<Instant>,
+    last_bios_temp_c: Option<u8>,
+    gpu_temp_observed: bool,
+
     window_visible: bool,
     active_tab: usize,
+    show_all_sensors: bool,
+
+    bg_tx: Sender<BgJobResult>,
+    bg_rx: Receiver<BgJobResult>,
+    wake_tx: Sender<ActorCommand>,
+    bg_threads: Vec<JoinHandle<()>>,
 
     // Cached telemetry for low-EC-footprint ticks when hidden
     last_cpu_temp_c: u8,
@@ -608,10 +783,17 @@ struct ActorRuntime {
 }
 
 impl ActorRuntime {
-    fn new(deps: ActorDeps, defer_tasks_query: bool) -> Self {
+    fn new(
+        deps: ActorDeps,
+        live_mode: bool,
+        wake_tx: Sender<ActorCommand>,
+        bios_init_error: Option<String>,
+        ec_init_error: Option<String>,
+    ) -> Self {
+        let power_cache = TickCachedPowerSource::new(Arc::clone(&deps.power_source));
         let mut policy = PowerPolicy::with_backends(
             &deps.config,
-            Arc::clone(&deps.power_source),
+            Arc::clone(&power_cache) as Arc<dyn PowerStatusSource>,
             Arc::clone(&deps.clock),
             Arc::clone(&deps.exec_state),
         );
@@ -619,7 +801,8 @@ impl ActorRuntime {
             policy = policy.with_bios(Arc::clone(bios));
         }
 
-        let fan_runner = FanProgramRunner::new(deps.config.clone(), Arc::clone(&deps.clock));
+        let fan_runner =
+            FanProgramRunner::new(make_fan_runner_config(&deps.config), Arc::clone(&deps.clock));
 
         let fan_pipe = match deps.fan_data_pipe_name {
             Some(ref custom) => FanDataPipeServer::with_pipe_name(custom.clone()),
@@ -737,44 +920,57 @@ impl ActorRuntime {
             .current_refresh_rate()
             .unwrap_or_else(|_| *available_refresh_rates.first().unwrap_or(&60));
 
-        let battery_care_limit = deps
+        // Single-pass WMI query for all 3 Battery Care fields (1 enumeration instead of 3!)
+        let bc_snap = deps
             .battery_care
             .as_ref()
-            .and_then(|bc| bc.get_battery_care_limit().ok())
-            .flatten();
-        let battery_care_setting_name = deps
-            .battery_care
-            .as_ref()
-            .and_then(|bc| bc.detected_setting_name().ok())
-            .flatten();
-        let adaptive_battery_extender = deps
-            .battery_care
-            .as_ref()
-            .and_then(|bc| bc.get_adaptive_battery_extender().ok())
-            .flatten();
+            .and_then(|bc| bc.get_status_snapshot().ok())
+            .unwrap_or_default();
+        let battery_care_limit = bc_snap.limit;
+        let battery_care_setting_name = bc_snap.detected_setting_name;
+        let adaptive_battery_extender = bc_snap.adaptive_battery_extender;
 
-        let tasks = if defer_tasks_query {
+        let tasks = if live_mode {
             TaskStatuses::default()
         } else {
             query_all_task_statuses(deps.task_scheduler.as_deref())
         };
 
+        let resolved_ec_err = deps
+            .platform
+            .ec_init_error()
+            .map(str::to_string)
+            .or(ec_init_error);
+        let resolved_bios_err = deps
+            .platform
+            .bios_init_error()
+            .map(str::to_string)
+            .or(bios_init_error);
+
         let initial_status = if deps.platform.ec.is_some() && deps.platform.bios.is_some() {
             "Hardware operating normally.".to_string()
-        } else if let Some(ec_err) = deps.platform.ec_init_error() {
+        } else if let Some(ref ec_err) = resolved_ec_err {
             format!("EC unavailable: {}", ec_err)
         } else if deps.platform.bios.is_some() {
             "BIOS connected; EC direct I/O unavailable (install PawnIO and run as Administrator)."
                 .to_string()
-        } else if let Some(bios_err) = deps.platform.bios_init_error() {
+        } else if let Some(ref bios_err) = resolved_bios_err {
             format!("BIOS unavailable: {}", bios_err)
         } else {
             "Hardware interfaces limited (running in simulation/non-HP mode).".to_string()
         };
 
+        let (bg_tx, bg_rx) = mpsc::channel();
+        let config_arc = Arc::new(deps.config.clone());
+        let initial_poll_interval = deps.poll_interval.max(Duration::from_millis(50));
+        let gpu_temp_observed = deps.platform.has_observed_gpu_temperature();
+
         let mut rt = Self {
             platform: deps.platform,
+            bios_init_error: resolved_bios_err,
+            ec_init_error: resolved_ec_err,
             config: deps.config,
+            config_arc,
             config_path: deps.config_path,
             autocal_path: deps.autocal_path,
             fan_runner,
@@ -784,12 +980,27 @@ impl ActorRuntime {
             display: deps.display,
             task_scheduler: deps.task_scheduler,
             wmi: deps.wmi,
-            power_source: deps.power_source,
+            power_cache,
             clock: deps.clock,
             autocal_sweep_config: deps.autocal_sweep_config,
 
+            live_mode,
+            use_dynamic_poll_interval: live_mode,
+            initial_poll_interval,
+            fast_repoll_at: None,
+            last_medium_poll: None,
+            last_slow_poll: None,
+            last_bios_temp_c: None,
+            gpu_temp_observed,
+
             window_visible: true,
             active_tab: 0,
+            show_all_sensors: false,
+
+            bg_tx,
+            bg_rx,
+            wake_tx,
+            bg_threads: Vec::new(),
 
             last_cpu_temp_c: 0,
             last_gpu_temp_c: 0,
@@ -896,7 +1107,12 @@ impl ActorRuntime {
         self.pending_ui_action = Some(action);
     }
 
+    fn sync_fan_runner_config(&mut self) {
+        *self.fan_runner.config_mut() = make_fan_runner_config(&self.config);
+    }
+
     fn persist_config(&mut self) {
+        self.config_arc = Arc::new(self.config.clone());
         let res = if let Some(ref path) = self.config_path {
             self.config.save_to_path(path)
         } else {
@@ -905,6 +1121,197 @@ impl ActorRuntime {
         if let Err(e) = res {
             self.set_warning(format!("Failed to persist OmenMon.xml: {}", e));
         }
+    }
+
+    fn schedule_fast_repoll(&mut self) {
+        if self.live_mode {
+            self.fast_repoll_at = Some(Instant::now() + Duration::from_millis(75));
+        }
+    }
+
+    fn current_poll_interval(&self) -> Duration {
+        let base = if self.use_dynamic_poll_interval {
+            Duration::from_millis(
+                self.config
+                    .update_monitor_interval_ms
+                    .clamp(MIN_UPDATE_MONITOR_INTERVAL_MS, MAX_UPDATE_MONITOR_INTERVAL_MS)
+                    as u64,
+            )
+        } else {
+            self.initial_poll_interval
+        };
+
+        if !self.window_visible && self.use_dynamic_poll_interval {
+            let needs_fast_background =
+                self.fan_runner.is_enabled() || self.fan_pipe.client_count() > 0;
+            if !needs_fast_background {
+                let tray_floor =
+                    Duration::from_secs(u64::from(self.config.update_icon_interval).max(1));
+                return base.max(tray_floor);
+            }
+        }
+
+        base
+    }
+
+    fn next_recv_timeout(&mut self) -> Duration {
+        let base = self.current_poll_interval();
+        if let Some(target) = self.fast_repoll_at {
+            let now = Instant::now();
+            if now >= target {
+                self.fast_repoll_at = None;
+                return Duration::from_millis(1);
+            }
+            let remaining = target.saturating_duration_since(now);
+            if remaining < base {
+                return remaining;
+            }
+        }
+        base
+    }
+
+    fn spawn_bg_job<F>(&mut self, name: &str, job: F)
+    where
+        F: FnOnce() -> BgJobResult + Send + 'static,
+    {
+        // Prune completed background handles so the vector stays tiny.
+        self.bg_threads.retain(|h| !h.is_finished());
+
+        let bg_tx = self.bg_tx.clone();
+        let wake_tx = self.wake_tx.clone();
+        if let Ok(handle) = thread::Builder::new().name(name.into()).spawn(move || {
+            let com_init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            let res = job();
+            let _ = bg_tx.send(res);
+            let _ = wake_tx.send(ActorCommand::ForcePoll);
+            if com_init.is_ok() {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        }) {
+            self.bg_threads.push(handle);
+        }
+    }
+
+    fn clone_platform_for_diag(&self) -> Platform {
+        Platform::with_interfaces(
+            self.platform.product_id.clone(),
+            self.platform.preset.clone(),
+            self.platform.bios.clone(),
+            self.platform.ec.clone(),
+            self.platform.sensors.clone(),
+            self.platform.fan_rpm_sources,
+            self.platform.fan_level_use_ec,
+            self.platform.fan_level_need_manual,
+        )
+    }
+
+    fn apply_single_task_status(&mut self, kind: TaskKind, is_enabled: bool) {
+        match kind {
+            TaskKind::Gui => self.tasks.gui_enabled = is_enabled,
+            TaskKind::Key => self.tasks.key_enabled = is_enabled,
+            TaskKind::Mux => self.tasks.mux_enabled = is_enabled,
+        }
+    }
+
+    fn drain_bg_results(&mut self) -> bool {
+        let mut any = false;
+        while let Ok(res) = self.bg_rx.try_recv() {
+            any = true;
+            match res {
+                BgJobResult::AllTasksQueried(tasks) => {
+                    self.tasks = tasks;
+                }
+                BgJobResult::SingleTaskUpdated {
+                    kind,
+                    requested_enabled,
+                    outcome,
+                } => match outcome {
+                    Ok(actual_enabled) => {
+                        self.apply_single_task_status(kind, actual_enabled);
+                        self.status_message = format!(
+                            "Task Scheduler {:?} {}",
+                            kind,
+                            if requested_enabled {
+                                "enabled"
+                            } else {
+                                "disabled"
+                            }
+                        );
+                        self.clear_warning();
+                    }
+                    Err(e) => {
+                        self.set_warning(format!("Task Scheduler {:?} failed: {}", kind, e));
+                    }
+                },
+                BgJobResult::BatteryCareUpdated { limit, outcome } => match outcome {
+                    Ok(abe) => {
+                        self.battery_care_limit = Some(limit);
+                        self.adaptive_battery_extender = abe;
+                        self.status_message = format!("Battery Care limit set to {}", limit);
+                        self.clear_warning();
+                    }
+                    Err(e) => self.set_warning(format!("Battery Care update failed: {}", e)),
+                },
+                BgJobResult::AdaptiveExtenderUpdated { enabled, outcome } => match outcome {
+                    Ok(()) => {
+                        self.adaptive_battery_extender = Some(enabled);
+                        self.battery_care_limit = Some(if enabled {
+                            BatteryCareLimit::Percent80
+                        } else {
+                            BatteryCareLimit::Percent100
+                        });
+                        self.status_message = format!(
+                            "Adaptive Battery Extender {}",
+                            if enabled {
+                                "Enabled (~80%)"
+                            } else {
+                                "Disabled (100%)"
+                            }
+                        );
+                        self.clear_warning();
+                    }
+                    Err(e) => {
+                        self.set_warning(format!("Adaptive Battery Extender failed: {}", e));
+                    }
+                },
+                BgJobResult::GpuPowerUpdated {
+                    level_label,
+                    outcome,
+                } => match outcome {
+                    Ok(()) => {
+                        self.gpu_power = level_label;
+                        self.status_message = format!("GPU power set to {}", self.gpu_power);
+                        self.clear_warning();
+                        self.schedule_fast_repoll();
+                    }
+                    Err(e) => self.set_warning(format!("SetGpuPower failed: {}", e)),
+                },
+                BgJobResult::DiagGenerated {
+                    title,
+                    markdown,
+                    is_probe,
+                    status,
+                    warning,
+                    notification,
+                } => {
+                    self.diag_title = title;
+                    self.diag_markdown = markdown;
+                    self.diag_is_probe = is_probe;
+                    if let Some(w) = warning {
+                        self.set_warning(w);
+                    } else {
+                        self.status_message = status;
+                        self.clear_warning();
+                    }
+                    if let Some((nt, nb, nw)) = notification {
+                        self.push_notification(nt, nb, nw);
+                    }
+                }
+            }
+        }
+        any
     }
 
     fn ensure_color_table_loaded(&mut self) {
@@ -1108,6 +1515,9 @@ impl ActorRuntime {
                 if let Some(handle) = self.autocal_thread.take() {
                     let _ = handle.join();
                 }
+                for handle in self.bg_threads.drain(..) {
+                    let _ = handle.join();
+                }
                 let _ = self.fan_runner.terminate(&self.platform);
                 if self.is_fan_max {
                     let _ = self.platform.set_max_fan(false);
@@ -1135,10 +1545,16 @@ impl ActorRuntime {
                 visible,
                 active_tab,
             } => {
-                let entering_ec_tab =
-                    visible && active_tab == EC_REGISTERS_TAB_INDEX && (!self.window_visible || self.active_tab != EC_REGISTERS_TAB_INDEX);
+                let entering_ec_tab = visible
+                    && active_tab == EC_REGISTERS_TAB_INDEX
+                    && (!self.window_visible || self.active_tab != EC_REGISTERS_TAB_INDEX);
+                let became_visible = visible && !self.window_visible;
                 self.window_visible = visible;
                 self.active_tab = active_tab;
+                if became_visible {
+                    // Refresh slow-tier display/external state promptly when reopening from tray
+                    self.last_slow_poll = None;
+                }
                 if entering_ec_tab {
                     self.refresh_ec_dump();
                 }
@@ -1148,6 +1564,18 @@ impl ActorRuntime {
                     self.set_warning(format!("Unknown fan mode '{}'", mode_str));
                     return true;
                 };
+                if self.platform.bios.is_none() {
+                    self.set_warning(
+                        "SetFanMode failed: BIOS WMI interface unavailable (run as Administrator).",
+                    );
+                    return true;
+                }
+                // Apply the BIOS fan mode FIRST so a BIOS rejection never tears down an active
+                // fan program or cooling override!
+                if let Err(e) = self.platform.set_fan_mode(mode) {
+                    self.set_warning(format!("SetFanMode failed: {}", e));
+                    return true;
+                }
                 if self.fan_runner.is_enabled() {
                     let _ = self.fan_runner.terminate(&self.platform);
                 }
@@ -1165,14 +1593,10 @@ impl ActorRuntime {
                 }
                 self.manual_override_active = false;
                 self.manual_fan_percent = 0;
-                match self.platform.set_fan_mode(mode) {
-                    Ok(()) => {
-                        self.fan_mode_label = fan_mode_display_name(mode);
-                        self.status_message = format!("Fan mode set to {}", self.fan_mode_label);
-                        self.clear_warning();
-                    }
-                    Err(e) => self.set_warning(format!("SetFanMode failed: {}", e)),
-                }
+                self.fan_mode_label = fan_mode_display_name(mode);
+                self.status_message = format!("Fan mode set to {}", self.fan_mode_label);
+                self.clear_warning();
+                self.schedule_fast_repoll();
             }
             ActorCommand::SetFanMax(enable) => {
                 self.apply_fan_max(enable);
@@ -1215,6 +1639,7 @@ impl ActorRuntime {
                     Ok(true) => {
                         self.status_message = format!("Active fan program: {}", name);
                         self.clear_warning();
+                        self.schedule_fast_repoll();
                     }
                     Ok(false) => {
                         self.set_warning(format!("Fan program '{}' not found or empty", name));
@@ -1226,6 +1651,7 @@ impl ActorRuntime {
                 Ok(_) => {
                     self.status_message = "Fan program stopped; firmware control restored.".into();
                     self.clear_warning();
+                    self.schedule_fast_repoll();
                 }
                 Err(e) => self.set_warning(format!("StopFanProgram failed: {}", e)),
             },
@@ -1244,7 +1670,7 @@ impl ActorRuntime {
                 prog.levels.sort_by_key(|r| r.temperature);
                 prog.name = name.clone();
                 self.config.fan_programs.insert(name.clone(), prog);
-                *self.fan_runner.config_mut() = self.config.clone();
+                self.sync_fan_runner_config();
                 self.persist_config();
 
                 if self.fan_runner.is_enabled()
@@ -1274,7 +1700,7 @@ impl ActorRuntime {
                     .cloned();
                 if let Some(k) = key {
                     self.config.fan_programs.remove(&k);
-                    *self.fan_runner.config_mut() = self.config.clone();
+                    self.sync_fan_runner_config();
                     self.persist_config();
                     self.status_message = format!("Deleted fan program '{}'", k);
                 }
@@ -1282,7 +1708,7 @@ impl ActorRuntime {
             ActorCommand::ImportFanProfilePath(path) => {
                 match self.config.import_fan_program(&path) {
                     Ok(imported_name) => {
-                        *self.fan_runner.config_mut() = self.config.clone();
+                        self.sync_fan_runner_config();
                         self.persist_config();
                         self.status_message = format!("Imported fan profile '{}'", imported_name);
                         self.clear_warning();
@@ -1293,7 +1719,7 @@ impl ActorRuntime {
             ActorCommand::ImportFanProfileXml(xml) => {
                 match self.config.import_fan_program_from_str(&xml) {
                     Ok(imported_name) => {
-                        *self.fan_runner.config_mut() = self.config.clone();
+                        self.sync_fan_runner_config();
                         self.persist_config();
                         self.status_message = format!("Imported fan profile '{}'", imported_name);
                         self.clear_warning();
@@ -1320,18 +1746,22 @@ impl ActorRuntime {
                     );
                     return true;
                 }
+                let Some(bios) = self.platform.bios.clone() else {
+                    self.set_warning("SetZoneColor failed: BIOS WMI interface unavailable.");
+                    return true;
+                };
                 self.ensure_color_table_loaded();
                 let idx = zone.min(3);
-                self.color_table.zone_count = 3;
-                self.color_table.zones[idx] = color;
-                if let Some(ref bios) = self.platform.bios {
-                    if let Err(e) = bios.set_color_table(&self.color_table) {
-                        self.set_warning(format!("SetColorTable failed: {}", e));
-                    } else {
-                        self.status_message =
-                            format!("Updated RGB Zone {} to #{}", idx, color.to_hex());
-                        self.clear_warning();
-                    }
+                let mut next_table = self.color_table.clone();
+                next_table.zone_count = 3;
+                next_table.zones[idx] = color;
+                if let Err(e) = bios.set_color_table(&next_table) {
+                    self.set_warning(format!("SetColorTable failed: {}", e));
+                } else {
+                    self.color_table = next_table;
+                    self.status_message =
+                        format!("Updated RGB Zone {} to #{}", idx, color.to_hex());
+                    self.clear_warning();
                 }
             }
             ActorCommand::SetAllZoneColors(zones) => {
@@ -1343,16 +1773,21 @@ impl ActorRuntime {
                     );
                     return true;
                 }
-                self.color_table.zone_count = 3;
-                self.color_table.zones = zones;
-                self.color_table_loaded = true;
-                if let Some(ref bios) = self.platform.bios {
-                    if let Err(e) = bios.set_color_table(&self.color_table) {
-                        self.set_warning(format!("SetColorTable failed: {}", e));
-                    } else {
-                        self.status_message = "Updated all 4 RGB keyboard zones.".into();
-                        self.clear_warning();
-                    }
+                let Some(ref bios) = self.platform.bios else {
+                    self.set_warning("SetAllZoneColors failed: BIOS WMI interface unavailable.");
+                    return true;
+                };
+                let next_table = ColorTable {
+                    zone_count: 3,
+                    zones,
+                };
+                if let Err(e) = bios.set_color_table(&next_table) {
+                    self.set_warning(format!("SetColorTable failed: {}", e));
+                } else {
+                    self.color_table = next_table;
+                    self.color_table_loaded = true;
+                    self.status_message = "Updated all 4 RGB keyboard zones.".into();
+                    self.clear_warning();
                 }
             }
             ActorCommand::ApplyHexColors(spec) => {
@@ -1370,67 +1805,72 @@ impl ActorRuntime {
                     );
                     return true;
                 };
-                self.color_table.zone_count = 3;
-                self.color_table.zones = zones;
-                self.color_table_loaded = true;
-                if let Some(ref bios) = self.platform.bios {
-                    if let Err(e) = bios.set_color_table(&self.color_table) {
-                        self.set_warning(format!("ApplyHexColors failed: {}", e));
-                    } else {
-                        self.status_message =
-                            format!("Applied 4-zone hex colors: {}", format_color_table_hex(&self.color_table));
-                        self.clear_warning();
-                    }
+                let Some(ref bios) = self.platform.bios else {
+                    self.set_warning("ApplyHexColors failed: BIOS WMI interface unavailable.");
+                    return true;
+                };
+                let next_table = ColorTable {
+                    zone_count: 3,
+                    zones,
+                };
+                if let Err(e) = bios.set_color_table(&next_table) {
+                    self.set_warning(format!("ApplyHexColors failed: {}", e));
                 } else {
-                    self.status_message =
-                        format!("Updated 4-zone hex colors: {}", format_color_table_hex(&self.color_table));
+                    self.color_table = next_table;
+                    self.color_table_loaded = true;
+                    self.status_message = format!(
+                        "Applied 4-zone hex colors: {}",
+                        format_color_table_hex(&self.color_table)
+                    );
                     self.clear_warning();
                 }
             }
             ActorCommand::SetBacklight(enable) => {
-                self.backlight_enabled = enable;
-                if let Some(ref bios) = self.platform.bios {
-                    let val = if enable {
-                        Backlight::On
-                    } else {
-                        Backlight::Off
-                    };
-                    if let Err(e) = bios.set_backlight(val) {
-                        self.set_warning(format!("SetBacklight failed: {}", e));
-                    } else {
-                        self.status_message = format!(
-                            "Keyboard backlight turned {}",
-                            if enable { "ON" } else { "OFF" }
-                        );
-                        self.clear_warning();
-                    }
+                let Some(ref bios) = self.platform.bios else {
+                    self.set_warning("SetBacklight failed: BIOS WMI interface unavailable.");
+                    return true;
+                };
+                let val = if enable {
+                    Backlight::On
+                } else {
+                    Backlight::Off
+                };
+                if let Err(e) = bios.set_backlight(val) {
+                    self.set_warning(format!("SetBacklight failed: {}", e));
+                } else {
+                    self.backlight_enabled = enable;
+                    self.status_message = format!(
+                        "Keyboard backlight turned {}",
+                        if enable { "ON" } else { "OFF" }
+                    );
+                    self.clear_warning();
                 }
             }
             ActorCommand::ToggleBacklight => {
-                let current_on = self
-                    .platform
-                    .bios
-                    .as_ref()
-                    .and_then(|b| b.get_backlight().ok())
+                let Some(ref bios) = self.platform.bios else {
+                    self.set_warning("ToggleBacklight failed: BIOS WMI interface unavailable.");
+                    return true;
+                };
+                let current_on = bios
+                    .get_backlight()
+                    .ok()
                     .map(Backlight::is_on)
                     .unwrap_or(self.backlight_enabled);
                 let next_on = !current_on;
-                self.backlight_enabled = next_on;
-                if let Some(ref bios) = self.platform.bios {
-                    let val = if next_on {
-                        Backlight::On
-                    } else {
-                        Backlight::Off
-                    };
-                    if let Err(e) = bios.set_backlight(val) {
-                        self.set_warning(format!("ToggleBacklight failed: {}", e));
-                    } else {
-                        self.status_message = format!(
-                            "Keyboard backlight toggled {}",
-                            if next_on { "ON" } else { "OFF" }
-                        );
-                        self.clear_warning();
-                    }
+                let val = if next_on {
+                    Backlight::On
+                } else {
+                    Backlight::Off
+                };
+                if let Err(e) = bios.set_backlight(val) {
+                    self.set_warning(format!("ToggleBacklight failed: {}", e));
+                } else {
+                    self.backlight_enabled = next_on;
+                    self.status_message = format!(
+                        "Keyboard backlight toggled {}",
+                        if next_on { "ON" } else { "OFF" }
+                    );
+                    self.clear_warning();
                 }
             }
             ActorCommand::ApplyColorPreset(preset_name) => {
@@ -1442,6 +1882,10 @@ impl ActorRuntime {
                     );
                     return true;
                 }
+                let Some(ref bios) = self.platform.bios else {
+                    self.set_warning("ApplyColorPreset failed: BIOS WMI interface unavailable.");
+                    return true;
+                };
                 let spec = self
                     .config
                     .color_presets
@@ -1450,17 +1894,18 @@ impl ActorRuntime {
                     .map(|(_, v)| v.clone());
                 match spec.as_deref().and_then(parse_color_preset) {
                     Some(zones) => {
-                        self.color_table.zone_count = 3;
-                        self.color_table.zones = zones;
+                        let next_table = ColorTable {
+                            zone_count: 3,
+                            zones,
+                        };
+                        let _ = bios.set_backlight(Backlight::On);
+                        if let Err(e) = bios.set_color_table(&next_table) {
+                            self.set_warning(format!("ApplyColorPreset failed: {}", e));
+                            return true;
+                        }
+                        self.color_table = next_table;
                         self.color_table_loaded = true;
                         self.backlight_enabled = true;
-                        if let Some(ref bios) = self.platform.bios {
-                            let _ = bios.set_backlight(Backlight::On);
-                            if let Err(e) = bios.set_color_table(&self.color_table) {
-                                self.set_warning(format!("ApplyColorPreset failed: {}", e));
-                                return true;
-                            }
-                        }
                         self.status_message = format!("Applied color preset '{}'", preset_name);
                         self.clear_warning();
                     }
@@ -1520,41 +1965,50 @@ impl ActorRuntime {
                 if !self.kbd_color_supported {
                     return true;
                 }
+                let Some(ref bios) = self.platform.bios else {
+                    self.set_warning("SetKeyboardBrightness failed: BIOS WMI interface unavailable.");
+                    return true;
+                };
                 let clamped = brightness.min(100);
-                self.backlight_brightness = clamped;
-                if let Some(ref bios) = self.platform.bios {
-                    let mut anim = bios.get_anim_table().unwrap_or_default();
-                    if anim.raw.len() < 128 {
-                        anim.raw.resize(128, 0);
-                    }
-                    anim.raw[0] = clamped;
-                    let _ = bios.set_anim_table(&anim);
+                let mut anim = bios.get_anim_table().unwrap_or_default();
+                if anim.raw.len() < 128 {
+                    anim.raw.resize(128, 0);
                 }
-                self.status_message = format!("Keyboard brightness set to {}%", clamped);
+                anim.raw[0] = clamped;
+                if let Err(e) = bios.set_anim_table(&anim) {
+                    self.set_warning(format!("SetKeyboardBrightness failed: {}", e));
+                } else {
+                    self.backlight_brightness = clamped;
+                    self.status_message = format!("Keyboard brightness set to {}%", clamped);
+                    self.clear_warning();
+                }
             }
             ActorCommand::SetKeyboardAnimation { mode, speed } => {
                 if !self.kbd_color_supported {
                     return true;
                 }
-                self.kbd_anim_mode = mode;
-                self.kbd_anim_speed = speed.min(100);
-                if let Some(ref bios) = self.platform.bios {
-                    let mut anim = bios.get_anim_table().unwrap_or_default();
-                    if anim.raw.len() < 128 {
-                        anim.raw.resize(128, 0);
-                    }
-                    anim.raw[0] = self.backlight_brightness;
-                    anim.raw[1] = mode;
-                    anim.raw[2] = self.kbd_anim_speed;
-                    if let Err(e) = bios.set_anim_table(&anim) {
-                        self.set_warning(format!("SetAnimTable failed: {}", e));
-                    } else {
-                        self.status_message = format!(
-                            "Keyboard animation mode={} speed={}%",
-                            mode, self.kbd_anim_speed
-                        );
-                        self.clear_warning();
-                    }
+                let Some(ref bios) = self.platform.bios else {
+                    self.set_warning("SetKeyboardAnimation failed: BIOS WMI interface unavailable.");
+                    return true;
+                };
+                let clamped_speed = speed.min(100);
+                let mut anim = bios.get_anim_table().unwrap_or_default();
+                if anim.raw.len() < 128 {
+                    anim.raw.resize(128, 0);
+                }
+                anim.raw[0] = self.backlight_brightness;
+                anim.raw[1] = mode;
+                anim.raw[2] = clamped_speed;
+                if let Err(e) = bios.set_anim_table(&anim) {
+                    self.set_warning(format!("SetAnimTable failed: {}", e));
+                } else {
+                    self.kbd_anim_mode = mode;
+                    self.kbd_anim_speed = clamped_speed;
+                    self.status_message = format!(
+                        "Keyboard animation mode={} speed={}%",
+                        mode, self.kbd_anim_speed
+                    );
+                    self.clear_warning();
                 }
             }
             ActorCommand::SetGpuMode(mode_str) => {
@@ -1562,20 +2016,20 @@ impl ActorRuntime {
                     self.set_warning(format!("Invalid GPU mode '{}'", mode_str));
                     return true;
                 };
-                if let Some(ref bios) = self.platform.bios {
-                    match bios.set_gpu_mode(mode) {
-                        Ok(()) => {
-                            self.gpu_mode = format!("{:?}", mode);
-                            self.status_message = format!(
-                                "GPU mode set to {} (reboot required to apply MUX change).",
-                                self.gpu_mode
-                            );
-                            self.clear_warning();
-                        }
-                        Err(e) => self.set_warning(format!("SetGpuMode failed: {}", e)),
+                let Some(ref bios) = self.platform.bios else {
+                    self.set_warning("SetGpuMode failed: BIOS WMI interface unavailable.");
+                    return true;
+                };
+                match bios.set_gpu_mode(mode) {
+                    Ok(()) => {
+                        self.gpu_mode = format!("{:?}", mode);
+                        self.status_message = format!(
+                            "GPU mode set to {} (reboot required to apply MUX change).",
+                            self.gpu_mode
+                        );
+                        self.clear_warning();
                     }
-                } else {
-                    self.gpu_mode = format!("{:?}", mode);
+                    Err(e) => self.set_warning(format!("SetGpuMode failed: {}", e)),
                 }
             }
             ActorCommand::SetGpuPower(level_str) => {
@@ -1583,20 +2037,34 @@ impl ActorRuntime {
                     self.set_warning(format!("Invalid GPU power level '{}'", level_str));
                     return true;
                 };
-                if let Some(ref bios) = self.platform.bios {
-                    let interval =
-                        Duration::from_millis(u64::from(self.config.gpu_power_set_interval));
-                    match bios.set_gpu_power_with_interval(&GpuPowerData::from_level(level), interval)
-                    {
+                let Some(ref bios) = self.platform.bios else {
+                    self.set_warning("SetGpuPower failed: BIOS WMI interface unavailable.");
+                    return true;
+                };
+                let interval = Duration::from_millis(u64::from(self.config.gpu_power_set_interval));
+                let data = GpuPowerData::from_level(level);
+                let level_label = format!("{:?}", level);
+                if self.live_mode {
+                    let bios_arc = Arc::clone(bios);
+                    self.status_message = format!("Applying GPU power {}...", level_label);
+                    self.spawn_bg_job("omenmon-gpu-power", move || {
+                        let outcome = bios_arc
+                            .set_gpu_power_with_interval(&data, interval)
+                            .map_err(|e| e.to_string());
+                        BgJobResult::GpuPowerUpdated {
+                            level_label,
+                            outcome,
+                        }
+                    });
+                } else {
+                    match bios.set_gpu_power_with_interval(&data, interval) {
                         Ok(()) => {
-                            self.gpu_power = format!("{:?}", level);
+                            self.gpu_power = level_label;
                             self.status_message = format!("GPU power set to {}", self.gpu_power);
                             self.clear_warning();
                         }
                         Err(e) => self.set_warning(format!("SetGpuPower failed: {}", e)),
                     }
-                } else {
-                    self.gpu_power = format!("{:?}", level);
                 }
             }
             ActorCommand::SetCpuPowerLimits { pl1, pl4 } => {
@@ -1608,57 +2076,60 @@ impl ActorRuntime {
                     self.settings_sync_seq = self.settings_sync_seq.saturating_add(1);
                     return true;
                 }
-                if let Some(ref bios) = self.platform.bios {
-                    let r1 = bios.set_cpu_power1(pl1);
-                    let r4 = bios.set_cpu_power4(pl4);
-                    match (r1, r4) {
-                        (Ok(()), Ok(())) => {
-                            self.pl1_limit = pl1;
-                            self.pl4_limit = pl4;
-                            self.status_message =
-                                format!("Applied CPU power limits: PL1={}W, PL4={}W", pl1, pl4);
-                            self.clear_warning();
-                        }
-                        (Err(e), _) | (_, Err(e)) => {
-                            self.set_warning(format!("SetCpuPower failed: {}", e));
-                            self.settings_sync_seq = self.settings_sync_seq.saturating_add(1);
-                        }
+                let Some(ref bios) = self.platform.bios else {
+                    self.set_warning("SetCpuPower failed: BIOS WMI interface unavailable.");
+                    self.settings_sync_seq = self.settings_sync_seq.saturating_add(1);
+                    return true;
+                };
+                // Single atomic BIOS call setting PL1, PL2=PL1, and PL4 together (no half-applied state)
+                let payload = CpuPowerData {
+                    limit1: pl1,
+                    limit2: pl1,
+                    limit4: pl4,
+                    limit_with_gpu: 0xFF,
+                };
+                match bios.set_cpu_power(&payload) {
+                    Ok(()) => {
+                        self.pl1_limit = pl1;
+                        self.pl4_limit = pl4;
+                        self.status_message =
+                            format!("Applied CPU power limits: PL1={}W, PL4={}W", pl1, pl4);
+                        self.clear_warning();
                     }
-                } else {
-                    self.pl1_limit = pl1;
-                    self.pl4_limit = pl4;
-                    self.status_message =
-                        format!("CPU power limits set to PL1={}W, PL4={}W (no BIOS interface).", pl1, pl4);
+                    Err(e) => {
+                        self.set_warning(format!("SetCpuPower failed: {}", e));
+                        self.settings_sync_seq = self.settings_sync_seq.saturating_add(1);
+                    }
                 }
             }
             ActorCommand::SetMemoryXmp(enable) => {
-                if let Some(ref bios) = self.platform.bios {
-                    match bios.set_memory_xmp(enable) {
-                        Ok(()) => {
-                            self.memory_xmp_enabled = enable;
-                            self.status_message =
-                                format!("Memory XMP {}", if enable { "enabled" } else { "disabled" });
-                            self.clear_warning();
-                        }
-                        Err(e) => self.set_warning(format!("SetMemoryXmp failed: {}", e)),
+                let Some(ref bios) = self.platform.bios else {
+                    self.set_warning("SetMemoryXmp failed: BIOS WMI interface unavailable.");
+                    return true;
+                };
+                match bios.set_memory_xmp(enable) {
+                    Ok(()) => {
+                        self.memory_xmp_enabled = enable;
+                        self.status_message =
+                            format!("Memory XMP {}", if enable { "enabled" } else { "disabled" });
+                        self.clear_warning();
                     }
-                } else {
-                    self.memory_xmp_enabled = enable;
+                    Err(e) => self.set_warning(format!("SetMemoryXmp failed: {}", e)),
                 }
             }
             ActorCommand::SetIdle(enable) => {
-                if let Some(ref bios) = self.platform.bios {
-                    match bios.set_idle(enable) {
-                        Ok(()) => {
-                            self.idle_enabled = enable;
-                            self.status_message =
-                                format!("BIOS Idle mode {}", if enable { "ON" } else { "OFF" });
-                            self.clear_warning();
-                        }
-                        Err(e) => self.set_warning(format!("SetIdle failed: {}", e)),
+                let Some(ref bios) = self.platform.bios else {
+                    self.set_warning("SetIdle failed: BIOS WMI interface unavailable.");
+                    return true;
+                };
+                match bios.set_idle(enable) {
+                    Ok(()) => {
+                        self.idle_enabled = enable;
+                        self.status_message =
+                            format!("BIOS Idle mode {}", if enable { "ON" } else { "OFF" });
+                        self.clear_warning();
                     }
-                } else {
-                    self.idle_enabled = enable;
+                    Err(e) => self.set_warning(format!("SetIdle failed: {}", e)),
                 }
             }
             ActorCommand::SetDisplayRefreshRateHigh => {
@@ -1722,15 +2193,34 @@ impl ActorRuntime {
             }
             ActorCommand::SetBatteryCare { limit, password } => {
                 if let Some(ref bc) = self.battery_care {
-                    match bc.set_battery_care_limit(limit, password.as_deref()) {
-                        Ok(()) => {
-                            self.battery_care_limit = Some(limit);
-                            self.adaptive_battery_extender =
-                                bc.get_adaptive_battery_extender().ok().flatten();
-                            self.status_message = format!("Battery Care limit set to {}", limit);
-                            self.clear_warning();
+                    if self.live_mode {
+                        let bc_arc = Arc::clone(bc);
+                        self.status_message = format!("Applying Battery Care {}...", limit);
+                        self.spawn_bg_job("omenmon-batcare", move || {
+                            let outcome = bc_arc
+                                .set_battery_care_limit(limit, password.as_deref())
+                                .map(|()| {
+                                    bc_arc
+                                        .get_status_snapshot()
+                                        .ok()
+                                        .and_then(|s| s.adaptive_battery_extender)
+                                })
+                                .map_err(|e| e.to_string());
+                            BgJobResult::BatteryCareUpdated { limit, outcome }
+                        });
+                    } else {
+                        match bc.set_battery_care_limit(limit, password.as_deref()) {
+                            Ok(()) => {
+                                self.battery_care_limit = Some(limit);
+                                self.adaptive_battery_extender = bc
+                                    .get_status_snapshot()
+                                    .ok()
+                                    .and_then(|s| s.adaptive_battery_extender);
+                                self.status_message = format!("Battery Care limit set to {}", limit);
+                                self.clear_warning();
+                            }
+                            Err(e) => self.set_warning(format!("Battery Care update failed: {}", e)),
                         }
-                        Err(e) => self.set_warning(format!("Battery Care update failed: {}", e)),
                     }
                 } else {
                     self.set_warning(
@@ -1740,22 +2230,33 @@ impl ActorRuntime {
             }
             ActorCommand::SetAdaptiveBatteryExtender { enabled, password } => {
                 if let Some(ref bc) = self.battery_care {
-                    match bc.set_adaptive_battery_extender(enabled, password.as_deref()) {
-                        Ok(()) => {
-                            self.adaptive_battery_extender = Some(enabled);
-                            self.battery_care_limit = Some(if enabled {
-                                BatteryCareLimit::Percent80
-                            } else {
-                                BatteryCareLimit::Percent100
-                            });
-                            self.status_message = format!(
-                                "Adaptive Battery Extender {}",
-                                if enabled { "Enabled (~80%)" } else { "Disabled (100%)" }
-                            );
-                            self.clear_warning();
-                        }
-                        Err(e) => {
-                            self.set_warning(format!("Adaptive Battery Extender failed: {}", e))
+                    if self.live_mode {
+                        let bc_arc = Arc::clone(bc);
+                        self.status_message = "Updating Adaptive Battery Extender...".into();
+                        self.spawn_bg_job("omenmon-abe", move || {
+                            let outcome = bc_arc
+                                .set_adaptive_battery_extender(enabled, password.as_deref())
+                                .map_err(|e| e.to_string());
+                            BgJobResult::AdaptiveExtenderUpdated { enabled, outcome }
+                        });
+                    } else {
+                        match bc.set_adaptive_battery_extender(enabled, password.as_deref()) {
+                            Ok(()) => {
+                                self.adaptive_battery_extender = Some(enabled);
+                                self.battery_care_limit = Some(if enabled {
+                                    BatteryCareLimit::Percent80
+                                } else {
+                                    BatteryCareLimit::Percent100
+                                });
+                                self.status_message = format!(
+                                    "Adaptive Battery Extender {}",
+                                    if enabled { "Enabled (~80%)" } else { "Disabled (100%)" }
+                                );
+                                self.clear_warning();
+                            }
+                            Err(e) => {
+                                self.set_warning(format!("Adaptive Battery Extender failed: {}", e))
+                            }
                         }
                     }
                 } else {
@@ -1765,22 +2266,58 @@ impl ActorRuntime {
                 }
             }
             ActorCommand::UpdateSettings(patch) => {
+                let was_auto_config = self.config.auto_config;
+                let prev_interval_ms = self.config.update_monitor_interval_ms;
                 patch.apply_to(&mut self.config);
+                if self.config.update_monitor_interval_ms != prev_interval_ms {
+                    self.use_dynamic_poll_interval = true;
+                }
+                self.platform.sync_config_flags(&self.config);
                 let panic_action = self.policy.update_config(&self.config);
                 if panic_action == ThermalPanicAction::Release {
                     self.apply_fan_max(false);
                 }
-                *self.fan_runner.config_mut() = self.config.clone();
+                self.sync_fan_runner_config();
                 self.fan_pipe.set_enabled(self.config.fan_data_pipe_server);
                 if self.config.fan_data_pipe_server && !self.fan_pipe.is_running() {
                     let _ = self.fan_pipe.start_listening();
+                }
+                self.clear_warning();
+                if !was_auto_config && self.config.auto_config {
+                    let ac_online = self.policy.is_on_ac();
+                    if let Err(e) = self.fan_runner.apply_power_profile(&self.platform, ac_online) {
+                        self.set_warning(format!("AutoConfig failed to apply fan program: {}", e));
+                    }
                 }
                 self.persist_config();
                 self.settings_sync_seq = self.settings_sync_seq.saturating_add(1);
                 self.status_message = "Settings saved to OmenMon.xml.".into();
             }
+            ActorCommand::SetUiUpdateInterval(ms) => {
+                let clamped = ms.clamp(MIN_UPDATE_MONITOR_INTERVAL_MS, MAX_UPDATE_MONITOR_INTERVAL_MS);
+                self.config.update_monitor_interval_ms = clamped;
+                self.use_dynamic_poll_interval = true;
+                self.clear_warning();
+                self.persist_config();
+                self.settings_sync_seq = self.settings_sync_seq.saturating_add(1);
+                self.status_message = format!("UI update interval set to {} ms.", clamped);
+            }
+            ActorCommand::SetShowAllSensors(show_all) => {
+                self.show_all_sensors = show_all;
+            }
+            ActorCommand::SetAdvancedMode(enabled) => {
+                self.config.advanced_mode = enabled;
+                self.clear_warning();
+                self.persist_config();
+                self.settings_sync_seq = self.settings_sync_seq.saturating_add(1);
+                self.status_message = format!(
+                    "Advanced Mode {}.",
+                    if enabled { "enabled" } else { "disabled" }
+                );
+            }
             ActorCommand::ResetSafeDefaults => {
                 self.config.reset_safe_defaults();
+                self.platform.sync_config_flags(&self.config);
                 let panic_action = self.policy.update_config(&self.config);
                 if panic_action == ThermalPanicAction::Release {
                     self.apply_fan_max(false);
@@ -1795,7 +2332,7 @@ impl ActorRuntime {
                         s.use_flag = cfg_s.use_flag;
                     }
                 }
-                *self.fan_runner.config_mut() = self.config.clone();
+                self.sync_fan_runner_config();
                 self.fan_pipe.set_enabled(self.config.fan_data_pipe_server);
                 if self.config.fan_data_pipe_server && !self.fan_pipe.is_running() {
                     let _ = self.fan_pipe.start_listening();
@@ -1825,7 +2362,7 @@ impl ActorRuntime {
                         s.use_flag = enabled;
                     }
                 }
-                *self.fan_runner.config_mut() = self.config.clone();
+                self.sync_fan_runner_config();
                 self.persist_config();
                 self.status_message = format!(
                     "Sensor {} {} for thermal evaluation",
@@ -1835,18 +2372,39 @@ impl ActorRuntime {
             }
             ActorCommand::SetTaskScheduler { kind, enabled } => {
                 if let Some(ref sched) = self.task_scheduler {
-                    match sched.set_enabled(kind, enabled) {
-                        Ok(()) => {
-                            self.tasks = query_all_task_statuses(Some(sched.as_ref()));
-                            self.status_message = format!(
-                                "Task Scheduler {:?} {}",
+                    if self.live_mode {
+                        let sched_arc = Arc::clone(sched);
+                        self.status_message = format!(
+                            "{} Task Scheduler {:?}...",
+                            if enabled { "Enabling" } else { "Disabling" },
+                            kind
+                        );
+                        self.spawn_bg_job("omenmon-task-sched", move || {
+                            let outcome = sched_arc
+                                .set_enabled(kind, enabled)
+                                .map(|()| query_single_task_enabled(sched_arc.as_ref(), kind))
+                                .map_err(|e| e.to_string());
+                            BgJobResult::SingleTaskUpdated {
                                 kind,
-                                if enabled { "enabled" } else { "disabled" }
-                            );
-                            self.clear_warning();
-                        }
-                        Err(e) => {
-                            self.set_warning(format!("Task Scheduler {:?} failed: {}", kind, e));
+                                requested_enabled: enabled,
+                                outcome,
+                            }
+                        });
+                    } else {
+                        match sched.set_enabled(kind, enabled) {
+                            Ok(()) => {
+                                let actual = query_single_task_enabled(sched.as_ref(), kind);
+                                self.apply_single_task_status(kind, actual);
+                                self.status_message = format!(
+                                    "Task Scheduler {:?} {}",
+                                    kind,
+                                    if enabled { "enabled" } else { "disabled" }
+                                );
+                                self.clear_warning();
+                            }
+                            Err(e) => {
+                                self.set_warning(format!("Task Scheduler {:?} failed: {}", kind, e));
+                            }
                         }
                     }
                 } else {
@@ -2017,55 +2575,120 @@ impl ActorRuntime {
                     include_ec_diff,
                     ..ProbeOptions::default()
                 };
-                let env_opts = DiagEnvOptions {
-                    autocal_path: self.autocal_path.clone(),
-                    ..DiagEnvOptions::from_live_host()
-                };
-                let report = DiagReport::build_with_env(
-                    self.platform.bios.as_deref(),
-                    self.platform.ec.as_deref(),
-                    self.wmi.as_deref(),
-                    Some(&self.platform),
-                    &self.config,
-                    opts,
-                    env_opts,
-                    self.clock.as_ref(),
-                );
-                let md = report.to_markdown();
-                self.diag_title = if include_serial {
-                    "Diagnostic Report (Serial Included)".into()
+                let title = if include_serial {
+                    "Diagnostic Report (Serial Included)".to_string()
                 } else {
-                    "Diagnostic Report (Serial Redacted)".into()
+                    "Diagnostic Report (Serial Redacted)".to_string()
                 };
-                self.diag_markdown = md.clone();
-                self.diag_is_probe = false;
-                if copy_to_clipboard {
-                    if let Err(e) = copy_text_to_clipboard(&md) {
-                        self.set_warning(format!("Clipboard copy failed: {}", e));
-                    } else {
-                        self.status_message = "Diagnostic report copied to clipboard.".into();
-                        self.push_notification(
-                            "Diagnostics Copied",
-                            "Serial-redacted diagnostic report copied to clipboard.",
-                            false,
+                if self.live_mode {
+                    let plat = self.clone_platform_for_diag();
+                    let wmi = self.wmi.clone();
+                    let cfg = Arc::clone(&self.config_arc);
+                    let clock = Arc::clone(&self.clock);
+                    let autocal_path = self.autocal_path.clone();
+                    self.status_message = "Generating diagnostic report...".into();
+                    self.spawn_bg_job("omenmon-diag", move || {
+                        let mut env_opts = DiagEnvOptions::from_live_host_with_ec(plat.ec.as_deref());
+                        if autocal_path.is_some() {
+                            env_opts.autocal_path = autocal_path;
+                        }
+                        let report = DiagReport::build_with_env(
+                            plat.bios.as_deref(),
+                            plat.ec.as_deref(),
+                            wmi.as_deref(),
+                            Some(&plat),
+                            &cfg,
+                            opts,
+                            env_opts,
+                            clock.as_ref(),
                         );
+                        let md = report.to_markdown();
+                        let mut status = "Diagnostic report generated.".to_string();
+                        let mut warning = None;
+                        let mut notification = None;
+                        if copy_to_clipboard {
+                            if let Err(e) = copy_text_to_clipboard(&md) {
+                                warning = Some(format!("Clipboard copy failed: {}", e));
+                            } else {
+                                status = "Diagnostic report copied to clipboard.".into();
+                                notification = Some((
+                                    "Diagnostics Copied".into(),
+                                    "Serial-redacted diagnostic report copied to clipboard.".into(),
+                                    false,
+                                ));
+                            }
+                        }
+                        if let Some(path) = save_path {
+                            if let Err(e) = atomic_write_file(&path, md.as_bytes()) {
+                                warning = Some(format!(
+                                    "Failed to save report to {}: {}",
+                                    path.display(),
+                                    e
+                                ));
+                            } else {
+                                status = format!("Saved diagnostic report to {}", path.display());
+                                notification = Some((
+                                    "Report Saved".into(),
+                                    format!("Saved diagnostic report to {}", path.display()),
+                                    false,
+                                ));
+                            }
+                        }
+                        BgJobResult::DiagGenerated {
+                            title,
+                            markdown: md,
+                            is_probe: false,
+                            status,
+                            warning,
+                            notification,
+                        }
+                    });
+                } else {
+                    let mut env_opts =
+                        DiagEnvOptions::from_live_host_with_ec(self.platform.ec.as_deref());
+                    env_opts.autocal_path = self.autocal_path.clone();
+                    let report = DiagReport::build_with_env(
+                        self.platform.bios.as_deref(),
+                        self.platform.ec.as_deref(),
+                        self.wmi.as_deref(),
+                        Some(&self.platform),
+                        &self.config,
+                        opts,
+                        env_opts,
+                        self.clock.as_ref(),
+                    );
+                    let md = report.to_markdown();
+                    self.diag_title = title;
+                    self.diag_markdown = md.clone();
+                    self.diag_is_probe = false;
+                    if copy_to_clipboard {
+                        if let Err(e) = copy_text_to_clipboard(&md) {
+                            self.set_warning(format!("Clipboard copy failed: {}", e));
+                        } else {
+                            self.status_message = "Diagnostic report copied to clipboard.".into();
+                            self.push_notification(
+                                "Diagnostics Copied",
+                                "Serial-redacted diagnostic report copied to clipboard.",
+                                false,
+                            );
+                        }
                     }
-                }
-                if let Some(path) = save_path {
-                    if let Err(e) = atomic_write_file(&path, md.as_bytes()) {
-                        self.set_warning(format!(
-                            "Failed to save report to {}: {}",
-                            path.display(),
-                            e
-                        ));
-                    } else {
-                        self.status_message =
-                            format!("Saved diagnostic report to {}", path.display());
-                        self.push_notification(
-                            "Report Saved",
-                            format!("Saved diagnostic report to {}", path.display()),
-                            false,
-                        );
+                    if let Some(path) = save_path {
+                        if let Err(e) = atomic_write_file(&path, md.as_bytes()) {
+                            self.set_warning(format!(
+                                "Failed to save report to {}: {}",
+                                path.display(),
+                                e
+                            ));
+                        } else {
+                            self.status_message =
+                                format!("Saved diagnostic report to {}", path.display());
+                            self.push_notification(
+                                "Report Saved",
+                                format!("Saved diagnostic report to {}", path.display()),
+                                false,
+                            );
+                        }
                     }
                 }
             }
@@ -2079,51 +2702,113 @@ impl ActorRuntime {
                     include_ec_diff: false,
                     ..ProbeOptions::default()
                 };
-                let report = ProbeReport::build_with_env(
-                    self.platform.bios.as_deref(),
-                    self.platform.ec.as_deref(),
-                    self.wmi.as_deref(),
-                    Some(&self.platform),
-                    &self.config,
-                    opts,
-                    self.autocal_path.as_deref(),
-                    self.clock.as_ref(),
-                );
-                let md = report.to_markdown();
-                self.diag_title = if include_serial {
-                    "Contribute Hardware Data (Serial Included)".into()
+                let title = if include_serial {
+                    "Contribute Hardware Data (Serial Included)".to_string()
                 } else {
-                    "Contribute Hardware Data (Serial Redacted)".into()
+                    "Contribute Hardware Data (Serial Redacted)".to_string()
                 };
-                self.diag_markdown = md.clone();
-                self.diag_is_probe = true;
-                if copy_to_clipboard {
-                    if let Err(e) = copy_text_to_clipboard(&md) {
-                        self.set_warning(format!("Clipboard copy failed: {}", e));
-                    } else {
-                        self.status_message = "Hardware probe report copied to clipboard.".into();
-                        self.push_notification(
-                            "Probe Copied",
-                            "Hardware probe report copied to clipboard.",
-                            false,
+                if self.live_mode {
+                    let plat = self.clone_platform_for_diag();
+                    let wmi = self.wmi.clone();
+                    let cfg = Arc::clone(&self.config_arc);
+                    let clock = Arc::clone(&self.clock);
+                    let autocal_path = self.autocal_path.clone();
+                    self.status_message = "Generating hardware probe report...".into();
+                    self.spawn_bg_job("omenmon-probe", move || {
+                        let report = ProbeReport::build_with_env(
+                            plat.bios.as_deref(),
+                            plat.ec.as_deref(),
+                            wmi.as_deref(),
+                            Some(&plat),
+                            &cfg,
+                            opts,
+                            autocal_path.as_deref(),
+                            clock.as_ref(),
                         );
+                        let md = report.to_markdown();
+                        let mut status = "Hardware probe report generated.".to_string();
+                        let mut warning = None;
+                        let mut notification = None;
+                        if copy_to_clipboard {
+                            if let Err(e) = copy_text_to_clipboard(&md) {
+                                warning = Some(format!("Clipboard copy failed: {}", e));
+                            } else {
+                                status = "Hardware probe report copied to clipboard.".into();
+                                notification = Some((
+                                    "Probe Copied".into(),
+                                    "Hardware probe report copied to clipboard.".into(),
+                                    false,
+                                ));
+                            }
+                        }
+                        if let Some(path) = save_path {
+                            if let Err(e) = atomic_write_file(&path, md.as_bytes()) {
+                                warning = Some(format!(
+                                    "Failed to save probe to {}: {}",
+                                    path.display(),
+                                    e
+                                ));
+                            } else {
+                                status = format!("Saved hardware probe to {}", path.display());
+                                notification = Some((
+                                    "Probe Saved".into(),
+                                    format!("Saved hardware probe to {}", path.display()),
+                                    false,
+                                ));
+                            }
+                        }
+                        BgJobResult::DiagGenerated {
+                            title,
+                            markdown: md,
+                            is_probe: true,
+                            status,
+                            warning,
+                            notification,
+                        }
+                    });
+                } else {
+                    let report = ProbeReport::build_with_env(
+                        self.platform.bios.as_deref(),
+                        self.platform.ec.as_deref(),
+                        self.wmi.as_deref(),
+                        Some(&self.platform),
+                        &self.config,
+                        opts,
+                        self.autocal_path.as_deref(),
+                        self.clock.as_ref(),
+                    );
+                    let md = report.to_markdown();
+                    self.diag_title = title;
+                    self.diag_markdown = md.clone();
+                    self.diag_is_probe = true;
+                    if copy_to_clipboard {
+                        if let Err(e) = copy_text_to_clipboard(&md) {
+                            self.set_warning(format!("Clipboard copy failed: {}", e));
+                        } else {
+                            self.status_message = "Hardware probe report copied to clipboard.".into();
+                            self.push_notification(
+                                "Probe Copied",
+                                "Hardware probe report copied to clipboard.",
+                                false,
+                            );
+                        }
                     }
-                }
-                if let Some(path) = save_path {
-                    if let Err(e) = atomic_write_file(&path, md.as_bytes()) {
-                        self.set_warning(format!(
-                            "Failed to save probe to {}: {}",
-                            path.display(),
-                            e
-                        ));
-                    } else {
-                        self.status_message =
-                            format!("Saved hardware probe to {}", path.display());
-                        self.push_notification(
-                            "Probe Saved",
-                            format!("Saved hardware probe to {}", path.display()),
-                            false,
-                        );
+                    if let Some(path) = save_path {
+                        if let Err(e) = atomic_write_file(&path, md.as_bytes()) {
+                            self.set_warning(format!(
+                                "Failed to save probe to {}: {}",
+                                path.display(),
+                                e
+                            ));
+                        } else {
+                            self.status_message =
+                                format!("Saved hardware probe to {}", path.display());
+                            self.push_notification(
+                                "Probe Saved",
+                                format!("Saved hardware probe to {}", path.display()),
+                                false,
+                            );
+                        }
                     }
                 }
             }
@@ -2196,6 +2881,7 @@ impl ActorRuntime {
                 self.clear_warning();
                 self.status_message = "Safe Max Fan released; automatic fan control restored.".into();
             }
+            self.schedule_fast_repoll();
             return;
         }
 
@@ -2227,6 +2913,7 @@ impl ActorRuntime {
                     "Max Fan {}",
                     if enable { "engaged" } else { "released" }
                 );
+                self.schedule_fast_repoll();
             }
             Err(e) => self.set_warning(format!("SetMaxFan({}) failed: {}", enable, e)),
         }
@@ -2251,6 +2938,7 @@ impl ActorRuntime {
                     if off { "engaged" } else { "released" }
                 );
                 self.clear_warning();
+                self.schedule_fast_repoll();
             }
             Err(e) => self.set_warning(format!("SetFanOff({}) failed: {}", off, e)),
         }
@@ -2283,6 +2971,7 @@ impl ActorRuntime {
                     safe_cpu, ceiling, safe_gpu, ceiling, self.manual_fan_percent
                 );
                 self.clear_warning();
+                self.schedule_fast_repoll();
             }
             Err(e) => self.set_warning(format!("SetFanLevels failed: {}", e)),
         }
@@ -2404,10 +3093,13 @@ impl ActorRuntime {
             .ok();
     }
 
-    /// Reads all active sensors in a SINGLE pass (zero redundant EC/BIOS reads per tick).
+    /// 3-Tier Fast-EC + Cached-WMI sensor pass:
+    /// - Fast tier (every tick): reads all active EC sensors in a SINGLE `Global\Access_EC`
+    ///   lock via `EcIo::read_registers()`, skipping collapsed auxiliary sensors (`TNT2–TNT5`)
+    ///   when `use_flag == false && !(window_visible && show_all_sensors)`.
+    /// - Medium tier (~1000 ms in live mode, or whenever `CPUT` is invalid/missing): queries
+    ///   WMI BIOS `get_temperature()` and caches the result between ticks.
     fn poll_sensors_single_pass(&mut self) -> (u8, u8, u8, Vec<SensorReading>) {
-        // Strict GPTM latch via Platform::get_gpu_temperature() (1 EC read)
-        let gpu_temp_c = self.platform.get_gpu_temperature();
         let max_believable = self.platform.max_believable_temp;
         let policy = self
             .platform
@@ -2415,52 +3107,96 @@ impl ActorRuntime {
             .temp_policy
             .unwrap_or(TempPolicy::MaxOfCputAndWmi);
 
-        let mut cput_reading: Option<u8> = None;
-        let mut bios_reading: Option<u8> = None;
-        let mut max_temp_c: u8 = 0;
-        let mut sensors = Vec::with_capacity(self.platform.sensors.len());
-
-        for s in &self.platform.sensors {
-            let is_cput = s.source == SensorSource::Ec && s.name.eq_ignore_ascii_case("CPUT");
-            let is_gptm = s.source == SensorSource::Ec && s.name.eq_ignore_ascii_case("GPTM");
-            let is_bios = s.source == SensorSource::Bios;
-
-            let reading = if is_gptm {
-                // Reuse the exact GPTM reading already latched above (0 extra EC reads)
-                (gpu_temp_c > 0).then_some(gpu_temp_c)
-            } else if !self.window_visible && !s.use_flag && !is_cput && !is_bios {
-                // When window is hidden, never read disabled auxiliary sensors (e.g. TNT2-TNT5)
-                None
-            } else {
-                match s.source {
-                    SensorSource::Ec => self
-                        .platform
-                        .ec
-                        .as_ref()
-                        .and_then(|ec| ec.read_byte(s.reg).ok())
-                        .filter(|&v| v > 0 && v <= max_believable),
-                    SensorSource::Bios => self
-                        .platform
-                        .bios
-                        .as_ref()
-                        .and_then(|b| b.get_temperature().ok())
-                        .filter(|&v| v > 0 && v <= max_believable),
-                }
-            };
-
-            if is_cput {
-                cput_reading = reading;
-            } else if is_bios {
-                bios_reading = reading;
+        // 1. Collect all active EC sensor registers for ONE batched EC mutex acquisition
+        let sensor_count = self.platform.sensors.len();
+        let mut ec_indices: Vec<usize> = Vec::with_capacity(sensor_count);
+        let mut ec_regs: Vec<u8> = Vec::with_capacity(sensor_count);
+        for (idx, s) in self.platform.sensors.iter().enumerate() {
+            if s.source != SensorSource::Ec {
+                continue;
             }
+            let is_cput = s.name.eq_ignore_ascii_case("CPUT");
+            let is_gptm = s.name.eq_ignore_ascii_case("GPTM");
+            let should_read =
+                is_cput || is_gptm || s.use_flag || (self.window_visible && self.show_all_sensors);
+            if should_read {
+                ec_indices.push(idx);
+                ec_regs.push(s.reg);
+            }
+        }
 
+        let mut ec_readings: Vec<Option<u8>> = vec![None; sensor_count];
+        if !ec_regs.is_empty()
+            && let Some(ref ec) = self.platform.ec
+        {
+            let mut raw_vals = vec![0u8; ec_regs.len()];
+            if ec.read_registers(&ec_regs, &mut raw_vals).is_ok() {
+                for (&sensor_idx, &raw) in ec_indices.iter().zip(raw_vals.iter()) {
+                    if raw > 0 && raw <= max_believable {
+                        ec_readings[sensor_idx] = Some(raw);
+                    }
+                }
+            } else {
+                // Fallback per-register if one register in the batch timed out transiently
+                for (&sensor_idx, &reg) in ec_indices.iter().zip(ec_regs.iter()) {
+                    if let Ok(raw) = ec.read_byte(reg)
+                        && raw > 0
+                        && raw <= max_believable
+                    {
+                        ec_readings[sensor_idx] = Some(raw);
+                    }
+                }
+            }
+        }
+
+        // Extract CPUT & GPTM from the single batch (with Issue #66 sticky GPTM latch)
+        let mut cput_reading: Option<u8> = None;
+        let mut gpu_temp_c: u8 = 0;
+        for (idx, s) in self.platform.sensors.iter().enumerate() {
+            if s.source == SensorSource::Ec {
+                if s.name.eq_ignore_ascii_case("CPUT") {
+                    cput_reading = ec_readings[idx];
+                } else if s.name.eq_ignore_ascii_case("GPTM")
+                    && let Some(val) = ec_readings[idx]
+                {
+                    gpu_temp_c = val;
+                    self.gpu_temp_observed = true;
+                }
+            }
+        }
+
+        // 2. Medium tier (~1000 ms in live mode, or when CPUT invalid/missing): WMI BIOS temp
+        let now = Instant::now();
+        let medium_due = !self.live_mode
+            || cput_reading.is_none()
+            || self
+                .last_medium_poll
+                .is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_millis(1000));
+        if medium_due {
+            self.last_bios_temp_c = self
+                .platform
+                .bios
+                .as_ref()
+                .and_then(|b| b.get_temperature().ok())
+                .filter(|&v| v > 0 && v <= max_believable);
+            self.last_medium_poll = Some(now);
+        }
+        let bios_reading = self.last_bios_temp_c;
+
+        // 3. Assemble sensor vector & compute max_temp_c across use_flag == true sensors
+        let mut max_temp_c: u8 = 0;
+        let mut sensors = Vec::with_capacity(sensor_count);
+        for (idx, s) in self.platform.sensors.iter().enumerate() {
+            let reading = match s.source {
+                SensorSource::Ec => ec_readings[idx],
+                SensorSource::Bios => bios_reading,
+            };
             if s.use_flag
                 && let Some(val) = reading
                 && val > max_temp_c
             {
                 max_temp_c = val;
             }
-
             sensors.push(SensorReading {
                 name: s.name.clone(),
                 source: s.source.as_str().to_string(),
@@ -2482,8 +3218,46 @@ impl ActorRuntime {
         (cpu_temp_c, gpu_temp_c, max_temp_c, sensors)
     }
 
+    fn poll_slow_tier_if_due(&mut self, autocal_running: bool, in_resume_grace: bool) {
+        if !self.live_mode || !self.window_visible || autocal_running || in_resume_grace {
+            return;
+        }
+        let now = Instant::now();
+        let due = self
+            .last_slow_poll
+            .is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(4));
+        if !due {
+            return;
+        }
+        self.last_slow_poll = Some(now);
+
+        if let Ok(hz) = self.display.current_refresh_rate() {
+            self.display_refresh_rate_hz = hz;
+        }
+        if !self.manual_override_active
+            && !self.is_fan_max
+            && !self.is_fan_off
+            && let Ok(mode) = self.platform.get_fan_mode()
+        {
+            self.fan_mode_label = fan_mode_display_name(mode);
+        }
+        if let Ok(off) = self.platform.get_fan_off() {
+            self.is_fan_off = off;
+        }
+        if !self.platform.has_max_fan_freeze()
+            && let Some(ref bios) = self.platform.bios
+            && let Ok(mf) = bios.get_max_fan()
+        {
+            self.is_fan_max = mf;
+        }
+    }
+
     fn poll_and_build_snapshot(&mut self) -> MonitorSnapshot {
         self.reload_autocal_if_pending();
+
+        // Single GetSystemPowerStatus syscall shared across AcFlickerGuard, BatteryGlitchGuard,
+        // PowerPolicy, and this snapshot!
+        let pwr_status = self.power_cache.refresh();
 
         let autocal_running = self
             .autocal_state
@@ -2496,7 +3270,7 @@ impl ActorRuntime {
             || self.config.thermal_panic_enabled
             || self.fan_runner.is_enabled();
         let need_fan_poll = self.window_visible
-            || self.config.fan_data_pipe_server
+            || (self.config.fan_data_pipe_server && self.fan_pipe.client_count() > 0)
             || self.fan_runner.is_enabled();
 
         if need_temp_poll {
@@ -2517,7 +3291,8 @@ impl ActorRuntime {
         let cpu_temp_c = self.last_cpu_temp_c;
         let gpu_temp_c = self.last_gpu_temp_c;
         let max_temp_c = self.last_max_temp_c;
-        let gpu_temp_observed = self.platform.has_observed_gpu_temperature();
+        let gpu_temp_observed =
+            self.gpu_temp_observed || self.platform.has_observed_gpu_temperature();
         let gpu_parked = gpu_temp_c == 0;
         let cpu_rpm = self.last_cpu_rpm;
         let gpu_rpm = self.last_gpu_rpm;
@@ -2557,6 +3332,14 @@ impl ActorRuntime {
             ThermalPanicAction::None => {}
         }
 
+        // Single BIOS heartbeat authority driven from PowerPolicy::tick() (eliminates duplicate
+        // FanProgramRunner heartbeat timer while respecting resume grace & pause-on-battery).
+        if !autocal_running && decision.bios_heartbeat_due {
+            if let Some(ref bios) = self.platform.bios {
+                let _ = bios.get_fan_count();
+            }
+        }
+
         // Handle confirmed AC <-> Battery transition for AutoConfig fan program switching.
         if !autocal_running {
             match decision.ac_transition {
@@ -2574,6 +3357,9 @@ impl ActorRuntime {
             }
         }
 
+        // Slow-tier external hardware sync (display Hz, external mode/off/max changes) every ~4 s.
+        self.poll_slow_tier_if_due(autocal_running, decision.in_resume_grace);
+
         // Only refresh full 256-byte EC dump when the window is visible AND EC tab is active.
         if self.window_visible && self.active_tab == EC_REGISTERS_TAB_INDEX && !decision.in_resume_grace
         {
@@ -2590,7 +3376,6 @@ impl ActorRuntime {
             Vec::new()
         };
 
-        let pwr_status = self.power_source.power_status().ok();
         let battery_percent = pwr_status.and_then(|p| p.battery_percent);
         let power_source = match (decision.is_on_ac, battery_percent) {
             (true, Some(pct)) => format!("AC Adapter ({}%)", pct),
@@ -2646,8 +3431,8 @@ impl ActorRuntime {
             is_admin: self.is_admin,
             ec_available: self.platform.ec.is_some(),
             bios_available: self.platform.bios.is_some(),
-            ec_init_error: self.platform.ec_init_error().map(str::to_string),
-            bios_init_error: self.platform.bios_init_error().map(str::to_string),
+            ec_init_error: self.ec_init_error.clone(),
+            bios_init_error: self.bios_init_error.clone(),
             has_max_fan_freeze: self.platform.has_max_fan_freeze(),
             is_transcend_14: self.platform.is_transcend_14(),
             fan_writable_ceiling: ceiling,
@@ -2707,12 +3492,13 @@ impl ActorRuntime {
                 battery_percent,
                 battery_glitch_held: decision.battery_guard_held,
                 thermal_panic_active: decision.thermal_panic_active,
-                display_off_keep_awake_active: decision.display_off_keep_awake_active,
+                display_off_keep_awake_active: decision.display_off_keep_awake_active
+                    || self.display.is_display_off_keep_awake_active(),
                 in_resume_grace: decision.in_resume_grace,
                 bios_heartbeat_allowed: self.policy.should_allow_bios_heartbeat(),
             },
             tasks: self.tasks,
-            config: self.config.clone(),
+            config: Arc::clone(&self.config_arc),
             settings_sync_seq: self.settings_sync_seq,
             last_warning: self.last_warning.clone(),
             status_message: self.status_message.clone(),
@@ -2736,53 +3522,53 @@ fn query_all_task_statuses(sched: Option<&dyn TaskSchedulerBackend>) -> TaskStat
     let Some(s) = sched else {
         return TaskStatuses::default();
     };
-    let check = |kind: TaskKind| {
-        s.query_status(kind)
-            .map(|st| st.exists && st.enabled)
-            .unwrap_or(false)
-    };
     TaskStatuses {
-        gui_enabled: check(TaskKind::Gui),
-        key_enabled: check(TaskKind::Key),
-        mux_enabled: check(TaskKind::Mux),
+        gui_enabled: query_single_task_enabled(s, TaskKind::Gui),
+        key_enabled: query_single_task_enabled(s, TaskKind::Key),
+        mux_enabled: query_single_task_enabled(s, TaskKind::Mux),
     }
 }
 
 fn run_actor_loop(
     deps: ActorDeps,
     rx: Receiver<ActorCommand>,
+    wake_tx: Sender<ActorCommand>,
     latest: Arc<Mutex<MonitorSnapshot>>,
     on_snapshot: SnapshotCallback,
 ) {
-    run_actor_loop_inner(deps, rx, latest, on_snapshot, false);
+    run_actor_loop_inner(deps, rx, wake_tx, latest, on_snapshot, false, None, None);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_actor_loop_inner(
     deps: ActorDeps,
     rx: Receiver<ActorCommand>,
+    wake_tx: Sender<ActorCommand>,
     latest: Arc<Mutex<MonitorSnapshot>>,
     on_snapshot: SnapshotCallback,
-    defer_tasks_query: bool,
+    live_mode: bool,
+    bios_init_error: Option<String>,
+    ec_init_error: Option<String>,
 ) {
-    let poll_interval = deps.poll_interval.max(Duration::from_millis(50));
-    let mut runtime = ActorRuntime::new(deps, defer_tasks_query);
+    let mut runtime = ActorRuntime::new(deps, live_mode, wake_tx, bios_init_error, ec_init_error);
 
     let initial = runtime.poll_and_build_snapshot();
     *latest.lock().unwrap_or_else(|e| e.into_inner()) = initial.clone();
     on_snapshot(initial);
 
-    if defer_tasks_query {
-        let tasks = query_all_task_statuses(runtime.task_scheduler.as_deref());
-        if tasks != runtime.tasks {
-            runtime.tasks = tasks;
-            let snap = runtime.poll_and_build_snapshot();
-            *latest.lock().unwrap_or_else(|e| e.into_inner()) = snap.clone();
-            on_snapshot(snap);
-        }
+    // Offload initial 3x `schtasks /Query` to a background thread in live mode so hot telemetry
+    // starts immediately without blocking on subprocess spawns.
+    if live_mode
+        && let Some(sched_arc) = runtime.task_scheduler.clone()
+    {
+        runtime.spawn_bg_job("omenmon-init-tasks", move || {
+            BgJobResult::AllTasksQueried(query_all_task_statuses(Some(sched_arc.as_ref())))
+        });
     }
 
     loop {
-        match rx.recv_timeout(poll_interval) {
+        let timeout = runtime.next_recv_timeout();
+        match rx.recv_timeout(timeout) {
             Ok(cmd) => {
                 if !runtime.handle_command(cmd) {
                     break;
@@ -2798,23 +3584,54 @@ fn run_actor_loop_inner(
                     break;
                 }
             }
-            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Timeout) => {
+                // Clear fast re-poll marker once reached
+                if runtime
+                    .fast_repoll_at
+                    .is_some_and(|t| Instant::now() >= t)
+                {
+                    runtime.fast_repoll_at = None;
+                }
+            }
             Err(RecvTimeoutError::Disconnected) => break,
         }
 
+        let _ = runtime.drain_bg_results();
         let snap = runtime.poll_and_build_snapshot();
         *latest.lock().unwrap_or_else(|e| e.into_inner()) = snap.clone();
         on_snapshot(snap);
     }
 }
 
-/// Copies UTF-8 text to the Windows clipboard as `CF_UNICODETEXT`.
+/// Copies UTF-8 text to the Windows clipboard as `CF_UNICODETEXT` with a short busy-retry
+/// loop (`5 x 10 ms`) to handle transient lock contention with Windows Clipboard History.
 pub fn copy_text_to_clipboard(text: &str) -> anyhow::Result<()> {
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let byte_len = wide.len() * std::mem::size_of::<u16>();
 
     unsafe {
-        OpenClipboard(None).map_err(|e| anyhow::anyhow!("OpenClipboard failed: {}", e))?;
+        let mut opened = false;
+        let mut last_err = None;
+        for attempt in 0..5 {
+            match OpenClipboard(None) {
+                Ok(()) => {
+                    opened = true;
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < 4 {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
+        }
+        if !opened {
+            return Err(anyhow::anyhow!(
+                "OpenClipboard failed after 5 attempts: {:?}",
+                last_err
+            ));
+        }
         if let Err(e) = EmptyClipboard() {
             let _ = CloseClipboard();
             return Err(anyhow::anyhow!("EmptyClipboard failed: {}", e));
@@ -3850,5 +4667,106 @@ mod tests {
         assert_eq!(ec3.ec_dump[0x57], 63);
 
         actor.shutdown();
+    }
+
+    #[test]
+    fn test_actor_ui_interval_show_all_sensors_advanced_mode_and_no_bios_warnings() {
+        let dir = TempDir::new().unwrap();
+        let xml_path = dir.path().join("OmenMon.xml");
+        let mut regs = [0u8; 256];
+        regs[0x57] = 58; // CPUT
+        regs[0x47] = 44; // TNT2 (use_flag == false by default)
+        let ec = MockEc::new(regs);
+        let bios = MockBios::new("8BCD");
+        let (snap_tx, snap_rx) = mpsc::channel();
+        let actor = HardwareActor::spawn_with_deps(
+            make_test_deps("8BCD", ec, bios, Some(xml_path.clone())),
+            move |s| {
+                let _ = snap_tx.send(s);
+            },
+        );
+        let init = wait_snapshot(&snap_rx);
+        // Collapsed TNT2 must be skipped when show_all_sensors == false
+        let tnt2_hidden = init.sensors.iter().find(|s| s.name == "TNT2").unwrap();
+        assert_eq!(tnt2_hidden.temp_c, None);
+
+        // Expanding show_all_sensors reads TNT2 in the batched EC pass
+        actor.send(ActorCommand::SetShowAllSensors(true));
+        let expanded = wait_snapshot(&snap_rx);
+        let tnt2_shown = expanded.sensors.iter().find(|s| s.name == "TNT2").unwrap();
+        assert_eq!(tnt2_shown.temp_c, Some(44));
+
+        // Live UI update interval & Advanced Mode persist cleanly to OmenMon.xml
+        actor.send(ActorCommand::SetUiUpdateInterval(100));
+        let after_ms = wait_snapshot(&snap_rx);
+        assert_eq!(after_ms.config.update_monitor_interval_ms, 100);
+
+        actor.send(ActorCommand::SetAdvancedMode(true));
+        let after_adv = wait_snapshot(&snap_rx);
+        assert!(after_adv.config.advanced_mode);
+        let reloaded = AppConfig::load_from_path(&xml_path).unwrap();
+        assert_eq!(reloaded.update_monitor_interval_ms, 100);
+        assert!(reloaded.advanced_mode);
+        actor.shutdown();
+
+        // Missing BIOS interface MUST warn instead of silently faking success
+        let ec_no_bios = MockEc::new(regs);
+        let cfg = AppConfig {
+            fan_data_pipe_server: false,
+            ..Default::default()
+        };
+        let plat_no_bios =
+            Platform::from_config_and_interfaces("8BCD", &cfg, None, Some(ec_no_bios), None);
+        let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let deps_no_bios = ActorDeps {
+            platform: plat_no_bios,
+            config: cfg,
+            config_path: None,
+            autocal_path: None,
+            battery_care: None,
+            display: MockDisplay::new(165),
+            task_scheduler: Some(Arc::new(MockTasks)),
+            wmi: None,
+            power_source: MockPower::new(true, Some(90)),
+            exec_state: Arc::new(MockExec),
+            clock: FakeClock::new(),
+            fan_data_pipe_name: Some(format!(
+                r"\\.\pipe\OmenMon_GuiActorNoBios_{}_{}",
+                std::process::id(),
+                seq
+            )),
+            poll_interval: Duration::from_secs(60),
+            autocal_sweep_config: None,
+        };
+        let (tx2, rx2) = mpsc::channel();
+        let actor2 = HardwareActor::spawn_with_deps(deps_no_bios, move |s| {
+            let _ = tx2.send(s);
+        });
+        let init2 = wait_snapshot(&rx2);
+
+        actor2.send(ActorCommand::SetGpuMode("Discrete".into()));
+        let s_gpu = wait_snapshot(&rx2);
+        assert!(s_gpu.last_warning.is_some());
+        assert_eq!(s_gpu.gpu_mode, init2.gpu_mode);
+
+        actor2.send(ActorCommand::SetMemoryXmp(true));
+        let s_xmp = wait_snapshot(&rx2);
+        assert!(s_xmp.last_warning.is_some());
+        assert!(!s_xmp.memory_xmp_enabled);
+
+        actor2.send(ActorCommand::SetIdle(true));
+        let s_idle = wait_snapshot(&rx2);
+        assert!(s_idle.last_warning.is_some());
+        assert!(!s_idle.idle_enabled);
+
+        actor2.send(ActorCommand::SetCpuPowerLimits { pl1: 50, pl4: 90 });
+        let s_pl = wait_snapshot(&rx2);
+        assert!(s_pl.last_warning.is_some());
+        assert_eq!(s_pl.pl1_limit, init2.pl1_limit);
+
+        actor2.send(ActorCommand::ToggleBacklight);
+        let s_bl = wait_snapshot(&rx2);
+        assert!(s_bl.last_warning.is_some());
+        actor2.shutdown();
     }
 }

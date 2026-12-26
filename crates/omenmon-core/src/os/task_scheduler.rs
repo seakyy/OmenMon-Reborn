@@ -50,39 +50,42 @@ pub const fn task_has_logon_trigger(kind: TaskKind) -> bool {
 /// Resolves the executable path and command-line arguments to embed inside a scheduled task
 /// for `kind` given the invoking `exe_path`.
 ///
-/// When invoked from `omenmon-gui.exe`, `-Run Key` / `-Run Mux` / `-Run Gui` belong to the
-/// sibling CLI binary `omenmon.exe`:
-/// - If sibling `omenmon.exe` exists beside `omenmon-gui.exe`, targets `omenmon.exe` with
-///   the canonical `-Run <Kind>` arguments.
-/// - If sibling `omenmon.exe` is absent and `kind == TaskKind::Gui`, falls back to launching
-///   `omenmon-gui.exe` directly with `--minimize`.
-/// - For `TaskKind::Key` / `TaskKind::Mux` when invoked from `omenmon-gui.exe`, always targets
-///   the sibling `omenmon.exe` path with `-Run Key` / `-Run Mux` (since `omenmon-gui.exe` does
-///   not handle `-Run Key`/`-Run Mux`).
+/// When invoked from `omenmon-gui.exe`:
+/// - `TaskKind::Gui` always targets `omenmon-gui.exe --minimize` directly so Windows logon
+///   launches the GUI cleanly without flashing a console window via `omenmon.exe -Run Gui`.
+/// - `TaskKind::Key` / `TaskKind::Mux` require the sibling `omenmon.exe` CLI binary (since
+///   `omenmon-gui.exe` does not handle `-Run Key`/`-Run Mux`), returning an explicit
+///   `OmenError::Task` if the sibling `omenmon.exe` does not exist.
 /// - For any other executable (such as `OmenMon.exe` / `omenmon.exe`), preserves `exe_path`
 ///   and canonical `task_args(kind)`.
-pub fn resolve_task_command(exe_path: &Path, kind: TaskKind) -> (PathBuf, String) {
+pub fn resolve_task_command(exe_path: &Path, kind: TaskKind) -> Result<(PathBuf, String)> {
     let is_gui_binary = exe_path
         .file_stem()
         .and_then(|s| s.to_str())
         .is_some_and(|stem| stem.eq_ignore_ascii_case("omenmon-gui"));
 
     if !is_gui_binary {
-        return (exe_path.to_path_buf(), task_args(kind).to_string());
-    }
-
-    let sibling_cli = match exe_path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join("omenmon.exe"),
-        _ => PathBuf::from("omenmon.exe"),
-    };
-
-    if sibling_cli.exists() {
-        return (sibling_cli, task_args(kind).to_string());
+        return Ok((exe_path.to_path_buf(), task_args(kind).to_string()));
     }
 
     match kind {
-        TaskKind::Gui => (exe_path.to_path_buf(), "--minimize".to_string()),
-        TaskKind::Key | TaskKind::Mux => (sibling_cli, task_args(kind).to_string()),
+        TaskKind::Gui => Ok((exe_path.to_path_buf(), "--minimize".to_string())),
+        TaskKind::Key | TaskKind::Mux => {
+            let sibling_cli = match exe_path.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent.join("omenmon.exe"),
+                _ => PathBuf::from("omenmon.exe"),
+            };
+            if sibling_cli.exists() {
+                Ok((sibling_cli, task_args(kind).to_string()))
+            } else {
+                Err(OmenError::Task(format!(
+                    "Scheduled task {:?} requires sibling '{}' alongside '{}', but it was not found",
+                    kind,
+                    sibling_cli.display(),
+                    exe_path.display()
+                )))
+            }
+        }
     }
 }
 
@@ -152,7 +155,7 @@ pub fn build_task_xml(spec: &TaskDefinitionSpec) -> String {
     };
 
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n\
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
 <Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
   <RegistrationInfo>\r\n\
     <Description>OmenMon task ({desc})</Description>\r\n\
@@ -307,6 +310,22 @@ fn schtasks_executable_path() -> PathBuf {
     PathBuf::from(r"C:\Windows\System32\schtasks.exe")
 }
 
+/// Encodes a Task Scheduler XML document as UTF-16LE with a leading BOM (`0xFF 0xFE`).
+///
+/// Windows `schtasks.exe /Create /XML` loads the XML into a UTF-16 `BSTR` and hands it to
+/// Task Scheduler COM (`ITaskFolder::RegisterTask` / `put_XmlText`), whose MSXML parser
+/// requires `encoding="UTF-16"` to match the UTF-16LE byte stream (UTF-8 triggers
+/// `(1,40)::ERROR: unable to switch the encoding`).
+pub fn encode_task_xml_utf16le(xml: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(2 + xml.len() * 2);
+    bytes.push(0xFF);
+    bytes.push(0xFE);
+    for unit in xml.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
 /// Decodes UTF-16LE (with optional BOM) or UTF-8 `schtasks.exe` output.
 pub fn decode_windows_output(bytes: &[u8]) -> String {
     if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
@@ -429,23 +448,24 @@ impl Win32TaskScheduler {
     }
 
     /// Builds the `TaskDefinitionSpec` for a `TaskKind`, resolving `omenmon-gui.exe` to
-    /// sibling `omenmon.exe` (or `--minimize` fallback for `TaskKind::Gui`).
-    pub fn spec_for(&self, kind: TaskKind) -> TaskDefinitionSpec {
-        let (exe, args) = resolve_task_command(&self.executable_path, kind);
-        TaskDefinitionSpec {
+    /// `--minimize` for `TaskKind::Gui` and sibling `omenmon.exe` for `TaskKind::Key` / `Mux`.
+    pub fn spec_for(&self, kind: TaskKind) -> Result<TaskDefinitionSpec> {
+        let (exe, args) = resolve_task_command(&self.executable_path, kind)?;
+        Ok(TaskDefinitionSpec {
             kind,
             task_name: task_name(kind).to_string(),
             executable_path: exe.to_string_lossy().into_owned(),
             arguments: args,
             logon_trigger: task_has_logon_trigger(kind),
             enabled: true,
-        }
+        })
     }
 
     /// Creates or updates (`schtasks /Create /F`) the Windows Scheduled Task for `kind`.
     pub fn register_task(&self, kind: TaskKind) -> Result<()> {
-        let spec = self.spec_for(kind);
+        let spec = self.spec_for(kind)?;
         let xml = build_task_xml(&spec);
+        let xml_bytes = encode_task_xml_utf16le(&xml);
 
         let stage_base = self
             .temp_dir
@@ -454,7 +474,7 @@ impl Win32TaskScheduler {
 
         // Stage inside a freshly created unique subdirectory using `create_new(true)` so a
         // pre-planted symlink or race in a shared temp directory can never hijack the XML.
-        let (private_dir, xml_path) = stage_task_xml_atomically(&stage_base, xml.as_bytes())?;
+        let (private_dir, xml_path) = stage_task_xml_atomically(&stage_base, &xml_bytes)?;
         let _cleanup = TempXmlGuard {
             file_path: xml_path.clone(),
             dir_path: private_dir,
@@ -537,7 +557,10 @@ impl Win32TaskScheduler {
         Ok(())
     }
 
-    /// Queries (`schtasks /Query /XML`) whether the task exists and whether it is enabled.
+    /// Queries (`schtasks /Query /XML`) whether a single task exists and is enabled.
+    ///
+    /// For `TaskKind::Key` and `TaskKind::Mux` (when a WMI subscription backend is attached),
+    /// also verifies that the corresponding permanent `root\subscription` binding is installed.
     pub fn query_status(&self, kind: TaskKind) -> Result<TaskStatus> {
         let tn = self.qualified_task_name(kind);
         let args = vec![
@@ -548,11 +571,28 @@ impl Win32TaskScheduler {
         ];
         let out = self.runner.run(&args)?;
         if out.success {
-            let enabled = parse_task_enabled_from_xml(&out.stdout);
+            let task_enabled = parse_task_enabled_from_xml(&out.stdout);
+            let sub_ok = if self.subscription_backend.is_some()
+                && self.subscription_spec_for(kind).is_some()
+            {
+                match self.has_wmi_subscription(kind) {
+                    Ok(present) => present,
+                    Err(err) => {
+                        tracing::debug!(
+                            "Failed to verify WMI subscription for {:?} during query_status: {}",
+                            kind,
+                            err
+                        );
+                        false
+                    }
+                }
+            } else {
+                true
+            };
             return Ok(TaskStatus {
                 kind,
                 exists: true,
-                enabled,
+                enabled: task_enabled && sub_ok,
             });
         }
         if is_task_not_found(&out) {
@@ -576,11 +616,28 @@ impl Win32TaskScheduler {
             summarize_command_error(&out)
         )))
     }
+
+    /// Queries the status of a single `TaskKind` without touching other task kinds.
+    pub fn query_single_status(&self, kind: TaskKind) -> Result<TaskStatus> {
+        self.query_status(kind)
+    }
+}
+
+/// Convenience helper returning `true` iff a single `TaskKind` exists and is enabled.
+pub fn query_single_task_enabled(sched: &dyn TaskSchedulerBackend, kind: TaskKind) -> bool {
+    sched
+        .query_single_status(kind)
+        .map(|st| st.exists && st.enabled)
+        .unwrap_or(false)
 }
 
 impl TaskSchedulerBackend for Win32TaskScheduler {
     fn query_status(&self, kind: TaskKind) -> Result<TaskStatus> {
         Win32TaskScheduler::query_status(self, kind)
+    }
+
+    fn query_single_status(&self, kind: TaskKind) -> Result<TaskStatus> {
+        Win32TaskScheduler::query_single_status(self, kind)
     }
 
     fn set_enabled(&self, kind: TaskKind, enabled: bool) -> Result<()> {
@@ -778,8 +835,17 @@ mod tests {
                         .find(|w| w[0] == "/XML")
                         .map(|w| w[1].clone())
                         .expect("/XML arg");
-                    let xml = std::fs::read_to_string(&xml_path)
+                    let raw = std::fs::read(&xml_path)
                         .expect("temp XML file must exist during schtasks /Create");
+                    assert!(
+                        raw.len() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE,
+                        "staged task XML must be encoded as UTF-16LE with BOM (0xFF 0xFE)"
+                    );
+                    let xml = decode_windows_output(&raw);
+                    assert!(
+                        xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-16\"?>"),
+                        "staged task XML must declare encoding=\"UTF-16\""
+                    );
                     validate_xml_well_formed(&xml).expect("generated XML must be well-formed");
                     self.0.tasks.lock().unwrap().insert(tn, xml);
                     Ok(CommandOutput {
@@ -835,6 +901,8 @@ mod tests {
             let spec = TaskDefinitionSpec::for_kind(kind, exe);
             let xml = build_task_xml(&spec);
             validate_xml_well_formed(&xml).unwrap();
+            assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-16\"?>"));
+            assert!(!xml.contains("encoding=\"UTF-8\""));
             assert!(xml.contains("Omen &amp; Mon"));
             assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
             assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
@@ -849,7 +917,24 @@ mod tests {
                 assert!(xml.contains("<Triggers />"));
             }
             assert!(parse_task_enabled_from_xml(&xml));
+
+            // Verify UTF-16LE BOM encoding round-trip (including non-ASCII paths)
+            let bytes = encode_task_xml_utf16le(&xml);
+            assert_eq!(&bytes[..2], &[0xFF, 0xFE]);
+            assert_eq!(decode_windows_output(&bytes), xml);
         }
+    }
+
+    #[test]
+    fn test_encode_task_xml_utf16le_preserves_non_ascii_paths() {
+        let exe = r#"C:\Users\Jürgen\OmenMon\omenmon-gui.exe"#;
+        let spec = TaskDefinitionSpec::for_kind(TaskKind::Gui, exe);
+        let xml = build_task_xml(&spec);
+        let bytes = encode_task_xml_utf16le(&xml);
+        assert_eq!(&bytes[..2], &[0xFF, 0xFE]);
+        let decoded = decode_windows_output(&bytes);
+        assert_eq!(decoded, xml);
+        assert!(decoded.contains(r"C:\Users\Jürgen\OmenMon\omenmon-gui.exe"));
     }
 
     #[test]
@@ -1006,6 +1091,19 @@ mod tests {
         scheduler.set_enabled(TaskKind::Mux, true).unwrap();
         assert!(scheduler.has_wmi_subscription(TaskKind::Key).unwrap());
         assert!(scheduler.has_wmi_subscription(TaskKind::Mux).unwrap());
+        assert!(scheduler.query_single_status(TaskKind::Key).unwrap().enabled);
+        assert!(query_single_task_enabled(&scheduler, TaskKind::Mux));
+
+        // If the permanent WMI subscription is removed externally while the task XML remains,
+        // query_status must report exists=true, enabled=false for Key/Mux.
+        sub.installed.lock().unwrap().remove("OmenMonKeyFilter");
+        let stale_key = scheduler.query_single_status(TaskKind::Key).unwrap();
+        assert!(stale_key.exists);
+        assert!(!stale_key.enabled);
+        assert!(!query_single_task_enabled(&scheduler, TaskKind::Key));
+        // Restore subscription before normal disable flow
+        scheduler.set_enabled(TaskKind::Key, true).unwrap();
+        assert!(scheduler.query_single_status(TaskKind::Key).unwrap().enabled);
 
         // Disabling Key removes its permanent WMI subscription while keeping Mux intact
         scheduler.set_enabled(TaskKind::Key, false).unwrap();
@@ -1021,6 +1119,8 @@ mod tests {
                 ("remove", "OmenMonMuxFilter".to_string()),
                 ("install", "OmenMonMuxFilter".to_string()),
                 ("remove", "OmenMonKeyFilter".to_string()),
+                ("install", "OmenMonKeyFilter".to_string()),
+                ("remove", "OmenMonKeyFilter".to_string()),
             ]
         );
     }
@@ -1028,7 +1128,8 @@ mod tests {
     #[test]
     fn test_resolve_task_command_handles_gui_sibling_and_fallback() {
         // Non-GUI exe preserves exact path and canonical args
-        let (exe, args) = resolve_task_command(Path::new(r"C:\OmenMon\omenmon.exe"), TaskKind::Key);
+        let (exe, args) =
+            resolve_task_command(Path::new(r"C:\OmenMon\omenmon.exe"), TaskKind::Key).unwrap();
         assert_eq!(exe, PathBuf::from(r"C:\OmenMon\omenmon.exe"));
         assert_eq!(args, "-Run Key");
 
@@ -1037,19 +1138,27 @@ mod tests {
         let gui_exe = dir_only_gui.path().join("omenmon-gui.exe");
         std::fs::write(&gui_exe, b"").unwrap();
 
-        let (g_exe, g_args) = resolve_task_command(&gui_exe, TaskKind::Gui);
+        let (g_exe, g_args) = resolve_task_command(&gui_exe, TaskKind::Gui).unwrap();
         assert_eq!(g_exe, gui_exe);
         assert_eq!(g_args, "--minimize");
 
-        let (k_exe, k_args) = resolve_task_command(&gui_exe, TaskKind::Key);
-        assert_eq!(k_exe, dir_only_gui.path().join("omenmon.exe"));
-        assert_eq!(k_args, "-Run Key");
+        // Key / Mux MUST return an explicit OmenError::Task when sibling omenmon.exe is missing
+        let key_err = resolve_task_command(&gui_exe, TaskKind::Key).unwrap_err();
+        assert!(matches!(key_err, OmenError::Task(_)));
+        let mux_err = resolve_task_command(&gui_exe, TaskKind::Mux).unwrap_err();
+        assert!(matches!(mux_err, OmenError::Task(_)));
 
-        // GUI exe WITH sibling omenmon.exe
+        // GUI exe WITH sibling omenmon.exe:
+        // - Gui STILL launches omenmon-gui.exe --minimize directly (no black console flash on logon)
+        // - Key / Mux resolve to sibling omenmon.exe -Run Key / -Run Mux
         let cli_exe = dir_only_gui.path().join("omenmon.exe");
         std::fs::write(&cli_exe, b"").unwrap();
-        for kind in [TaskKind::Gui, TaskKind::Key, TaskKind::Mux] {
-            let (e, a) = resolve_task_command(&gui_exe, kind);
+        let (g_exe2, g_args2) = resolve_task_command(&gui_exe, TaskKind::Gui).unwrap();
+        assert_eq!(g_exe2, gui_exe);
+        assert_eq!(g_args2, "--minimize");
+
+        for kind in [TaskKind::Key, TaskKind::Mux] {
+            let (e, a) = resolve_task_command(&gui_exe, kind).unwrap();
             assert_eq!(e, cli_exe);
             assert_eq!(a, task_args(kind));
         }

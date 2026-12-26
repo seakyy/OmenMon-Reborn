@@ -65,12 +65,29 @@ pub struct DiagEnvOptions {
 impl DiagEnvOptions {
     /// Collects live Windows host hints (read-only HVCI registry state, PawnIO version, default AutoCal path).
     pub fn from_live_host() -> Self {
+        Self::from_live_host_with_pawnio(query_pawnio_version())
+    }
+
+    /// Collects live Windows host hints reusing a pre-cached PawnIO version (never opens a
+    /// second `PawnIoDriver` kernel handle or reloads `LpcACPIEC.bin`).
+    pub fn from_live_host_with_pawnio(pawnio_version: Option<u32>) -> Self {
         Self {
-            pawnio_version: query_pawnio_version(),
+            pawnio_version,
             hvci_enabled: detect_hvci_enabled(),
             autocal_path: AutoCalStore::default_sidecar_path(),
             max_trace_entries: DEFAULT_DIAG_TRACE_MAX_ENTRIES,
         }
+    }
+
+    /// Collects live Windows host hints using the cached PawnIO version from an already-open
+    /// `EcIo` handle (avoiding a second `PawnIoDriver::open()`), falling back to a one-shot
+    /// driver query only when `ec` is `None`.
+    pub fn from_live_host_with_ec(ec: Option<&dyn EcIo>) -> Self {
+        let pawnio_version = match ec {
+            Some(controller) => controller.pawnio_version(),
+            None => query_pawnio_version(),
+        };
+        Self::from_live_host_with_pawnio(pawnio_version)
     }
 }
 
@@ -688,12 +705,19 @@ impl DiagReport {
         );
 
         let lock_timeout_count = ec.map(|e| e.lock_timeout_count()).unwrap_or(0);
-        let hvci_hint = build_hvci_pawnio_hint(probe.ec.available, env_opts.hvci_enabled, env_opts.pawnio_version);
+        let effective_pawnio_version = env_opts
+            .pawnio_version
+            .or_else(|| ec.and_then(|e| e.pawnio_version()));
+        let hvci_hint = build_hvci_pawnio_hint(
+            probe.ec.available,
+            env_opts.hvci_enabled,
+            effective_pawnio_version,
+        );
 
         let driver_status = DriverStatusReport {
             ec_available: probe.ec.available,
-            pawnio_version: env_opts.pawnio_version,
-            pawnio_version_formatted: env_opts.pawnio_version.map(format_pawnio_version),
+            pawnio_version: effective_pawnio_version,
+            pawnio_version_formatted: effective_pawnio_version.map(format_pawnio_version),
             hvci_enabled: env_opts.hvci_enabled,
             hvci_hint,
             lock_timeout_count,
@@ -2134,6 +2158,49 @@ mod tests {
         assert!(
             !remaining.contains(&"OmenMon-crash-20250101-000000.log".to_string()),
             "Oldest crash log must be rotated out"
+        );
+    }
+
+    #[test]
+    fn test_diag_env_options_reuses_cached_ec_pawnio_version() {
+        struct CachedVerEc;
+        impl EcIo for CachedVerEc {
+            fn read_byte(&self, _reg: u8) -> crate::error::EcResult<u8> { Ok(0) }
+            fn read_word(&self, _reg: u8) -> crate::error::EcResult<u16> { Ok(0) }
+            fn write_byte(&self, _reg: u8, _val: u8) -> crate::error::EcResult<()> { Ok(()) }
+            fn write_word(&self, _reg: u8, _val: u16) -> crate::error::EcResult<()> { Ok(()) }
+            fn dump(&self) -> crate::error::EcResult<[u8; 256]> { Ok([0u8; 256]) }
+            fn trace_snapshot(&self) -> Vec<EcTraceEntry> { Vec::new() }
+            fn is_in_resume_grace(&self) -> bool { false }
+            fn notify_resume(&self, _secs: u64) {}
+            fn lock_timeout_count(&self) -> u64 { 0 }
+            fn pawnio_version(&self) -> Option<u32> { Some(0x0002_0103) }
+        }
+
+        let ec = CachedVerEc;
+        let opts = DiagEnvOptions::from_live_host_with_ec(Some(&ec));
+        assert_eq!(opts.pawnio_version, Some(0x0002_0103));
+
+        let opts_direct = DiagEnvOptions::from_live_host_with_pawnio(Some(0x0003_0000));
+        assert_eq!(opts_direct.pawnio_version, Some(0x0003_0000));
+
+        // Even when env_opts.pawnio_version is None, build_with_env falls back to ec.pawnio_version()
+        let cfg = AppConfig::default();
+        let clock = FakeClock::new();
+        let report = DiagReport::build_with_env(
+            None,
+            Some(&ec),
+            None,
+            None,
+            &cfg,
+            ProbeOptions::default(),
+            DiagEnvOptions::default(),
+            &clock,
+        );
+        assert_eq!(report.driver_status.pawnio_version, Some(0x0002_0103));
+        assert_eq!(
+            report.driver_status.pawnio_version_formatted.as_deref(),
+            Some("2.1.3 (0x00020103)")
         );
     }
 }

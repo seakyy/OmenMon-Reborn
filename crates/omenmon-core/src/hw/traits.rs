@@ -15,6 +15,31 @@ pub trait EcIo: Send + Sync {
     fn is_in_resume_grace(&self) -> bool;
     fn notify_resume(&self, secs: u64);
     fn lock_timeout_count(&self) -> u64;
+
+    /// Batched register read. Concrete implementations (`EmbeddedController`) acquire the
+    /// `Global\Access_EC` mutex once for the entire batch; mocks fall back to `read_byte`.
+    fn read_registers(&self, regs: &[u8], out: &mut [u8]) -> Result<()> {
+        if regs.len() != out.len() {
+            return Err(crate::error::EcError::InvalidRegister(
+                0,
+                format!(
+                    "read_registers slice length mismatch: regs={} out={}",
+                    regs.len(),
+                    out.len()
+                ),
+            )
+            .into());
+        }
+        for (&reg, slot) in regs.iter().zip(out.iter_mut()) {
+            *slot = self.read_byte(reg)?;
+        }
+        Ok(())
+    }
+
+    /// Cached PawnIO driver version word queried once when opening the EC handle, if available.
+    fn pawnio_version(&self) -> Option<u32> {
+        None
+    }
 }
 
 pub trait BiosClient: Send + Sync {
@@ -165,6 +190,11 @@ pub struct TaskStatus {
 pub trait TaskSchedulerBackend: Send + Sync {
     fn query_status(&self, kind: TaskKind) -> Result<TaskStatus>;
     fn set_enabled(&self, kind: TaskKind, enabled: bool) -> Result<()>;
+
+    /// Queries the status of a single `TaskKind` (avoiding redundant queries for unrelated tasks).
+    fn query_single_status(&self, kind: TaskKind) -> Result<TaskStatus> {
+        self.query_status(kind)
+    }
 }
 
 #[cfg(test)]

@@ -14,27 +14,43 @@ component DisplayCard inherits Card {
     VerticalLayout {
         padding: 16px;
         spacing: 10px;
-        VerticalLayout {
-            spacing: 2px;
-            Text {
-                text: "Display Refresh Rate & Color Fix";
-                color: #f5f7fb;
-                font-size: 14px;
-                font-weight: 700;
+        HorizontalLayout {
+            alignment: space-between;
+            spacing: 8px;
+            VerticalLayout {
+                spacing: 2px;
+                horizontal-stretch: 1;
+                Text {
+                    text: "Display Refresh Rate & Color Fix";
+                    color: #f5f7fb;
+                    font-size: 14px;
+                    font-weight: 700;
+                }
+                Text {
+                    text: "Switch display speed or reload ICC colors after a GPU switch.";
+                    color: #8a90a8;
+                    font-size: 11px;
+                    wrap: word-wrap;
+                }
             }
-            Text {
-                text: "Switch display speed or reload ICC colors after a GPU switch.";
-                color: #8a90a8;
-                font-size: 11px;
-                wrap: word-wrap;
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                PillBadge {
+                    text: root.current-refresh-hz + " Hz";
+                    accent: root.current-refresh-hz > root.preset-refresh-low ? #03ef9b : #4182c9;
+                }
             }
         }
         Text {
-            text: "Current: " + root.current-refresh-hz + " Hz";
+            text: (root.current-refresh-hz != root.preset-refresh-high && root.current-refresh-hz != root.preset-refresh-low)
+                ? "Current: " + root.current-refresh-hz + " Hz (native panel rate — customize High/Low presets in Settings)"
+                : "Current: " + root.current-refresh-hz + " Hz";
             color: #4182c9;
             font-family: "Consolas";
-            font-size: 12px;
+            font-size: 11px;
             font-weight: 600;
+            wrap: word-wrap;
         }
         HorizontalLayout {
             spacing: 8px;
@@ -231,9 +247,13 @@ export component PowerGpuView inherits VerticalLayout {
                         wrap: word-wrap;
                     }
                 }
-                if root.gpu-mode-supported : AuroraButton {
-                    text: "Reboot to Apply...";
-                    clicked => { root.request-reboot-confirm(); }
+                if root.gpu-mode-supported : VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    AuroraButton {
+                        text: "Reboot to Apply...";
+                        clicked => { root.request-reboot-confirm(); }
+                    }
                 }
             }
             if !root.gpu-mode-supported : Text {
@@ -435,10 +455,13 @@ export component PowerGpuView inherits VerticalLayout {
         }
     }
 
-    // Responsive bottom section: side-by-side at wide widths, stacked cleanly on compact windows
+    // Responsive bottom section: side-by-side 50/50 at wide widths, stacked cleanly on compact windows
     if !root.compact-layout : HorizontalLayout {
         spacing: 12px;
         DisplayCard {
+            min-width: 0px;
+            preferred-width: 100px;
+            horizontal-stretch: 1;
             current-refresh-hz: root.current-refresh-hz;
             preset-refresh-high: root.preset-refresh-high;
             preset-refresh-low: root.preset-refresh-low;
@@ -448,6 +471,9 @@ export component PowerGpuView inherits VerticalLayout {
             set-display-off() => { root.set-display-off(); }
         }
         BatteryCareCard {
+            min-width: 0px;
+            preferred-width: 100px;
+            horizontal-stretch: 1;
             battery-care-str: root.battery-care-str;
             battery-care-available: root.battery-care-available;
             battery-care-setting-name: root.battery-care-setting-name;

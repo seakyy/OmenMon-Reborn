@@ -637,9 +637,20 @@ fn t2_041_fa09_bios_check_return_codes_force_true_vs_false() {
         "8BCD",
         Arc::new(MockClock::new()),
     );
-    for soft in [0, 1, 4, 6, 46] {
-        assert!(bios.check(soft, true).is_ok(), "Code {} should soft-pass", soft);
-        assert!(bios.check(soft, false).is_ok());
+    assert!(bios.check(0, true).is_ok(), "Code 0 should succeed");
+    assert!(bios.check(0, false).is_ok(), "Code 0 should succeed");
+    for soft in [1, 4, 6, 46] {
+        assert!(
+            matches!(bios.check(soft, true), Err(BiosError::ErrorCode(c)) if c == soft),
+            "Code {} must return Err(BiosError::ErrorCode({})) when force=true",
+            soft,
+            soft
+        );
+        assert!(
+            bios.check(soft, false).is_ok(),
+            "Code {} should soft-pass when force=false",
+            soft
+        );
     }
     assert!(bios.check(3, false).is_ok());
     assert!(matches!(bios.check(3, true), Err(BiosError::CommandUnavailable)));

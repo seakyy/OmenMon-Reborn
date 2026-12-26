@@ -17,8 +17,10 @@ export component EcRegistersView inherits VerticalLayout {
     callback select-ec-register(int);
 
     spacing: 14px;
+    alignment: start;
 
     Card {
+        vertical-stretch: 0;
         VerticalLayout {
             padding: 14px;
             spacing: 10px;
@@ -44,10 +46,14 @@ export component EcRegistersView inherits VerticalLayout {
                         wrap: word-wrap;
                     }
                 }
-                AuroraButton {
-                    text: "Refresh Dump";
-                    enabled: root.ec-available;
-                    clicked => { root.refresh-ec-dump(); }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    AuroraButton {
+                        text: "Refresh Dump";
+                        enabled: root.ec-available;
+                        clicked => { root.refresh-ec-dump(); }
+                    }
                 }
             }
 
@@ -126,6 +132,7 @@ export component EcRegistersView inherits VerticalLayout {
 
     // Guarded Manual EC Read/Write (split into 2 responsive rows so 880px never clips!)
     Card {
+        vertical-stretch: 0;
         VerticalLayout {
             padding: 14px;
             spacing: 10px;
@@ -151,9 +158,10 @@ export component EcRegistersView inherits VerticalLayout {
             HorizontalLayout {
                 spacing: 8px;
                 alignment: start;
-                Text { text: "Register (hex): 0x"; color: #9ca3af; font-family: "Consolas"; font-size: 12px; vertical-alignment: center; }
+                Text { text: "Register (hex): 0x"; color: #9ca3af; font-family: "Consolas"; font-size: 12px; width: 132px; vertical-alignment: center; }
                 AuroraInput {
                     width: 68px;
+                    horizontal-stretch: 0;
                     enabled: root.ec-available;
                     text <=> root.input-reg-hex;
                     accepted(r) => { root.ec-read-hex(r); }
@@ -167,9 +175,10 @@ export component EcRegistersView inherits VerticalLayout {
             HorizontalLayout {
                 spacing: 8px;
                 alignment: start;
-                Text { text: "Write Value:    0x"; color: #9ca3af; font-family: "Consolas"; font-size: 12px; vertical-alignment: center; }
+                Text { text: "Write Value: 0x"; color: #9ca3af; font-family: "Consolas"; font-size: 12px; width: 132px; vertical-alignment: center; }
                 AuroraInput {
                     width: 68px;
+                    horizontal-stretch: 0;
                     enabled: root.ec-available;
                     text <=> root.input-val-hex;
                     accepted(v) => {
@@ -194,6 +203,7 @@ export component EcRegistersView inherits VerticalLayout {
 
     // EcTrace Ring Buffer Viewer
     Card {
+        vertical-stretch: 0;
         VerticalLayout {
             padding: 14px;
             spacing: 8px;

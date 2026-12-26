@@ -285,6 +285,7 @@ export component DialogOverlays inherits Rectangle {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         width: Math.min(520px, parent.width - 48px);
+        height: Math.min(self.preferred-height, parent.height - 48px);
 
         VerticalLayout {
             padding: 22px;
@@ -295,7 +296,7 @@ export component DialogOverlays inherits Rectangle {
                 HorizontalLayout {
                     spacing: 10px;
                     Image {
-                        source: @image-url("../../../Resources/Logo.png");
+                        source: @image-url("../../../Resources/Logo128.png");
                         width: 28px;
                         height: 28px;
                         image-fit: contain;
@@ -308,9 +309,13 @@ export component DialogOverlays inherits Rectangle {
                         vertical-alignment: center;
                     }
                 }
-                AuroraButton {
-                    text: "Close";
-                    clicked => { root.active-dialog = 0; }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    AuroraButton {
+                        text: "Close";
+                        clicked => { root.active-dialog = 0; }
+                    }
                 }
             }
 
@@ -358,6 +363,7 @@ export component DialogOverlays inherits Rectangle {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         width: Math.min(520px, parent.width - 48px);
+        height: Math.min(self.preferred-height, parent.height - 48px);
         border-color: #ea580c;
 
         VerticalLayout {
@@ -401,6 +407,7 @@ export component DialogOverlays inherits Rectangle {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         width: Math.min(460px, parent.width - 48px);
+        height: Math.min(self.preferred-height, parent.height - 48px);
         border-color: #4182c9;
 
         VerticalLayout {
@@ -443,6 +450,7 @@ export component DialogOverlays inherits Rectangle {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         width: Math.min(540px, parent.width - 48px);
+        height: Math.min(self.preferred-height, parent.height - 48px);
         border-color: #4182c9;
 
         VerticalLayout {
@@ -497,6 +505,7 @@ export component DialogOverlays inherits Rectangle {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         width: Math.min(480px, parent.width - 48px);
+        height: Math.min(self.preferred-height, parent.height - 48px);
         border-color: #ef4444;
 
         VerticalLayout {

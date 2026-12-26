@@ -58,6 +58,7 @@ export component DashboardView inherits VerticalLayout {
     callback run-autodetect();
     callback open-autocal-dialog();
     callback open-contribute-dialog();
+    callback toggle-show-all-sensors(bool);
 
     spacing: 11px;
 
@@ -198,10 +199,14 @@ export component DashboardView inherits VerticalLayout {
                         wrap: word-wrap;
                     }
                 }
-                if root.active-fan-program != "" || root.is-fan-max || root.is-fan-off || root.manual-override-active : ActionChip {
-                    text: "Return to Auto";
-                    active: true;
-                    clicked => { root.set-fan-mode("Default"); }
+                if root.active-fan-program != "" || root.is-fan-max || root.is-fan-off || root.manual-override-active : VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    ActionChip {
+                        text: "Return to Auto";
+                        active: true;
+                        clicked => { root.set-fan-mode("Default"); }
+                    }
                 }
             }
 
@@ -250,10 +255,28 @@ export component DashboardView inherits VerticalLayout {
                             font-size: 12px;
                         }
                     }
-                    ScrollView {
-                        height: 36px;
+                    if root.fan-program-names.length <= 4 : VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+                            for pname in root.fan-program-names : ActionChip {
+                                text: pname;
+                                active: root.active-fan-program == pname;
+                                clicked => { root.run-fan-program(pname); }
+                            }
+                            if root.active-fan-program != "" : ActionChip {
+                                text: "Stop";
+                                clicked => { root.stop-fan-program(); }
+                            }
+                        }
+                    }
+                    if root.fan-program-names.length > 4 : ScrollView {
+                        height: 30px;
                         min-width: 100px;
                         horizontal-stretch: 1;
+                        vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                         HorizontalLayout {
                             height: 28px;
                             spacing: 6px;
@@ -383,18 +406,28 @@ export component DashboardView inherits VerticalLayout {
                         wrap: word-wrap;
                     }
                 }
-                ActionChip {
-                    text: root.show-all-sensors ? "Show Primary (5)" : "Show All 9 Sensors";
-                    active: root.show-all-sensors;
-                    clicked => { root.show-all-sensors = !root.show-all-sensors; }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    ActionChip {
+                        text: root.show-all-sensors ? "Show Primary (5)" : "Show All 9 Sensors";
+                        active: root.show-all-sensors;
+                        clicked => {
+                            root.show-all-sensors = !root.show-all-sensors;
+                            root.toggle-show-all-sensors(root.show-all-sensors);
+                        }
+                    }
                 }
             }
 
-            // Primary 5 sensors (explicit indices -> exact 5 equal columns, zero squished boxes)
+            // Primary 5 sensors (equal 5-column grid)
             if root.sensors.length >= 5 : HorizontalLayout {
                 spacing: 8px;
                 for idx in [0, 1, 2, 3, 4] : Rectangle {
                     height: 60px;
+                    min-width: 0px;
+                    preferred-width: 60px;
+                    horizontal-stretch: 1;
                     background: root.sensors[idx].use-flag ? #171e34 : #0d111e;
                     border-radius: 6px;
                     border-width: 1px;
@@ -434,11 +467,14 @@ export component DashboardView inherits VerticalLayout {
                 }
             }
 
-            // Auxiliary 4 sensors (TNT2-TNT5), shown only when expanded
+            // Auxiliary 4 sensors (TNT2-TNT5), aligned 1:1 to columns 1-4 of the 5-column grid above
             if root.show-all-sensors && root.sensors.length >= 9 : HorizontalLayout {
                 spacing: 8px;
                 for idx in [5, 6, 7, 8] : Rectangle {
                     height: 60px;
+                    min-width: 0px;
+                    preferred-width: 60px;
+                    horizontal-stretch: 1;
                     background: root.sensors[idx].use-flag ? #171e34 : #0d111e;
                     border-radius: 6px;
                     border-width: 1px;
@@ -475,6 +511,13 @@ export component DashboardView inherits VerticalLayout {
                             horizontal-alignment: center;
                         }
                     }
+                }
+                Rectangle {
+                    height: 60px;
+                    min-width: 0px;
+                    preferred-width: 60px;
+                    horizontal-stretch: 1;
+                    background: Colors.transparent;
                 }
             }
         }

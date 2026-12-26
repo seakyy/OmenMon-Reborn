@@ -190,6 +190,26 @@ impl Platform {
         self.preset.is_transcend_14() || is_transcend_14(&self.product_id)
     }
 
+    /// Returns `true` if either fan RPM source mirrors BIOS fan levels (`BiosLevelMirror`, e.g. `8C9C`/`8BAC`).
+    pub fn uses_bios_level_mirror(&self) -> bool {
+        self.fan_rpm_sources
+            .iter()
+            .any(|s| s.encoding == RpmEncoding::BiosLevelMirror)
+    }
+
+    /// Synchronizes mutable runtime fan-level control flags (`FanLevelUseEc`, `FanLevelNeedManual`)
+    /// from an updated `AppConfig`.
+    pub fn sync_config_flags(&mut self, cfg: &AppConfig) {
+        self.fan_level_use_ec = cfg.fan_level_use_ec;
+        self.fan_level_need_manual = cfg.fan_level_need_manual;
+    }
+
+    /// Explicitly updates runtime fan-level control flags (`FanLevelUseEc`, `FanLevelNeedManual`).
+    pub fn set_fan_level_flags(&mut self, fan_level_use_ec: bool, fan_level_need_manual: bool) {
+        self.fan_level_use_ec = fan_level_use_ec;
+        self.fan_level_need_manual = fan_level_need_manual;
+    }
+
     pub fn has_observed_gpu_temperature(&self) -> bool {
         self.gpu_temp_observed
     }
@@ -335,6 +355,25 @@ impl Platform {
     }
 
     pub fn get_fan_speeds(&self) -> (u16, u16) {
+        // On BiosLevelMirror boards (8C9C/8BAC), read BIOS fan levels ONCE for both fans
+        // instead of issuing two separate WMI BIOS calls per telemetry tick.
+        if self.fan_rpm_sources[0].encoding == RpmEncoding::BiosLevelMirror
+            && self.fan_rpm_sources[1].encoding == RpmEncoding::BiosLevelMirror
+        {
+            return self
+                .bios
+                .as_ref()
+                .and_then(|b| b.get_fan_level().ok())
+                .map(|(l0, l1)| {
+                    let r0 = (l0 as u16).saturating_mul(self.fan_rpm_sources[0].effective_multiplier());
+                    let r1 = (l1 as u16).saturating_mul(self.fan_rpm_sources[1].effective_multiplier());
+                    (
+                        if r0 <= self.max_believable_rpm { r0 } else { 0 },
+                        if r1 <= self.max_believable_rpm { r1 } else { 0 },
+                    )
+                })
+                .unwrap_or((0, 0));
+        }
         (
             self.read_fan_rpm(0).unwrap_or(0),
             self.read_fan_rpm(1).unwrap_or(0),
@@ -369,19 +408,35 @@ impl Platform {
         Ok(())
     }
 
+    /// Reads fan levels directly from EC `fan_level_reg0`/`fan_level_reg1` in a single
+    /// batched `Global\Access_EC` lock acquisition (zero WMI BIOS overhead).
+    pub fn get_fan_levels_ec(&self) -> Option<(u8, u8)> {
+        let ec = self.ec.as_ref()?;
+        let regs = [self.preset.fan_level_reg0, self.preset.fan_level_reg1];
+        let mut vals = [0u8; 2];
+        ec.read_registers(&regs, &mut vals).ok()?;
+        Some((vals[0], vals[1]))
+    }
+
+    /// Reads current fan levels `(fan0, fan1)`.
+    ///
+    /// Prefers fast single-lock EC register reads (`fan_level_reg0/1`) over expensive WMI BIOS
+    /// calls whenever EC is available (except `BiosLevelMirror` boards). Falls back to BIOS
+    /// `get_fan_level()` when EC is absent, on `BiosLevelMirror` boards, or when EC reports
+    /// `(0, 0)` while BIOS is authoritative (`!fan_level_use_ec`).
     pub fn get_fan_levels(&self) -> (u8, u8) {
+        if !self.uses_bios_level_mirror()
+            && let Some((l0, l1)) = self.get_fan_levels_ec()
+            && (self.fan_level_use_ec || l0 != 0 || l1 != 0 || self.bios.is_none())
+        {
+            return (l0, l1);
+        }
         if let Some(ref bios) = self.bios
             && let Ok(levels) = bios.get_fan_level()
         {
             return levels;
         }
-        if let Some(ref ec) = self.ec {
-            let l0 = ec.read_byte(self.preset.fan_level_reg0).unwrap_or(0);
-            let l1 = ec.read_byte(self.preset.fan_level_reg1).unwrap_or(0);
-            (l0, l1)
-        } else {
-            (0, 0)
-        }
+        self.get_fan_levels_ec().unwrap_or((0, 0))
     }
 
     pub fn set_fan_levels(&self, fan0: u8, fan1: u8) -> Result<()> {
@@ -474,10 +529,10 @@ impl Platform {
         {
             if off {
                 bios.set_fan_level(0, 0)?;
-            } else if self.ec.is_none() {
-                // BIOS-only fallback: restore automatic fan speed when no EC is present.
+            } else {
+                // Always restore automatic BIOS fan target when exiting Fan Off so fans
+                // never remain pinned at (0, 0) on BIOS+EC hosts until XFCD expires.
                 bios.set_fan_level(u8::MAX, u8::MAX)?;
-                return Ok(());
             }
             if let Some(ref ec) = self.ec {
                 let val = if off { 0x02 } else { 0x00 };
@@ -490,6 +545,12 @@ impl Platform {
         })?;
         let val = if off { 0x02 } else { 0x00 };
         ec.write_byte(self.preset.switch_reg, val)?;
+        if !off
+            && let Some(ref bios) = self.bios
+        {
+            // Best-effort BIOS auto restore even if FanLevelUseEc was toggled on after Fan Off.
+            let _ = bios.set_fan_level(u8::MAX, u8::MAX);
+        }
         Ok(())
     }
 
@@ -1032,6 +1093,11 @@ mod tests {
         assert!(plat.get_fan_off().unwrap());
         plat.set_fan_off(false).unwrap();
         assert!(!plat.get_fan_off().unwrap());
+        assert_eq!(
+            *bios.fan_levels.lock().unwrap(),
+            (u8::MAX, u8::MAX),
+            "set_fan_off(false) MUST restore BIOS fan levels to (255, 255) on BIOS+EC hosts"
+        );
 
         // BIOS-only host (ec = None): both set_fan_off(true) and set_fan_off(false) succeed cleanly.
         let bios_only = MockBios::new("8BCD", 55, (20, 20));
@@ -1150,5 +1216,52 @@ mod tests {
         assert_eq!(plat_le.read_fan_rpm(0), None);
         assert_eq!(plat_le.read_fan_rpm(1), Some(5400));
         assert_eq!(plat_le.get_fan_speeds(), (0, 5400));
+    }
+
+    #[test]
+    fn test_get_fan_levels_prefers_ec_over_bios_and_sync_config_flags() {
+        let mut regs = [0u8; 256];
+        // 8BCD uses FanLevelReg0=52 (0x34), FanLevelReg1=53 (0x35)
+        regs[0x34] = 29;
+        regs[0x35] = 33;
+        let ec = MockEc::new(regs);
+        let bios = MockBios::new("8BCD", 55, (11, 12));
+
+        let mut plat = Platform::from_config_and_interfaces(
+            "8BCD",
+            &AppConfig::default(),
+            Some(bios.clone()),
+            Some(ec.clone()),
+            None,
+        );
+
+        // Non-BiosLevelMirror board with non-zero EC fan level registers returns EC levels directly
+        assert!(!plat.uses_bios_level_mirror());
+        assert_eq!(plat.get_fan_levels_ec(), Some((29, 33)));
+        assert_eq!(plat.get_fan_levels(), (29, 33));
+
+        // BiosLevelMirror board (8BAC) still reads BIOS levels directly
+        let plat_blm = Platform::from_config_and_interfaces(
+            "8BAC",
+            &AppConfig::default(),
+            Some(MockBios::new("8BAC", 55, (41, 44))),
+            Some(ec),
+            None,
+        );
+        assert!(plat_blm.uses_bios_level_mirror());
+        assert_eq!(plat_blm.get_fan_levels(), (41, 44));
+
+        // sync_config_flags & set_fan_level_flags update runtime flags cleanly
+        let updated_cfg = AppConfig {
+            fan_level_use_ec: true,
+            fan_level_need_manual: true,
+            ..Default::default()
+        };
+        plat.sync_config_flags(&updated_cfg);
+        assert!(plat.fan_level_use_ec);
+        assert!(plat.fan_level_need_manual);
+        plat.set_fan_level_flags(false, false);
+        assert!(!plat.fan_level_use_ec);
+        assert!(!plat.fan_level_need_manual);
     }
 }

@@ -13,6 +13,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Minimum allowed live GUI/telemetry monitor polling interval in milliseconds.
+pub const MIN_UPDATE_MONITOR_INTERVAL_MS: u32 = 100;
+
+/// Maximum allowed live GUI/telemetry monitor polling interval in milliseconds.
+pub const MAX_UPDATE_MONITOR_INTERVAL_MS: u32 = 5_000;
+
+/// Default live GUI/telemetry monitor polling interval in milliseconds (4 Hz).
+pub const DEFAULT_UPDATE_MONITOR_INTERVAL_MS: u32 = 250;
+
 /// Atomically writes `content` to `path` by writing to a unique sibling temporary file
 /// (`create_new(true)`), syncing to disk, and replacing `path` via `std::fs::rename`.
 ///
@@ -453,7 +462,9 @@ pub struct AppConfig {
 
     pub update_icon_interval: u16,
     pub update_monitor_interval: u16,
+    pub update_monitor_interval_ms: u32,
     pub update_program_interval: u16,
+    pub advanced_mode: bool,
 
     pub color_presets: BTreeMap<String, String>,
     pub fan_programs: BTreeMap<String, FanProgramConfig>,
@@ -567,7 +578,9 @@ impl AppConfig {
 
             update_icon_interval: 3,
             update_monitor_interval: 3,
+            update_monitor_interval_ms: DEFAULT_UPDATE_MONITOR_INTERVAL_MS,
             update_program_interval: 15,
+            advanced_mode: false,
 
             color_presets,
             fan_programs: BTreeMap::new(),
@@ -596,6 +609,9 @@ impl AppConfig {
         self.fan_level_min = self.fan_level_min.min(self.fan_level_max);
         self.update_icon_interval = self.update_icon_interval.max(1);
         self.update_monitor_interval = self.update_monitor_interval.max(1);
+        self.update_monitor_interval_ms = self
+            .update_monitor_interval_ms
+            .clamp(MIN_UPDATE_MONITOR_INTERVAL_MS, MAX_UPDATE_MONITOR_INTERVAL_MS);
         self.update_program_interval = self.update_program_interval.max(1);
 
         // Nonsensical thermal panic thresholds force disable
@@ -1280,5 +1296,67 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "first");
         atomic_write_file(&target, b"second").unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "second");
+    }
+
+    #[test]
+    fn test_update_monitor_interval_ms_and_advanced_mode_roundtrip_and_compat() {
+        // 1. Default shipped OmenMon.xml has 250 ms, advanced_mode = false, and Power GPU max <= 55.
+        let def = AppConfig::default();
+        assert_eq!(def.update_monitor_interval_ms, 250);
+        assert!(!def.advanced_mode);
+        let power = def.fan_programs.get("Power").expect("Power fan program");
+        assert!(
+            power.levels.iter().all(|l| l.cpu_level <= 55 && l.gpu_level <= 55),
+            "shipped Power curve must stay within 0..=55 ceiling"
+        );
+
+        // 2. Round-trip serialization preserves both new fields.
+        let mut custom = AppConfig {
+            update_monitor_interval_ms: 150,
+            advanced_mode: true,
+            ..Default::default()
+        };
+        custom.sanitize_bounds();
+        let xml = custom.to_xml_string().unwrap();
+        assert!(xml.contains("<UpdateMonitorIntervalMs>150</UpdateMonitorIntervalMs>"));
+        assert!(xml.contains("<AdvancedMode>true</AdvancedMode>"));
+        let parsed = AppConfig::from_xml_str(&xml).unwrap();
+        assert_eq!(parsed.update_monitor_interval_ms, 150);
+        assert!(parsed.advanced_mode);
+
+        // 3. Backward compatibility: legacy XML with ONLY <UpdateMonitorInterval> derives ms = secs * 1000.
+        let legacy_xml = r#"<?xml version="1.0"?>
+<OmenMon><Config>
+  <UpdateMonitorInterval>2</UpdateMonitorInterval>
+</Config></OmenMon>"#;
+        let legacy = AppConfig::from_xml_str(legacy_xml).unwrap();
+        assert_eq!(legacy.update_monitor_interval, 2);
+        assert_eq!(legacy.update_monitor_interval_ms, 2000);
+        assert!(!legacy.advanced_mode);
+
+        // 4. Backward compatibility: large legacy seconds clamp to MAX_UPDATE_MONITOR_INTERVAL_MS (5000).
+        let legacy_large_xml = r#"<?xml version="1.0"?>
+<OmenMon><Config>
+  <UpdateMonitorInterval>12</UpdateMonitorInterval>
+</Config></OmenMon>"#;
+        let legacy_large = AppConfig::from_xml_str(legacy_large_xml).unwrap();
+        assert_eq!(legacy_large.update_monitor_interval, 12);
+        assert_eq!(legacy_large.update_monitor_interval_ms, 5000);
+
+        // 5. Explicit <UpdateMonitorIntervalMs> clamps into 100..=5000 and takes precedence over seconds.
+        let clamp_low_xml = r#"<?xml version="1.0"?>
+<OmenMon><Config>
+  <UpdateMonitorInterval>3</UpdateMonitorInterval>
+  <UpdateMonitorIntervalMs>10</UpdateMonitorIntervalMs>
+</Config></OmenMon>"#;
+        let clamp_low = AppConfig::from_xml_str(clamp_low_xml).unwrap();
+        assert_eq!(clamp_low.update_monitor_interval_ms, 100);
+
+        let clamp_high_xml = r#"<?xml version="1.0"?>
+<OmenMon><Config>
+  <UpdateMonitorIntervalMs>99999</UpdateMonitorIntervalMs>
+</Config></OmenMon>"#;
+        let clamp_high = AppConfig::from_xml_str(clamp_high_xml).unwrap();
+        assert_eq!(clamp_high.update_monitor_interval_ms, 5000);
     }
 }
