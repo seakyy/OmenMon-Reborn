@@ -12,6 +12,12 @@ pub const FULL_MANUAL_MD: &str = include_str!("../../../docs/MANUAL.md");
 
 static PARSED_PAGES: OnceLock<Vec<ManPage>> = OnceLock::new();
 
+/// Normalizes Windows CRLF (`\r\n`) line endings to LF (`\n`) so embedded manual
+/// comparisons stay identical across Linux and Windows (`core.autocrlf=true`) checkouts.
+pub fn normalize_line_endings(text: &str) -> String {
+    text.replace("\r\n", "\n")
+}
+
 /// Structured content block within a parsed manual page (for CLI and Slint GUI rendering).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -408,9 +414,7 @@ fn build_man_page(meta: MarkerMeta, lines: &[&str]) -> ManPage {
             flush_para(&mut para_buf, &mut blocks);
             let full = h1.trim();
             if header.is_empty() {
-                if let Some((lhs, rhs)) = full
-                    .split_once(" — ")
-                    .or_else(|| full.split_once(" - "))
+                if let Some((lhs, rhs)) = full.split_once(" — ").or_else(|| full.split_once(" - "))
                 {
                     header = lhs.trim().to_string();
                     title = rhs.trim().to_string();
@@ -530,12 +534,10 @@ fn extract_man_section(header: &str) -> Option<String> {
 }
 
 fn is_markdown_table_divider(row: &str) -> bool {
-    row.trim_matches('|')
-        .split('|')
-        .all(|cell| {
-            let c = cell.trim();
-            !c.is_empty() && c.chars().all(|ch| ch == '-' || ch == ':')
-        })
+    row.trim_matches('|').split('|').all(|cell| {
+        let c = cell.trim();
+        !c.is_empty() && c.chars().all(|ch| ch == '-' || ch == ':')
+    })
 }
 
 fn is_markdown_table_header(cells: &[&str]) -> bool {
@@ -600,9 +602,7 @@ fn levenshtein_distance(a: &str, b: &str) -> usize {
         curr[0] = i + 1;
         for (j, &cb) in b_chars.iter().enumerate() {
             let cost = usize::from(ca != cb);
-            curr[j + 1] = (prev[j + 1] + 1)
-                .min(curr[j] + 1)
-                .min(prev[j] + cost);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
         }
         std::mem::swap(&mut prev, &mut curr);
     }
@@ -729,5 +729,37 @@ mod tests {
         assert!(!decoded.examples.is_empty());
         assert!(!decoded.markdown.is_empty());
         assert_eq!(decoded, *fan_page);
+    }
+
+    #[test]
+    fn test_parse_manual_crlf_matches_lf_and_normalized_canonical_markdown() {
+        let lf_md = normalize_line_endings(FULL_MANUAL_MD);
+        let crlf_md = lf_md.replace('\n', "\r\n");
+        assert!(
+            crlf_md.contains("\r\n"),
+            "CRLF fixture must contain Windows line endings"
+        );
+
+        let lf_pages = parse_manual(&lf_md);
+        let crlf_pages = parse_manual(&crlf_md);
+        assert_eq!(crlf_pages.len(), 18);
+        assert_eq!(
+            crlf_pages, lf_pages,
+            "CRLF and LF checkouts must parse to identical ManPage structs"
+        );
+
+        let normalized_crlf = normalize_line_endings(&crlf_md);
+        for page in &crlf_pages {
+            assert!(
+                !page.markdown.contains('\r'),
+                "Parsed markdown for topic '{}' must use LF line endings",
+                page.topic
+            );
+            assert!(
+                normalized_crlf.contains(page.markdown.as_str()),
+                "Topic '{}' raw markdown must match normalized canonical docs/MANUAL.md",
+                page.topic
+            );
+        }
     }
 }
