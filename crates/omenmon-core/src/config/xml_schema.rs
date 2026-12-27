@@ -5,8 +5,9 @@ use crate::config::{
 use crate::error::{ConfigError, Result};
 use crate::hw::bios_types::{FanMode, GpuPowerLevel};
 use crate::hw::preset::{PlatformPreset, RpmEncoding, TempPolicy};
-use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
-use quick_xml::{Reader, Writer};
+use quick_xml::escape::resolve_xml_entity;
+use quick_xml::events::{BytesDecl, BytesEnd, BytesRef, BytesStart, BytesText, Event};
+use quick_xml::{Reader, Writer, XmlVersion};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Cursor;
 
@@ -220,12 +221,30 @@ fn read_attr(tag: &BytesStart<'_>, name: &str) -> Result<Option<String>> {
         let attr = attr.map_err(|e| ConfigError::Parse(format!("Invalid XML attribute: {}", e)))?;
         if attr.key.as_ref() == name.as_bytes() {
             let val = attr
-                .unescape_value()
+                .normalized_value(XmlVersion::Implicit1_0)
                 .map_err(|e| ConfigError::Parse(format!("Invalid XML attribute value: {}", e)))?;
             return Ok(Some(val.into_owned()));
         }
     }
     Ok(None)
+}
+
+fn append_general_ref(buf: &mut String, e: &BytesRef<'_>) -> Result<()> {
+    if let Some(ch) = e
+        .resolve_char_ref()
+        .map_err(|err| ConfigError::Parse(format!("Invalid XML character reference: {}", err)))?
+    {
+        buf.push(ch);
+        return Ok(());
+    }
+    let name = e
+        .xml10_content()
+        .map_err(|err| ConfigError::Parse(format!("Invalid XML entity reference: {}", err)))?;
+    let resolved = resolve_xml_entity(&name).ok_or_else(|| {
+        ConfigError::Parse(format!("Unrecognized XML entity reference '&{};'", name))
+    })?;
+    buf.push_str(resolved);
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -251,7 +270,6 @@ enum ParseContext {
 
 pub fn parse_omenmon_xml(xml: &str) -> Result<AppConfig> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
 
     let mut cfg = AppConfig::code_defaults();
     let mut stack: Vec<ParseContext> = vec![ParseContext::Root];
@@ -402,9 +420,12 @@ pub fn parse_omenmon_xml(xml: &str) -> Result<AppConfig> {
             }
             Ok(Event::Text(e)) => {
                 let txt = e
-                    .unescape()
+                    .xml10_content()
                     .map_err(|err| ConfigError::Parse(format!("Invalid XML text: {}", err)))?;
                 text_buf.push_str(&txt);
+            }
+            Ok(Event::GeneralRef(e)) => {
+                append_general_ref(&mut text_buf, &e)?;
             }
             Ok(Event::CData(e)) => {
                 let txt = String::from_utf8_lossy(e.as_ref());
@@ -1036,7 +1057,6 @@ fn apply_custom_preset_field(cp: &mut CustomPresetConfig, tag: &str, val: &str) 
 
 pub fn parse_models_quick_xml(xml: &str) -> Result<HashMap<String, PlatformPreset>> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
 
     let mut models = HashMap::new();
     let mut seen_upper = std::collections::HashSet::new();
@@ -1103,9 +1123,12 @@ pub fn parse_models_quick_xml(xml: &str) -> Result<HashMap<String, PlatformPrese
             }
             Ok(Event::Text(e)) => {
                 let txt = e
-                    .unescape()
+                    .xml10_content()
                     .map_err(|err| ConfigError::Parse(format!("Invalid XML text: {}", err)))?;
                 text_buf.push_str(&txt);
+            }
+            Ok(Event::GeneralRef(e)) => {
+                append_general_ref(&mut text_buf, &e)?;
             }
             Ok(Event::CData(e)) => {
                 text_buf.push_str(&String::from_utf8_lossy(e.as_ref()));
@@ -1685,7 +1708,6 @@ pub fn serialize_fan_profile_xml(prog: &FanProgramConfig) -> Result<String> {
 
 pub fn parse_fan_profile_xml(xml: &str) -> Result<FanProgramConfig> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
 
     let mut open_tags: Vec<String> = Vec::new();
     let mut saw_root = false;
@@ -1747,9 +1769,15 @@ pub fn parse_fan_profile_xml(xml: &str) -> Result<FanProgramConfig> {
             }
             Ok(Event::Text(e)) => {
                 let txt = e
-                    .unescape()
+                    .xml10_content()
                     .map_err(|err| ConfigError::Parse(format!("Invalid XML text: {}", err)))?;
                 text_buf.push_str(&txt);
+            }
+            Ok(Event::GeneralRef(e)) => {
+                append_general_ref(&mut text_buf, &e)?;
+            }
+            Ok(Event::CData(e)) => {
+                text_buf.push_str(&String::from_utf8_lossy(e.as_ref()));
             }
             Ok(Event::End(e)) => {
                 let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
@@ -1939,5 +1967,74 @@ mod tests {
                 name
             );
         }
+    }
+
+    #[test]
+    fn test_quick_xml_041_entities_spaces_char_refs_and_xxe_safety() {
+        // Verify Event::GeneralRef + Attribute::normalized_value preserve interior spaces
+        // around predefined XML entities and decode numeric character references cleanly.
+        let mut cfg = AppConfig::default();
+        cfg.key_custom_action.exec_cmd = r#"C:\Program Files\Omen & Mon\app "v2".exe"#.to_string();
+        cfg.key_custom_action.exec_args = "--mode <fast> & 'safe'".to_string();
+        cfg.messages.insert(
+            "Key & \"Attr\"".to_string(),
+            "CPU & GPU < 90'C > \"ok\"".to_string(),
+        );
+
+        let serialized = serialize_omenmon_xml(&cfg).expect("serialize XML with special chars");
+        assert!(serialized.contains("Omen &amp; Mon"));
+        assert!(serialized.contains("&lt;fast&gt; &amp; &apos;safe&apos;"));
+
+        let reparsed = parse_omenmon_xml(&serialized).expect("reparse XML with special chars");
+        assert_eq!(
+            reparsed.key_custom_action.exec_cmd,
+            cfg.key_custom_action.exec_cmd
+        );
+        assert_eq!(
+            reparsed.key_custom_action.exec_args,
+            cfg.key_custom_action.exec_args
+        );
+        assert_eq!(
+            reparsed.messages.get("Key & \"Attr\""),
+            Some(&"CPU & GPU < 90'C > \"ok\"".to_string())
+        );
+
+        // Numeric character references in text and attributes
+        let char_ref_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<OmenMon>
+  <Config>
+    <KeyCustomAction>
+      <ExecCmd>  &#65; &amp; &#x42;  </ExecCmd>
+    </KeyCustomAction>
+  </Config>
+  <Messages>
+    <String Key="&#65;&amp;&#x42;">  &lt;A &amp; B&gt;  </String>
+  </Messages>
+</OmenMon>"#;
+        let parsed_refs = parse_omenmon_xml(char_ref_xml).expect("parse numeric char refs");
+        assert_eq!(parsed_refs.key_custom_action.exec_cmd, "A & B");
+        assert_eq!(
+            parsed_refs.messages.get("A&B"),
+            Some(&"<A & B>".to_string())
+        );
+
+        // Unrecognized entities (even without DOCTYPE) and NUL char refs must be rejected
+        let unknown_entity_cfg = r#"<?xml version="1.0"?><OmenMon><Config><FanProgramDefault>&xxe;</FanProgramDefault></Config></OmenMon>"#;
+        assert!(parse_omenmon_xml(unknown_entity_cfg).is_err());
+
+        let nul_char_ref = r#"<?xml version="1.0"?><OmenMon><Config><FanProgramDefault>&#0;</FanProgramDefault></Config></OmenMon>"#;
+        assert!(parse_omenmon_xml(nul_char_ref).is_err());
+
+        let unknown_entity_profile = r#"<?xml version="1.0"?><OmenMonFanProfile><Program Name="P"><FanMode>&xxe;</FanMode><Level Temperature="50"><Cpu>20</Cpu><Gpu>20</Gpu></Level></Program></OmenMonFanProfile>"#;
+        assert!(parse_fan_profile_xml(unknown_entity_profile).is_err());
+
+        let unknown_entity_autocal =
+            r#"<?xml version="1.0"?><AutoCalibration ProductId="8BCD">&xxe;</AutoCalibration>"#;
+        assert!(crate::hw::autocal::parse_autocal_xml(unknown_entity_autocal).is_err());
+
+        // Task Scheduler XML enabled parser handles char refs safely
+        assert!(!crate::os::task_scheduler::parse_task_enabled_from_xml(
+            "<Task><Settings><Enabled>&#102;alse</Enabled></Settings></Task>"
+        ));
     }
 }
