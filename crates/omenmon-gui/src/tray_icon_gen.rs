@@ -43,7 +43,7 @@ pub fn format_badge_text(temp_c: u8, use_fahrenheit: bool) -> String {
     } else if use_fahrenheit {
         format!("{}", celsius_to_fahrenheit(temp_c))
     } else {
-        format!("{}", temp_c.min(99))
+        format!("{}", temp_c)
     }
 }
 
@@ -267,6 +267,7 @@ mod tests {
         for (temp, use_f, bg) in [
             (48u8, false, false),
             (72u8, false, true),
+            (105u8, false, true),
             (88u8, true, true),
             (0u8, false, false),
         ] {
@@ -301,6 +302,7 @@ mod tests {
         assert_eq!(celsius_to_fahrenheit(100), 212);
         assert_eq!(format_badge_text(0, false), "--");
         assert_eq!(format_badge_text(65, false), "65");
+        assert_eq!(format_badge_text(105, false), "105");
         assert_eq!(format_badge_text(50, true), "122");
     }
 }

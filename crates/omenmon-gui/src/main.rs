@@ -2,7 +2,7 @@
 
 use omenmon_core::config::{AppConfig, FanProgramConfig, FanProgramLevelConfig};
 use omenmon_core::hw::battery_care::{BatteryCareLimit, ADAPTIVE_BATTERY_EXTENDER_SETTING_NAME};
-use omenmon_core::hw::bios_types::{FanMode, GpuPowerLevel, RgbColor};
+use omenmon_core::hw::bios_types::{AdapterStatus, FanMode, GpuPowerLevel, RgbColor, Throttling};
 use omenmon_core::hw::ec_trace::EcTraceOp;
 use omenmon_core::hw::traits::TaskKind;
 use omenmon_core::os::display::is_process_elevated;
@@ -21,12 +21,13 @@ use omenmon_gui::tray_icon_gen::celsius_to_fahrenheit;
 #[cfg(not(debug_assertions))]
 use omenmon_gui::win32_ui::{default_gui_log_path, RotatingLogWriter};
 use omenmon_gui::win32_ui::{
-    apply_dark_titlebar, find_current_thread_main_hwnd, is_valid_hwnd, pick_open_file,
-    pick_save_file, trim_working_set, TrayBalloonNotifier,
+    apply_dark_titlebar, find_current_thread_main_hwnd, get_window_rect, is_valid_hwnd,
+    is_window_minimized, pick_open_file, pick_save_file, restore_window_rect, trim_working_set,
+    TrayBalloonNotifier,
 };
 use slint::{CloseRequestResponse, Color, ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -54,17 +55,21 @@ thread_local! {
     static BALLOON_NOTIFIER: RefCell<Option<TrayBalloonNotifier>> = const { RefCell::new(None) };
     static LAST_SNAPSHOT: RefCell<MonitorSnapshot> = RefCell::new(MonitorSnapshot::default());
     static WINDOW_VISIBLE: RefCell<bool> = const { RefCell::new(false) };
+    static LAST_MINIMIZED_STATE: RefCell<bool> = const { RefCell::new(false) };
+    static LAST_WINDOW_RECT: RefCell<Option<(i32, i32, i32, i32)>> = const { RefCell::new(None) };
     static CACHED_HWND: RefCell<Option<HWND>> = const { RefCell::new(None) };
     static DARK_TITLEBAR_APPLIED: RefCell<bool> = const { RefCell::new(false) };
     static LAST_STAY_ON_TOP: RefCell<bool> = const { RefCell::new(false) };
     static LAST_SETTINGS_SYNC_SEQ: RefCell<u64> = const { RefCell::new(0) };
     static LAST_EC_DUMP_SEQ: RefCell<u64> = const { RefCell::new(0) };
+    static LAST_HISTORY_SEQ: RefCell<u64> = const { RefCell::new(0) };
+    static LAST_RGB_SYNC_SEQ: RefCell<u64> = const { RefCell::new(0) };
     static UNKNOWN_MODEL_PROMPTED: RefCell<bool> = const { RefCell::new(false) };
     static LAST_NOTIFICATION_SEQ: RefCell<u64> = const { RefCell::new(0) };
     static LAST_UI_ACTION_SEQ: RefCell<u64> = const { RefCell::new(0) };
     static LAST_HEX_SYNCED: RefCell<String> = const { RefCell::new(String::new()) };
     static TOAST_GEN: RefCell<u64> = const { RefCell::new(0) };
-    static PENDING_MANUAL_FAN: RefCell<Option<(u8, Instant)>> = const { RefCell::new(None) };
+    static PENDING_MANUAL_FAN: RefCell<Option<((u8, u8), Instant)>> = const { RefCell::new(None) };
     static PENDING_BRIGHTNESS: RefCell<Option<(u8, Instant)>> = const { RefCell::new(None) };
     static PENDING_ANIM_SPEED: RefCell<Option<(u8, Instant)>> = const { RefCell::new(None) };
     static PENDING_RGB: RefCell<Option<Instant>> = const { RefCell::new(None) };
@@ -492,8 +497,21 @@ fn notify_visibility(tx: &Sender<ActorCommand>, visible: bool, active_tab: i32) 
     });
 }
 
+fn save_current_window_rect() {
+    if let Some(hwnd) = cached_main_hwnd()
+        && let Some(rect) = get_window_rect(hwnd)
+    {
+        LAST_WINDOW_RECT.with(|cell| *cell.borrow_mut() = Some(rect));
+    }
+}
+
+fn clear_pending_manual_fan() {
+    PENDING_MANUAL_FAN.with(|p| *p.borrow_mut() = None);
+}
+
 fn on_window_hidden(tx: &Sender<ActorCommand>, active_tab: i32) {
     WINDOW_VISIBLE.with(|v| *v.borrow_mut() = false);
+    LAST_MINIMIZED_STATE.with(|m| *m.borrow_mut() = false);
     // With SLINT_DESTROY_WINDOW_ON_HIDE=1, hiding destroys the native Win32 HWND and frees
     // the softbuffer DIB framebuffer (~4.7 MB). Invalidate cached HWND & style flags so dark
     // titlebar and stay-on-top reapply cleanly on the freshly created HWND on next show().
@@ -512,10 +530,14 @@ fn on_window_hidden(tx: &Sender<ActorCommand>, active_tab: i32) {
 fn show_main_window(window: &MainWindow, tx: &Sender<ActorCommand>) {
     let _ = window.show();
     WINDOW_VISIBLE.with(|v| *v.borrow_mut() = true);
+    LAST_MINIMIZED_STATE.with(|m| *m.borrow_mut() = false);
     ensure_dark_titlebar();
     let stay_on_top = LAST_SNAPSHOT.with(|s| s.borrow().config.gui_stay_on_top);
     apply_stay_on_top(stay_on_top);
     if let Some(hwnd) = cached_main_hwnd() {
+        if let Some(rect) = LAST_WINDOW_RECT.with(|cell| *cell.borrow()) {
+            restore_window_rect(hwnd, rect);
+        }
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOW);
             if IsIconic(hwnd).as_bool() {
@@ -528,6 +550,7 @@ fn show_main_window(window: &MainWindow, tx: &Sender<ActorCommand>) {
 }
 
 fn hide_main_window(window: &MainWindow, tx: &Sender<ActorCommand>) {
+    save_current_window_rect();
     let _ = window.hide();
     on_window_hidden(tx, window.get_active_tab());
 }
@@ -602,10 +625,12 @@ fn show_toast_and_balloon(
         }
     });
 
-    // Only raise a transient OS tray balloon when the main GUI window is hidden to tray,
-    // and auto-remove the helper icon once the toast duration expires (zero ghost icon leak).
+    // Only raise a transient OS tray balloon when the main GUI window is hidden to tray
+    // (or minimized to taskbar), and auto-remove the helper icon once the toast duration
+    // expires (zero ghost icon leak).
     let visible = WINDOW_VISIBLE.with(|v| *v.borrow());
-    if !visible && tip_duration_ms > 0 {
+    let minimized = LAST_MINIMIZED_STATE.with(|m| *m.borrow());
+    if (!visible || minimized) && tip_duration_ms > 0 {
         let balloon_gen = BALLOON_NOTIFIER.with(|cell| {
             let mut guard = cell.borrow_mut();
             if guard.is_none() {
@@ -785,6 +810,149 @@ fn format_temp_value(temp_c: u8, use_f: bool) -> String {
     }
 }
 
+fn fahrenheit_to_celsius(temp_f: i32) -> u8 {
+    (((temp_f as f32) - 32.0) * 5.0 / 9.0)
+        .round()
+        .clamp(0.0, 255.0) as u8
+}
+
+fn celsius_delta_to_fahrenheit(delta_c: u8) -> u8 {
+    ((delta_c as f32) * 9.0 / 5.0).round().clamp(1.0, 255.0) as u8
+}
+
+fn fahrenheit_delta_to_celsius(delta_f: u16) -> u8 {
+    ((delta_f as f32) * 5.0 / 9.0).round().clamp(1.0, 255.0) as u8
+}
+
+fn compute_fan_rpm_scale(snap: &MonitorSnapshot) -> u16 {
+    // Each HP fan level step corresponds to ~100 RPM (e.g. ceiling 55 -> 5500 RPM,
+    // user-configured ceiling 45 -> 4500 RPM). Floor at 3000 RPM so low idle readings
+    // never exaggerate bars if a profile configures a very small level ceiling.
+    let nominal_rpm = u16::from(snap.fan_writable_ceiling)
+        .saturating_mul(100)
+        .max(3000);
+    let history_peak = snap
+        .cpu_rpm_history
+        .iter()
+        .chain(snap.gpu_rpm_history.iter())
+        .copied()
+        .max()
+        .unwrap_or(0);
+    let observed_peak = snap.cpu_rpm.max(snap.gpu_rpm).max(history_peak);
+    if observed_peak > nominal_rpm {
+        observed_peak
+            .saturating_add(499)
+            .saturating_div(500)
+            .saturating_mul(500)
+            .max(observed_peak)
+            .max(1)
+    } else {
+        nominal_rpm.max(1)
+    }
+}
+
+fn default_app_data_dir() -> PathBuf {
+    AppConfig::default_xml_path()
+        .and_then(|p| p.parent().map(PathBuf::from))
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(PathBuf::from))
+        })
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn resolve_relative_ui_path(current: &str, base_dir: &Path, fallback_name: &str) -> PathBuf {
+    let trimmed = current.trim();
+    if trimmed.is_empty() {
+        return base_dir.join(fallback_name);
+    }
+    let path = PathBuf::from(trimmed);
+    if path.is_absolute() {
+        path
+    } else {
+        base_dir.join(path)
+    }
+}
+
+fn normalize_user_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    let path = PathBuf::from(trimmed);
+    if !trimmed.is_empty() && path.is_relative() {
+        default_app_data_dir().join(path)
+    } else {
+        path
+    }
+}
+
+fn init_default_ui_paths(w: &MainWindow, base_dir: &Path) {
+    let profile_path = resolve_relative_ui_path(
+        w.get_profile_xml_path().as_str(),
+        base_dir,
+        "OmenMonFanProfile.xml",
+    );
+    w.set_profile_xml_path(profile_path.to_string_lossy().into_owned().into());
+
+    let diag_path = resolve_relative_ui_path(
+        w.get_diag_save_path().as_str(),
+        base_dir,
+        "OmenMon-Diag.md",
+    );
+    w.set_diag_save_path(diag_path.to_string_lossy().into_owned().into());
+}
+
+fn format_adapter_status(status: AdapterStatus) -> (&'static str, bool) {
+    match status {
+        AdapterStatus::NotSupported => ("", true),
+        AdapterStatus::MeetsRequirement => ("AC OK", true),
+        AdapterStatus::BelowRequirement => ("Adapter Low", false),
+        AdapterStatus::BatteryPower => ("Battery", true),
+        AdapterStatus::NotFunctioning | AdapterStatus::Error => ("Adapter Fault", false),
+    }
+}
+
+fn build_sparkline_paths(
+    samples: &[u16],
+    min_val: f32,
+    max_val: f32,
+    w: f32,
+    h: f32,
+) -> (String, String) {
+    if samples.len() < 2 || w <= 0.0 || h <= 0.0 {
+        return (String::new(), String::new());
+    }
+    let span = (max_val - min_val).max(1.0);
+    let pad_y = 2.0f32;
+    let usable_h = (h - pad_y * 2.0).max(1.0);
+    let denom = (samples.len() - 1) as f32;
+
+    let mut line = String::with_capacity(samples.len() * 14);
+    for (i, &raw) in samples.iter().enumerate() {
+        let x = (i as f32 / denom) * w;
+        let norm = ((raw as f32) - min_val).clamp(0.0, span) / span;
+        let y = pad_y + (1.0 - norm) * usable_h;
+        if i == 0 {
+            let _ = std::fmt::Write::write_fmt(&mut line, format_args!("M {:.1} {:.1}", x, y));
+        } else {
+            let _ = std::fmt::Write::write_fmt(&mut line, format_args!(" L {:.1} {:.1}", x, y));
+        }
+    }
+    let fill = format!("{} L {:.1} {:.1} L 0.0 {:.1} Z", line, w, h, h);
+    (line, fill)
+}
+
+fn parse_ui_update_interval_raw(raw: &str) -> Result<u32, String> {
+    let trimmed = raw.trim();
+    let parsed = trimmed.parse::<u32>().map_err(|_| {
+        "UI Update Interval must be a whole number between 100 and 5000 ms.".to_string()
+    })?;
+    if !(100..=5000).contains(&parsed) {
+        return Err("UI Update Interval must be between 100 and 5000 ms.".to_string());
+    }
+    Ok(parsed)
+}
+
 fn parse_hex_u8(input: &str) -> Option<u8> {
     let trimmed = input
         .trim()
@@ -829,6 +997,7 @@ fn prepopulate_window_from_config(
     w.set_is_admin(is_admin);
     w.set_status_message("Connecting hardware...".into());
     w.set_active_guards_summary(build_active_guards_summary(cfg).into());
+    init_default_ui_paths(w, &default_app_data_dir());
 
     let prog_names: Vec<String> = cfg.fan_programs.keys().cloned().collect();
     sync_string_list_model(&w.get_fan_program_names(), &prog_names, |m| {
@@ -857,8 +1026,18 @@ fn prepopulate_window_from_config(
     w.set_ac_flicker_guard(cfg.ac_flicker_guard);
     w.set_ac_flicker_hold_ms(format!("{}", cfg.ac_flicker_hold_ms).into());
     w.set_thermal_panic_enabled(cfg.thermal_panic_enabled);
-    w.set_thermal_panic_temp(format!("{}", cfg.thermal_panic_temperature).into());
-    w.set_thermal_panic_hyst(format!("{}", cfg.thermal_panic_hysteresis).into());
+    let panic_temp_display = if use_f {
+        celsius_to_fahrenheit(cfg.thermal_panic_temperature)
+    } else {
+        u16::from(cfg.thermal_panic_temperature)
+    };
+    let panic_hyst_display = if use_f {
+        celsius_delta_to_fahrenheit(cfg.thermal_panic_hysteresis)
+    } else {
+        cfg.thermal_panic_hysteresis
+    };
+    w.set_thermal_panic_temp(format!("{}", panic_temp_display).into());
+    w.set_thermal_panic_hyst(format!("{}", panic_hyst_display).into());
     w.set_bios_heartbeat_pause_on_battery(cfg.bios_heartbeat_pause_on_battery);
     w.set_display_off_keep_awake(cfg.display_off_keep_awake);
     w.set_fan_data_pipe_server(cfg.fan_data_pipe_server);
@@ -977,6 +1156,59 @@ fn apply_snapshot_to_ui(
     if prev.is_none_or(|p| p.status_message != snap.status_message) {
         w.set_status_message(snap.status_message.clone().into());
     }
+    if prev.is_none_or(|p| p.fan_countdown_secs != snap.fan_countdown_secs) {
+        w.set_fan_countdown_secs(snap.fan_countdown_secs.map(i32::from).unwrap_or(-1));
+    }
+    if prev.is_none_or(|p| p.adapter_status != snap.adapter_status) {
+        let (label, ok) = format_adapter_status(snap.adapter_status);
+        w.set_adapter_status_str(label.into());
+        w.set_adapter_ok(ok);
+    }
+    if prev.is_none_or(|p| p.throttling != snap.throttling) {
+        w.set_throttling_active(snap.throttling == Throttling::On);
+    }
+
+    // Dynamic fan RPM progress & sparkline headroom scale (>= 1)
+    let rpm_scale = compute_fan_rpm_scale(snap);
+    let rpm_scale_f = f32::from(rpm_scale);
+    let rpm_scale_changed = prev.is_none_or(|p| compute_fan_rpm_scale(p) != rpm_scale);
+    if rpm_scale_changed || w.get_fan_rpm_scale() != i32::from(rpm_scale) {
+        w.set_fan_rpm_scale(i32::from(rpm_scale));
+    }
+
+    // 1-Hz 60s SVG sparklines — recomputed ONLY when snap.history_seq advances or RPM scale changes.
+    let history_advanced = LAST_HISTORY_SEQ.with(|seq| {
+        let mut prev_seq = seq.borrow_mut();
+        if snap.history_seq != *prev_seq {
+            *prev_seq = snap.history_seq;
+            true
+        } else {
+            false
+        }
+    });
+    if history_advanced || rpm_scale_changed {
+        if history_advanced {
+            let cpu_t: Vec<u16> = snap.cpu_temp_history.iter().map(|&v| u16::from(v)).collect();
+            let (cl, cf) = build_sparkline_paths(&cpu_t, 20.0, 100.0, 400.0, 30.0);
+            w.set_cpu_temp_spark_line(cl.into());
+            w.set_cpu_temp_spark_fill(cf.into());
+
+            let gpu_t: Vec<u16> = snap.gpu_temp_history.iter().map(|&v| u16::from(v)).collect();
+            let (gl, gf) = build_sparkline_paths(&gpu_t, 20.0, 100.0, 400.0, 30.0);
+            w.set_gpu_temp_spark_line(gl.into());
+            w.set_gpu_temp_spark_fill(gf.into());
+        }
+
+        let (crl, crf) =
+            build_sparkline_paths(&snap.cpu_rpm_history, 0.0, rpm_scale_f, 400.0, 30.0);
+        w.set_cpu_rpm_spark_line(crl.into());
+        w.set_cpu_rpm_spark_fill(crf.into());
+
+        let (grl, grf) =
+            build_sparkline_paths(&snap.gpu_rpm_history, 0.0, rpm_scale_f, 400.0, 30.0);
+        w.set_gpu_rpm_spark_line(grl.into());
+        w.set_gpu_rpm_spark_fill(grf.into());
+    }
 
     if unit_changed {
         w.set_use_fahrenheit(use_f);
@@ -1011,13 +1243,13 @@ fn apply_snapshot_to_ui(
             (snap.gpu_temp_c as f32) / 100.0
         });
     }
-    if prev.is_none_or(|p| p.cpu_rpm != snap.cpu_rpm) {
+    if rpm_scale_changed || prev.is_none_or(|p| p.cpu_rpm != snap.cpu_rpm) {
         w.set_cpu_rpm_str(format!("{}", snap.cpu_rpm).into());
-        w.set_cpu_rpm_progress((snap.cpu_rpm as f32) / 6000.0);
+        w.set_cpu_rpm_progress((f32::from(snap.cpu_rpm) / rpm_scale_f).clamp(0.0, 1.0));
     }
-    if prev.is_none_or(|p| p.gpu_rpm != snap.gpu_rpm) {
+    if rpm_scale_changed || prev.is_none_or(|p| p.gpu_rpm != snap.gpu_rpm) {
         w.set_gpu_rpm_str(format!("{}", snap.gpu_rpm).into());
-        w.set_gpu_rpm_progress((snap.gpu_rpm as f32) / 6000.0);
+        w.set_gpu_rpm_progress((f32::from(snap.gpu_rpm) / rpm_scale_f).clamp(0.0, 1.0));
     }
 
     // 9 temperature sensors — skip Vec rebuild completely when sensors & unit are unchanged!
@@ -1048,7 +1280,7 @@ fn apply_snapshot_to_ui(
         update_vec_model(&w.get_sensors(), sensor_items, |m| w.set_sensors(m));
     }
 
-    // Fan status (sync manual_fan_percent + manual_override_active cleanly with drag/pending guards!)
+    // Fan status (independent CPU/GPU manual percents + drag/pending guards)
     if prev.is_none_or(|p| p.fan_mode != snap.fan_mode) {
         w.set_current_fan_mode(snap.fan_mode.clone().into());
     }
@@ -1061,10 +1293,22 @@ fn apply_snapshot_to_ui(
     if prev.is_none_or(|p| p.manual_override_active != snap.manual_override_active) {
         w.set_manual_override_active(snap.manual_override_active);
     }
+    let incoming_manual_pair = (snap.manual_cpu_percent, snap.manual_gpu_percent);
     let can_sync_manual_fan = !w.get_manual_fan_dragging()
-        && PENDING_MANUAL_FAN.with(|p| should_accept_pending(p, &snap.manual_fan_percent));
-    if can_sync_manual_fan && w.get_manual_fan_percent() != i32::from(snap.manual_fan_percent) {
-        w.set_manual_fan_percent(i32::from(snap.manual_fan_percent));
+        && PENDING_MANUAL_FAN.with(|p| should_accept_pending(p, &incoming_manual_pair));
+    if can_sync_manual_fan {
+        if snap.manual_cpu_percent != snap.manual_gpu_percent && w.get_manual_fan_linked() {
+            w.set_manual_fan_linked(false);
+        }
+        if w.get_manual_fan_cpu_percent() != i32::from(snap.manual_cpu_percent) {
+            w.set_manual_fan_cpu_percent(i32::from(snap.manual_cpu_percent));
+        }
+        if w.get_manual_fan_gpu_percent() != i32::from(snap.manual_gpu_percent) {
+            w.set_manual_fan_gpu_percent(i32::from(snap.manual_gpu_percent));
+        }
+        if w.get_manual_fan_percent() != i32::from(snap.manual_fan_percent) {
+            w.set_manual_fan_percent(i32::from(snap.manual_fan_percent));
+        }
     }
     if prev.is_none_or(|p| p.active_fan_program != snap.active_fan_program) {
         w.set_active_fan_program(snap.active_fan_program.clone().unwrap_or_default().into());
@@ -1085,7 +1329,7 @@ fn apply_snapshot_to_ui(
         w.set_fan_shared_temp(snap.config.fan_program_shared_temperature);
     }
 
-    // Power & GPU
+    // Power & GPU (compare against current Slint widget state so failed optimistic toggles revert!)
     if prev.is_none_or(|p| p.gpu_mode != snap.gpu_mode) {
         w.set_gpu_mode(snap.gpu_mode.clone().into());
     }
@@ -1095,14 +1339,27 @@ fn apply_snapshot_to_ui(
     if prev.is_none_or(|p| p.gpu_power != snap.gpu_power) {
         w.set_gpu_power(snap.gpu_power.clone().into());
     }
-    if prev.is_none_or(|p| p.memory_xmp_enabled != snap.memory_xmp_enabled) {
+    if prev.is_none_or(|p| p.memory_xmp_supported != snap.memory_xmp_supported) {
+        w.set_memory_xmp_supported(snap.memory_xmp_supported);
+    }
+    if w.get_memory_xmp_enabled() != snap.memory_xmp_enabled {
         w.set_memory_xmp_enabled(snap.memory_xmp_enabled);
     }
-    if prev.is_none_or(|p| p.idle_enabled != snap.idle_enabled) {
+    if w.get_idle_enabled() != snap.idle_enabled {
         w.set_idle_enabled(snap.idle_enabled);
     }
     if prev.is_none_or(|p| p.display_refresh_rate_hz != snap.display_refresh_rate_hz) {
         w.set_current_refresh_hz(snap.display_refresh_rate_hz as i32);
+    }
+    if prev.is_none_or(|p| p.available_refresh_rates != snap.available_refresh_rates) {
+        let rates: Vec<i32> = snap
+            .available_refresh_rates
+            .iter()
+            .filter_map(|&hz| i32::try_from(hz).ok())
+            .collect();
+        update_vec_model(&w.get_available_refresh_rates(), rates, |m| {
+            w.set_available_refresh_rates(m);
+        });
     }
     if !same_config_ptr {
         w.set_preset_refresh_high(i32::from(snap.config.preset_refresh_rate_high));
@@ -1132,8 +1389,8 @@ fn apply_snapshot_to_ui(
         );
     }
 
-    // Lighting (HP Zone 0=Right, 1=Mid, 2=Left, 3=WASD) + brightness/anim/hex/drag guards
-    if prev.is_none_or(|p| p.backlight_enabled != snap.backlight_enabled) {
+    // Lighting (HP Zone 0=Right, 1=Mid, 2=Left, 3=WASD) + optimistic toggle/RGB failure resync
+    if w.get_backlight_enabled() != snap.backlight_enabled {
         w.set_backlight_enabled(snap.backlight_enabled);
     }
     let can_sync_brightness = !w.get_brightness_slider_dragging()
@@ -1141,13 +1398,16 @@ fn apply_snapshot_to_ui(
     if can_sync_brightness && w.get_backlight_brightness() != i32::from(snap.backlight_brightness) {
         w.set_backlight_brightness(i32::from(snap.backlight_brightness));
     }
-    if prev.is_none_or(|p| p.kbd_anim_mode != snap.kbd_anim_mode) {
+    if w.get_anim_mode() != i32::from(snap.kbd_anim_mode) {
         w.set_anim_mode(i32::from(snap.kbd_anim_mode));
     }
     let can_sync_anim_speed = !w.get_anim_slider_dragging()
         && PENDING_ANIM_SPEED.with(|p| should_accept_pending(p, &snap.kbd_anim_speed));
     if can_sync_anim_speed && w.get_anim_speed() != i32::from(snap.kbd_anim_speed) {
         w.set_anim_speed(i32::from(snap.kbd_anim_speed));
+    }
+    if prev.is_none_or(|p| p.kbd_anim_supported != snap.kbd_anim_supported) {
+        w.set_kbd_anim_supported(snap.kbd_anim_supported);
     }
     if prev.is_none_or(|p| p.kbd_color_supported != snap.kbd_color_supported) {
         w.set_kbd_color_supported(snap.kbd_color_supported);
@@ -1163,49 +1423,80 @@ fn apply_snapshot_to_ui(
                 .into(),
         );
     }
-    if prev.is_none_or(|p| p.color_table != snap.color_table) {
+    let force_rgb_resync = LAST_RGB_SYNC_SEQ.with(|seq| {
+        let mut prev_seq = seq.borrow_mut();
+        if snap.rgb_sync_seq != *prev_seq {
+            *prev_seq = snap.rgb_sync_seq;
+            true
+        } else {
+            false
+        }
+    });
+    if force_rgb_resync || prev.is_none_or(|p| p.color_table != snap.color_table) {
         w.set_zone0_color(to_slint_color(snap.color_table.zones[0]));
         w.set_zone1_color(to_slint_color(snap.color_table.zones[1]));
         w.set_zone2_color(to_slint_color(snap.color_table.zones[2]));
         w.set_zone3_color(to_slint_color(snap.color_table.zones[3]));
         let live_hex = format_color_table_hex(&snap.color_table);
-        let rgb_pending = PENDING_RGB.with(|cell| {
-            let mut g = cell.borrow_mut();
-            if let Some(at) = *g {
-                if at.elapsed() > Duration::from_secs(2) {
-                    *g = None;
-                    false
-                } else {
-                    true
-                }
-            } else {
-                false
+        if force_rgb_resync {
+            PENDING_RGB.with(|p| *p.borrow_mut() = None);
+            w.set_hex_dirty(false);
+            LAST_HEX_SYNCED.with(|cell| *cell.borrow_mut() = live_hex.clone());
+            w.set_hex_input(live_hex.into());
+            if !w.get_rgb_slider_dragging() {
+                sync_rgb_sliders_for_selected_zone(w, snap);
             }
-        });
-        LAST_HEX_SYNCED.with(|cell| {
-            let mut prev_hex = cell.borrow_mut();
-            if *prev_hex != live_hex {
-                if !w.get_hex_dirty() {
-                    *prev_hex = live_hex.clone();
+            if !w.get_brightness_slider_dragging() {
+                PENDING_BRIGHTNESS.with(|p| *p.borrow_mut() = None);
+                w.set_backlight_brightness(i32::from(snap.backlight_brightness));
+            }
+            if !w.get_anim_slider_dragging() {
+                PENDING_ANIM_SPEED.with(|p| *p.borrow_mut() = None);
+                w.set_anim_speed(i32::from(snap.kbd_anim_speed));
+            }
+        } else {
+            let rgb_pending = PENDING_RGB.with(|cell| {
+                let mut g = cell.borrow_mut();
+                if let Some(at) = *g {
+                    if at.elapsed() > Duration::from_secs(2) {
+                        *g = None;
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                }
+            });
+            LAST_HEX_SYNCED.with(|cell| {
+                let mut prev_hex = cell.borrow_mut();
+                if *prev_hex != live_hex {
+                    if !w.get_hex_dirty() {
+                        *prev_hex = live_hex.clone();
+                        w.set_hex_input(live_hex.into());
+                    }
+                    if !w.get_rgb_slider_dragging() {
+                        PENDING_RGB.with(|p| *p.borrow_mut() = None);
+                        sync_rgb_sliders_for_selected_zone(w, snap);
+                    }
+                } else if !rgb_pending
+                    && !w.get_rgb_slider_dragging()
+                    && w.get_hex_input().is_empty()
+                    && !w.get_hex_dirty()
+                {
                     w.set_hex_input(live_hex.into());
                 }
-                if !w.get_rgb_slider_dragging() {
-                    PENDING_RGB.with(|p| *p.borrow_mut() = None);
-                    sync_rgb_sliders_for_selected_zone(w, snap);
-                }
-            } else if !rgb_pending
-                && !w.get_rgb_slider_dragging()
-                && w.get_hex_input().is_empty()
-                && !w.get_hex_dirty()
-            {
-                w.set_hex_input(live_hex.into());
-            }
-        });
+            });
+        }
     }
     if !same_config_ptr || prev.is_none_or(|p| p.color_preset_names != snap.color_preset_names) {
         sync_string_list_model(&w.get_color_preset_names(), &snap.color_preset_names, |m| {
             w.set_color_preset_names(m);
         });
+    }
+
+    if w.get_ec_dump_paused() != snap.ec_dump_paused {
+        w.set_ec_dump_paused(snap.ec_dump_paused);
     }
 
     // EC 16x16 hex grid — ONLY update in-place when EC tab is active & dump changed!
@@ -1280,12 +1571,35 @@ fn apply_snapshot_to_ui(
         w.set_battery_glitch_drop_pct(format!("{}", snap.config.battery_glitch_drop_percent).into());
         w.set_battery_glitch_hold_ms(format!("{}", snap.config.battery_glitch_hold_ms).into());
         w.set_ac_flicker_hold_ms(format!("{}", snap.config.ac_flicker_hold_ms).into());
-        w.set_thermal_panic_temp(format!("{}", snap.config.thermal_panic_temperature).into());
-        w.set_thermal_panic_hyst(format!("{}", snap.config.thermal_panic_hysteresis).into());
+        let panic_temp_display = if use_f {
+            celsius_to_fahrenheit(snap.config.thermal_panic_temperature)
+        } else {
+            u16::from(snap.config.thermal_panic_temperature)
+        };
+        let panic_hyst_display = if use_f {
+            celsius_delta_to_fahrenheit(snap.config.thermal_panic_hysteresis)
+        } else {
+            snap.config.thermal_panic_hysteresis
+        };
+        w.set_thermal_panic_temp(format!("{}", panic_temp_display).into());
+        w.set_thermal_panic_hyst(format!("{}", panic_hyst_display).into());
         w.set_preset_refresh_high_str(format!("{}", snap.config.preset_refresh_rate_high).into());
         w.set_preset_refresh_low_str(format!("{}", snap.config.preset_refresh_rate_low).into());
         w.set_key_custom_action_exec_cmd(snap.config.key_custom_action.exec_cmd.clone().into());
         w.set_key_custom_action_exec_args(snap.config.key_custom_action.exec_args.clone().into());
+    } else if unit_changed {
+        let panic_temp_display = if use_f {
+            celsius_to_fahrenheit(snap.config.thermal_panic_temperature)
+        } else {
+            u16::from(snap.config.thermal_panic_temperature)
+        };
+        let panic_hyst_display = if use_f {
+            celsius_delta_to_fahrenheit(snap.config.thermal_panic_hysteresis)
+        } else {
+            snap.config.thermal_panic_hysteresis
+        };
+        w.set_thermal_panic_temp(format!("{}", panic_temp_display).into());
+        w.set_thermal_panic_hyst(format!("{}", panic_hyst_display).into());
     }
 
     if !same_config_ptr {
@@ -1315,9 +1629,13 @@ fn apply_snapshot_to_ui(
         w.set_auto_config(snap.config.auto_config);
         w.set_close_window_exit(snap.config.gui_close_window_exit);
     }
-    if prev.is_none_or(|p| p.tasks != snap.tasks) {
+    if w.get_task_gui_enabled() != snap.tasks.gui_enabled {
         w.set_task_gui_enabled(snap.tasks.gui_enabled);
+    }
+    if w.get_task_key_enabled() != snap.tasks.key_enabled {
         w.set_task_key_enabled(snap.tasks.key_enabled);
+    }
+    if w.get_task_mux_enabled() != snap.tasks.mux_enabled {
         w.set_task_mux_enabled(snap.tasks.mux_enabled);
     }
 
@@ -1407,37 +1725,16 @@ fn apply_snapshot_to_ui(
     apply_stay_on_top(snap.config.gui_stay_on_top);
 }
 
-fn collect_settings_from_ui(w: &MainWindow, base: &AppConfig) -> SettingsUpdate {
+fn collect_toggle_settings_from_ui(w: &MainWindow, base: &AppConfig) -> SettingsUpdate {
     let mut patch = SettingsUpdate::from_config(base);
     patch.battery_glitch_guard = w.get_battery_glitch_guard();
-    if let Ok(v) = w.get_battery_glitch_drop_pct().as_str().trim().parse::<u8>() {
-        patch.battery_glitch_drop_percent = v;
-    }
-    if let Ok(v) = w.get_battery_glitch_hold_ms().as_str().trim().parse::<u32>() {
-        patch.battery_glitch_hold_ms = v;
-    }
     patch.ac_flicker_guard = w.get_ac_flicker_guard();
-    if let Ok(v) = w.get_ac_flicker_hold_ms().as_str().trim().parse::<u32>() {
-        patch.ac_flicker_hold_ms = v;
-    }
     patch.thermal_panic_enabled = w.get_thermal_panic_enabled();
-    if let Ok(v) = w.get_thermal_panic_temp().as_str().trim().parse::<u8>() {
-        patch.thermal_panic_temperature = v;
-    }
-    if let Ok(v) = w.get_thermal_panic_hyst().as_str().trim().parse::<u8>() {
-        patch.thermal_panic_hysteresis = v;
-    }
     patch.bios_heartbeat_pause_on_battery = w.get_bios_heartbeat_pause_on_battery();
     patch.display_off_keep_awake = w.get_display_off_keep_awake();
     patch.fan_data_pipe_server = w.get_fan_data_pipe_server();
     patch.fan_program_default = w.get_fan_program_default().to_string();
     patch.fan_program_default_alt = w.get_fan_program_default_alt().to_string();
-    if let Ok(v) = w.get_preset_refresh_high_str().as_str().trim().parse::<u16>() {
-        patch.preset_refresh_rate_high = v;
-    }
-    if let Ok(v) = w.get_preset_refresh_low_str().as_str().trim().parse::<u16>() {
-        patch.preset_refresh_rate_low = v;
-    }
     patch.key_toggle_color_preset = w.get_key_toggle_color_preset();
     patch.key_toggle_color_preset_silent = w.get_key_toggle_color_preset_silent();
     patch.key_toggle_fan_program = w.get_key_toggle_fan_program();
@@ -1445,8 +1742,6 @@ fn collect_settings_from_ui(w: &MainWindow, base: &AppConfig) -> SettingsUpdate 
     patch.key_toggle_fan_program_show_gui_first = w.get_key_toggle_fan_program_show_gui_first();
     patch.key_toggle_fan_program_silent = w.get_key_toggle_fan_program_silent();
     patch.key_custom_action_enabled = w.get_key_custom_action_enabled();
-    patch.key_custom_action_exec_cmd = w.get_key_custom_action_exec_cmd().to_string();
-    patch.key_custom_action_exec_args = w.get_key_custom_action_exec_args().to_string();
     patch.key_custom_action_minimized = w.get_key_custom_action_minimized();
     patch.gui_stay_on_top = w.get_stay_on_top();
     patch.gui_dynamic_icon = w.get_icon_dyn();
@@ -1455,16 +1750,135 @@ fn collect_settings_from_ui(w: &MainWindow, base: &AppConfig) -> SettingsUpdate 
     patch.auto_config = w.get_auto_config();
     patch.gui_close_window_exit = w.get_close_window_exit();
     patch.fan_program_shared_temperature = w.get_fan_shared_temp();
-    let fallback_ms = w.get_ui_update_interval_ms().clamp(100, 5000) as u32;
-    patch.update_monitor_interval_ms = w
-        .get_ui_update_interval_text()
+    patch.advanced_mode = w.get_advanced_mode();
+    patch
+}
+
+fn collect_settings_from_ui(w: &MainWindow, base: &AppConfig) -> Result<SettingsUpdate, String> {
+    let mut patch = collect_toggle_settings_from_ui(w, base);
+
+    let drop_pct = w
+        .get_battery_glitch_drop_pct()
+        .as_str()
+        .trim()
+        .parse::<u8>()
+        .map_err(|_| {
+            "Battery Glitch drop threshold must be a whole number (1–99%).".to_string()
+        })?;
+    if !(1..=99).contains(&drop_pct) {
+        return Err("Battery Glitch drop threshold must be between 1 and 99%.".to_string());
+    }
+    patch.battery_glitch_drop_percent = drop_pct;
+
+    let glitch_hold = w
+        .get_battery_glitch_hold_ms()
         .as_str()
         .trim()
         .parse::<u32>()
-        .unwrap_or(fallback_ms)
-        .clamp(100, 5000);
-    patch.advanced_mode = w.get_advanced_mode();
-    patch
+        .map_err(|_| {
+            "Battery Glitch hold duration must be a whole number (1000–300000 ms).".to_string()
+        })?;
+    if !(1000..=300_000).contains(&glitch_hold) {
+        return Err("Battery Glitch hold duration must be between 1000 and 300000 ms.".to_string());
+    }
+    patch.battery_glitch_hold_ms = glitch_hold;
+
+    let ac_hold = w
+        .get_ac_flicker_hold_ms()
+        .as_str()
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| {
+            "AC Flicker debounce hold must be a whole number (500–120000 ms).".to_string()
+        })?;
+    if !(500..=120_000).contains(&ac_hold) {
+        return Err("AC Flicker debounce hold must be between 500 and 120000 ms.".to_string());
+    }
+    patch.ac_flicker_hold_ms = ac_hold;
+
+    let use_f = w.get_use_fahrenheit();
+    if use_f {
+        let panic_f = w
+            .get_thermal_panic_temp()
+            .as_str()
+            .trim()
+            .parse::<i32>()
+            .map_err(|_| {
+                "Thermal Panic trigger must be a whole number (140–221 °F).".to_string()
+            })?;
+        if !(140..=221).contains(&panic_f) {
+            return Err("Thermal Panic trigger must be between 140 and 221 °F.".to_string());
+        }
+        patch.thermal_panic_temperature = fahrenheit_to_celsius(panic_f).clamp(60, 105);
+
+        let hyst_f = w
+            .get_thermal_panic_hyst()
+            .as_str()
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| {
+                "Thermal Panic recovery drop must be a whole number (2–45 °F).".to_string()
+            })?;
+        if !(2..=45).contains(&hyst_f) {
+            return Err("Thermal Panic recovery drop must be between 2 and 45 °F.".to_string());
+        }
+        patch.thermal_panic_hysteresis = fahrenheit_delta_to_celsius(hyst_f).clamp(1, 25);
+    } else {
+        let panic_c = w
+            .get_thermal_panic_temp()
+            .as_str()
+            .trim()
+            .parse::<u8>()
+            .map_err(|_| {
+                "Thermal Panic trigger must be a whole number (60–105 °C).".to_string()
+            })?;
+        if !(60..=105).contains(&panic_c) {
+            return Err("Thermal Panic trigger must be between 60 and 105 °C.".to_string());
+        }
+        patch.thermal_panic_temperature = panic_c;
+
+        let hyst_c = w
+            .get_thermal_panic_hyst()
+            .as_str()
+            .trim()
+            .parse::<u8>()
+            .map_err(|_| {
+                "Thermal Panic recovery drop must be a whole number (1–25 °C).".to_string()
+            })?;
+        if !(1..=25).contains(&hyst_c) {
+            return Err("Thermal Panic recovery drop must be between 1 and 25 °C.".to_string());
+        }
+        patch.thermal_panic_hysteresis = hyst_c;
+    }
+
+    let refresh_high = w
+        .get_preset_refresh_high_str()
+        .as_str()
+        .trim()
+        .parse::<u16>()
+        .map_err(|_| "Refresh High (Hz) must be a whole number (30–500 Hz).".to_string())?;
+    if !(30..=500).contains(&refresh_high) {
+        return Err("Refresh High (Hz) must be between 30 and 500 Hz.".to_string());
+    }
+    patch.preset_refresh_rate_high = refresh_high;
+
+    let refresh_low = w
+        .get_preset_refresh_low_str()
+        .as_str()
+        .trim()
+        .parse::<u16>()
+        .map_err(|_| "Refresh Low (Hz) must be a whole number (24–500 Hz).".to_string())?;
+    if !(24..=500).contains(&refresh_low) {
+        return Err("Refresh Low (Hz) must be between 24 and 500 Hz.".to_string());
+    }
+    patch.preset_refresh_rate_low = refresh_low;
+
+    patch.key_custom_action_exec_cmd = w.get_key_custom_action_exec_cmd().to_string();
+    patch.key_custom_action_exec_args = w.get_key_custom_action_exec_args().to_string();
+    patch.update_monitor_interval_ms =
+        parse_ui_update_interval_raw(w.get_ui_update_interval_text().as_str())?;
+
+    Ok(patch)
 }
 
 fn spawn_file_dialog_worker<F>(task: F)
@@ -1655,12 +2069,15 @@ fn main() -> anyhow::Result<()> {
                     });
                 }
                 TrayAction::SetFanMode(mode) => {
+                    let _ = slint::invoke_from_event_loop(clear_pending_manual_fan);
                     let _ = tx_inner.send(ActorCommand::SetFanMode(mode));
                 }
                 TrayAction::RunFanProgram(name) => {
+                    let _ = slint::invoke_from_event_loop(clear_pending_manual_fan);
                     let _ = tx_inner.send(ActorCommand::RunFanProgram(name));
                 }
                 TrayAction::StopFanProgram => {
+                    let _ = slint::invoke_from_event_loop(clear_pending_manual_fan);
                     let _ = tx_inner.send(ActorCommand::StopFanProgram);
                 }
                 TrayAction::ImportFanProfile => {
@@ -1682,6 +2099,7 @@ fn main() -> anyhow::Result<()> {
                 }
                 TrayAction::ToggleFanMax => {
                     let _ = slint::invoke_from_event_loop(move || {
+                        clear_pending_manual_fan();
                         let (freeze_risk, currently_max) = LAST_SNAPSHOT.with(|s| {
                             let snap = s.borrow();
                             (snap.has_max_fan_freeze, snap.is_fan_max)
@@ -1697,6 +2115,7 @@ fn main() -> anyhow::Result<()> {
                     });
                 }
                 TrayAction::ToggleFanOff => {
+                    let _ = slint::invoke_from_event_loop(clear_pending_manual_fan);
                     let _ = tx_inner.send(ActorCommand::ToggleFanOff);
                 }
                 TrayAction::SetGpuMode(mode) => {
@@ -1716,6 +2135,12 @@ fn main() -> anyhow::Result<()> {
                 }
                 TrayAction::SetDisplayOff => {
                     let _ = tx_inner.send(ActorCommand::SetDisplayOff);
+                }
+                TrayAction::SetBatteryCare(limit) => {
+                    let _ = tx_inner.send(ActorCommand::SetBatteryCare {
+                        limit,
+                        password: None,
+                    });
                 }
                 TrayAction::ToggleBacklight => {
                     let _ = tx_inner.send(ActorCommand::ToggleBacklight);
@@ -1798,6 +2223,8 @@ fn main() -> anyhow::Result<()> {
                     });
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(w) = weak_inner.upgrade() {
+                            w.set_diag_include_serial(false);
+                            w.set_diag_is_probe(true);
                             w.set_active_dialog(2);
                             show_main_window(&w, &tx_inner);
                         }
@@ -1834,6 +2261,7 @@ fn main() -> anyhow::Result<()> {
         let tx = actor_tx.clone();
         main_window.window().on_close_requested(move || {
             if let Some(w) = weak.upgrade() {
+                save_current_window_rect();
                 if w.get_close_window_exit() {
                     request_clean_quit();
                 } else {
@@ -1842,6 +2270,35 @@ fn main() -> anyhow::Result<()> {
             }
             CloseRequestResponse::HideWindow
         });
+    }
+
+    // 1 Hz taskbar-minimize monitor so minimizing via Windows taskbar reduces background polling
+    let _minimize_poll_timer = slint::Timer::default();
+    {
+        let weak = main_window.as_weak();
+        let tx = actor_tx.clone();
+        _minimize_poll_timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(1000),
+            move || {
+                if !WINDOW_VISIBLE.with(|v| *v.borrow()) {
+                    return;
+                }
+                let is_iconic = cached_main_hwnd().is_some_and(is_window_minimized);
+                let changed = LAST_MINIMIZED_STATE.with(|cell| {
+                    let mut prev = cell.borrow_mut();
+                    if *prev != is_iconic {
+                        *prev = is_iconic;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if changed && let Some(w) = weak.upgrade() {
+                    notify_visibility(&tx, !is_iconic, w.get_active_tab());
+                }
+            },
+        );
     }
 
     // Tab navigation, Esc hide-to-tray, global warning dismiss
@@ -1906,8 +2363,18 @@ fn main() -> anyhow::Result<()> {
         let tx = actor_tx.clone();
         main_window.on_set_manual_fan_percent(move |pct| {
             let clamped = pct.clamp(0, 100) as u8;
-            PENDING_MANUAL_FAN.with(|p| *p.borrow_mut() = Some((clamped, Instant::now())));
+            PENDING_MANUAL_FAN
+                .with(|p| *p.borrow_mut() = Some(((clamped, clamped), Instant::now())));
             let _ = tx.send(ActorCommand::SetManualFanPercent(clamped));
+        });
+    }
+    {
+        let tx = actor_tx.clone();
+        main_window.on_set_manual_fan_percents(move |cpu, gpu| {
+            let c = cpu.clamp(0, 100) as u8;
+            let g = gpu.clamp(0, 100) as u8;
+            PENDING_MANUAL_FAN.with(|p| *p.borrow_mut() = Some(((c, g), Instant::now())));
+            let _ = tx.send(ActorCommand::SetManualFanPercents { cpu: c, gpu: g });
         });
     }
     {
@@ -1948,6 +2415,32 @@ fn main() -> anyhow::Result<()> {
         main_window.on_create_program(move |name| {
             let trimmed = name.trim();
             if trimmed.is_empty() {
+                return;
+            }
+            let duplicate = CURVE_STATE.with(|cs| {
+                cs.borrow()
+                    .programs
+                    .iter()
+                    .any(|p| p.name.eq_ignore_ascii_case(trimmed))
+            }) || LAST_SNAPSHOT.with(|s| {
+                s.borrow()
+                    .fan_program_names
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case(trimmed))
+            });
+            if duplicate {
+                if let Some(w) = weak.upgrade() {
+                    show_toast_and_balloon(
+                        &w,
+                        "Profile Already Exists",
+                        &format!(
+                            "A fan profile named '{}' already exists. Choose a different name.",
+                            trimmed
+                        ),
+                        true,
+                        0,
+                    );
+                }
                 return;
             }
             let ceiling = weak
@@ -2062,11 +2555,27 @@ fn main() -> anyhow::Result<()> {
         main_window.on_add_curve_point_raw(move |temp_s, cpu_s, gpu_s| {
             if let Some(w) = weak.upgrade() {
                 let ceiling = w.get_fan_writable_ceiling().clamp(0, 55) as u8;
-                let parsed_t = temp_s.as_str().trim().parse::<u8>();
+                let use_f = w.get_use_fahrenheit();
+                let parsed_t_c = if use_f {
+                    temp_s
+                        .as_str()
+                        .trim()
+                        .parse::<i32>()
+                        .ok()
+                        .filter(|&tf| (32..=210).contains(&tf))
+                        .map(|tf| fahrenheit_to_celsius(tf).min(99))
+                } else {
+                    temp_s
+                        .as_str()
+                        .trim()
+                        .parse::<u8>()
+                        .ok()
+                        .filter(|&tc| tc <= 99)
+                };
                 let parsed_c = cpu_s.as_str().trim().parse::<u8>();
                 let parsed_g = gpu_s.as_str().trim().parse::<u8>();
-                match (parsed_t, parsed_c, parsed_g) {
-                    (Ok(t), Ok(c), Ok(g)) if t <= 99 && c <= ceiling && g <= ceiling => {
+                match (parsed_t_c, parsed_c, parsed_g) {
+                    (Some(t), Ok(c), Ok(g)) if c <= ceiling && g <= ceiling => {
                         CURVE_STATE.with(|cs| {
                             let mut st = cs.borrow_mut();
                             if let Some(existing) =
@@ -2087,13 +2596,21 @@ fn main() -> anyhow::Result<()> {
                         });
                     }
                     _ => {
+                        let range_msg = if use_f {
+                            format!(
+                                "Enter valid whole numbers: Temp 32..210 °F, CPU & GPU levels 0..{}.",
+                                ceiling
+                            )
+                        } else {
+                            format!(
+                                "Enter valid whole numbers: Temp 0..99 °C, CPU & GPU levels 0..{}.",
+                                ceiling
+                            )
+                        };
                         show_toast_and_balloon(
                             &w,
                             "Invalid Curve Stop Point",
-                            &format!(
-                                "Enter valid whole numbers: Temp 0..99 °C, CPU & GPU levels 0..{}.",
-                                ceiling
-                            ),
+                            &range_msg,
                             true,
                             0,
                         );
@@ -2159,7 +2676,7 @@ fn main() -> anyhow::Result<()> {
     {
         let tx = actor_tx.clone();
         main_window.on_import_profile_path(move |path| {
-            let _ = tx.send(ActorCommand::ImportFanProfilePath(PathBuf::from(
+            let _ = tx.send(ActorCommand::ImportFanProfilePath(normalize_user_path(
                 path.as_str(),
             )));
         });
@@ -2169,7 +2686,7 @@ fn main() -> anyhow::Result<()> {
         main_window.on_export_profile_path(move |name, path| {
             let _ = tx.send(ActorCommand::ExportFanProfile {
                 name: name.to_string(),
-                path: PathBuf::from(path.as_str()),
+                path: normalize_user_path(path.as_str()),
             });
         });
     }
@@ -2206,6 +2723,14 @@ fn main() -> anyhow::Result<()> {
         let tx = actor_tx.clone();
         main_window.on_set_idle(move |en| {
             let _ = tx.send(ActorCommand::SetIdle(en));
+        });
+    }
+    {
+        let tx = actor_tx.clone();
+        main_window.on_set_refresh_rate(move |hz| {
+            if hz > 0 {
+                let _ = tx.send(ActorCommand::SetDisplayRefreshRate(hz as u32));
+            }
         });
     }
     {
@@ -2342,6 +2867,12 @@ fn main() -> anyhow::Result<()> {
         });
     }
     {
+        let tx = actor_tx.clone();
+        main_window.on_set_ec_dump_paused(move |paused| {
+            let _ = tx.send(ActorCommand::SetEcDumpPaused(paused));
+        });
+    }
+    {
         let weak = main_window.as_weak();
         let tx = actor_tx.clone();
         main_window.on_ec_read_hex(move |reg_hex| {
@@ -2396,7 +2927,24 @@ fn main() -> anyhow::Result<()> {
         main_window.on_save_settings(move || {
             if let Some(w) = weak.upgrade() {
                 let base = LAST_SNAPSHOT.with(|s| s.borrow().config.clone());
-                let patch = collect_settings_from_ui(&w, &base);
+                match collect_settings_from_ui(&w, &base) {
+                    Ok(patch) => {
+                        let _ = tx.send(ActorCommand::UpdateSettings(patch));
+                    }
+                    Err(msg) => {
+                        show_toast_and_balloon(&w, "Invalid Settings Value", &msg, true, 0);
+                    }
+                }
+            }
+        });
+    }
+    {
+        let weak = main_window.as_weak();
+        let tx = actor_tx.clone();
+        main_window.on_save_toggle_settings(move || {
+            if let Some(w) = weak.upgrade() {
+                let base = LAST_SNAPSHOT.with(|s| s.borrow().config.clone());
+                let patch = collect_toggle_settings_from_ui(&w, &base);
                 let _ = tx.send(ActorCommand::UpdateSettings(patch));
             }
         });
@@ -2421,6 +2969,24 @@ fn main() -> anyhow::Result<()> {
         main_window.on_set_ui_update_interval(move |ms| {
             let clamped = ms.clamp(100, 5000) as u32;
             let _ = tx.send(ActorCommand::SetUiUpdateInterval(clamped));
+        });
+    }
+    {
+        let weak = main_window.as_weak();
+        let tx = actor_tx.clone();
+        main_window.on_set_ui_update_interval_raw(move |raw| {
+            if let Some(w) = weak.upgrade() {
+                match parse_ui_update_interval_raw(raw.as_str()) {
+                    Ok(ms) => {
+                        w.set_ui_update_interval_ms(ms as i32);
+                        w.set_ui_update_interval_text(format!("{}", ms).into());
+                        let _ = tx.send(ActorCommand::SetUiUpdateInterval(ms));
+                    }
+                    Err(msg) => {
+                        show_toast_and_balloon(&w, "Invalid Update Interval", &msg, true, 0);
+                    }
+                }
+            }
         });
     }
     {
@@ -2570,7 +3136,7 @@ fn main() -> anyhow::Result<()> {
     {
         let tx = actor_tx.clone();
         main_window.on_save_diag_file(move |path| {
-            let _ = tx.send(ActorCommand::SaveCurrentDiagToPath(PathBuf::from(
+            let _ = tx.send(ActorCommand::SaveCurrentDiagToPath(normalize_user_path(
                 path.as_str(),
             )));
         });
@@ -2653,9 +3219,11 @@ fn main() -> anyhow::Result<()> {
                     let _ = tx_inner.send(ActorCommand::TriggerOmenKey);
                 }
                 IpcCommand::SetFanMode(mode) => {
+                    let _ = slint::invoke_from_event_loop(clear_pending_manual_fan);
                     let _ = tx_inner.send(ActorCommand::SetFanMode(mode));
                 }
                 IpcCommand::SetFanMax(enable) => {
+                    let _ = slint::invoke_from_event_loop(clear_pending_manual_fan);
                     let _ = tx_inner.send(ActorCommand::SetFanMax(enable));
                 }
                 IpcCommand::Unknown(_) => {}
@@ -2894,5 +3462,201 @@ mod tests {
             .unwrap() as *const VecModel<SensorItem>;
         assert_eq!(sensor_ptr_before, sensor_ptr_after);
         assert_eq!(sensor_rc_after.row_data(0).unwrap().temp_str.as_str(), "64°C");
+    }
+
+    #[test]
+    fn test_build_sparkline_paths_bounds_and_short_input() {
+        assert_eq!(build_sparkline_paths(&[], 20.0, 100.0, 200.0, 30.0), (String::new(), String::new()));
+        assert_eq!(build_sparkline_paths(&[55], 20.0, 100.0, 200.0, 30.0), (String::new(), String::new()));
+
+        let (line, fill) = build_sparkline_paths(&[20, 60, 100], 20.0, 100.0, 400.0, 30.0);
+        assert!(line.starts_with("M 0.0 28.0"));
+        assert!(line.contains("L 200.0 15.0"));
+        assert!(line.ends_with("L 400.0 2.0"));
+        assert!(fill.starts_with(&line));
+        assert!(fill.ends_with("L 400.0 30.0 L 0.0 30.0 Z"));
+    }
+
+    #[test]
+    fn test_settings_validation_toggle_isolation_and_fahrenheit_conversion() {
+        let w = create_test_window();
+        let base = AppConfig::code_defaults();
+        let cs = RefCell::new(CurveEditorState::default());
+        prepopulate_window_from_config(&w, true, &base, &cs);
+
+        // Invalid numeric field fails explicit validation without silently accepting
+        w.set_battery_glitch_drop_pct("abc".into());
+        assert!(collect_settings_from_ui(&w, &base).is_err());
+
+        // Toggle-only save preserves base numeric fields even while numeric text input is half-typed
+        w.set_stay_on_top(true);
+        let toggle_patch = collect_toggle_settings_from_ui(&w, &base);
+        assert!(toggle_patch.gui_stay_on_top);
+        assert_eq!(
+            toggle_patch.battery_glitch_drop_percent,
+            base.battery_glitch_drop_percent
+        );
+
+        // Restore valid inputs & test Fahrenheit conversion of Thermal Panic trigger & hysteresis
+        w.set_battery_glitch_drop_pct("30".into());
+        w.set_use_fahrenheit(true);
+        w.set_thermal_panic_temp("194".into()); // 90 °C
+        w.set_thermal_panic_hyst("9".into());   // 5 °C delta
+        let patch = collect_settings_from_ui(&w, &base).expect("valid Fahrenheit settings");
+        assert_eq!(patch.thermal_panic_temperature, 90);
+        assert_eq!(patch.thermal_panic_hysteresis, 5);
+
+        // Explicit UI update interval parser
+        assert_eq!(parse_ui_update_interval_raw("250"), Ok(250));
+        assert!(parse_ui_update_interval_raw("50").is_err());
+        assert!(parse_ui_update_interval_raw("9999").is_err());
+        assert!(parse_ui_update_interval_raw("fast").is_err());
+    }
+
+    #[test]
+    fn test_apply_snapshot_resyncs_optimistic_toggles_rgb_and_history_sparklines() {
+        let w = create_test_window();
+        let cs = Rc::new(RefCell::new(CurveEditorState::default()));
+        let (tx, _rx) = mpsc::channel();
+
+        let mut snap = MonitorSnapshot {
+            memory_xmp_enabled: false,
+            memory_xmp_supported: true,
+            backlight_enabled: true,
+            fan_countdown_secs: Some(180),
+            adapter_status: AdapterStatus::MeetsRequirement,
+            throttling: Throttling::On,
+            history_seq: 1,
+            cpu_temp_history: vec![50, 55, 62, 68],
+            gpu_temp_history: vec![44, 48, 52, 56],
+            cpu_rpm_history: vec![2000, 2600, 3100, 3400],
+            gpu_rpm_history: vec![2100, 2700, 3200, 3600],
+            rgb_sync_seq: 1,
+            ..Default::default()
+        };
+        snap.tasks.gui_enabled = false;
+
+        apply_snapshot_to_ui(&w, None, &snap, &cs, &tx);
+        assert_eq!(w.get_fan_countdown_secs(), 180);
+        assert_eq!(w.get_adapter_status_str().as_str(), "AC OK");
+        assert!(w.get_adapter_ok());
+        assert!(w.get_throttling_active());
+        assert!(w.get_memory_xmp_supported());
+        assert!(w.get_cpu_temp_spark_line().starts_with("M "));
+        assert!(w.get_cpu_rpm_spark_fill().ends_with(" Z"));
+
+        // Simulate optimistic UI toggles that failed in backend (snapshot stays unchanged)
+        w.set_memory_xmp_enabled(true);
+        w.set_backlight_enabled(false);
+        w.set_task_gui_enabled(true);
+        w.set_hex_dirty(true);
+        w.set_hex_input("BADHEX".into());
+
+        let prev = snap.clone();
+        snap.rgb_sync_seq = 2; // Actor bumped rgb_sync_seq on RGB error
+        apply_snapshot_to_ui(&w, Some(&prev), &snap, &cs, &tx);
+
+        assert!(!w.get_memory_xmp_enabled(), "Failed XMP toggle must revert");
+        assert!(w.get_backlight_enabled(), "Failed backlight toggle must revert");
+        assert!(!w.get_task_gui_enabled(), "Failed task toggle must revert");
+        assert!(!w.get_hex_dirty(), "rgb_sync_seq bump must clear hex_dirty");
+        assert_eq!(
+            w.get_hex_input().as_str(),
+            format_color_table_hex(&snap.color_table)
+        );
+    }
+
+    #[test]
+    fn test_default_export_and_diag_paths_resolve_to_absolute_app_dir() {
+        let w = create_test_window();
+        // Raw Slint defaults start relative
+        assert!(Path::new(w.get_profile_xml_path().as_str()).is_relative());
+        assert!(Path::new(w.get_diag_save_path().as_str()).is_relative());
+
+        let cfg = AppConfig::code_defaults();
+        let cs = RefCell::new(CurveEditorState::default());
+        prepopulate_window_from_config(&w, true, &cfg, &cs);
+
+        let app_dir = default_app_data_dir();
+        let profile_path = PathBuf::from(w.get_profile_xml_path().as_str());
+        let diag_path = PathBuf::from(w.get_diag_save_path().as_str());
+        assert!(
+            profile_path.is_absolute(),
+            "profile-xml-path must be initialized as absolute: {:?}",
+            profile_path
+        );
+        assert!(
+            diag_path.is_absolute(),
+            "diag-save-path must be initialized as absolute: {:?}",
+            diag_path
+        );
+        assert_eq!(profile_path.parent(), Some(app_dir.as_path()));
+        assert_eq!(diag_path.parent(), Some(app_dir.as_path()));
+        assert_eq!(
+            profile_path.file_name().and_then(|s| s.to_str()),
+            Some("OmenMonFanProfile.xml")
+        );
+        assert_eq!(
+            diag_path.file_name().and_then(|s| s.to_str()),
+            Some("OmenMon-Diag.md")
+        );
+
+        // Already-absolute custom paths are preserved untouched
+        let custom_dir = app_dir.join("custom_sub");
+        let custom_profile = custom_dir.join("MyCurve.xml");
+        w.set_profile_xml_path(custom_profile.to_string_lossy().into_owned().into());
+        init_default_ui_paths(&w, &app_dir);
+        assert_eq!(
+            PathBuf::from(w.get_profile_xml_path().as_str()),
+            custom_profile
+        );
+    }
+
+    #[test]
+    fn test_dynamic_fan_rpm_scale_headroom_and_refresh_rate_model_sync() {
+        // Default 55-level ceiling -> 5500 RPM nominal scale
+        let mut snap = MonitorSnapshot {
+            fan_writable_ceiling: 55,
+            cpu_rpm: 3300,
+            gpu_rpm: 3850,
+            available_refresh_rates: vec![60, 144, 165, 240],
+            ..Default::default()
+        };
+        assert_eq!(compute_fan_rpm_scale(&snap), 5500);
+
+        // 45-level laptop ceiling -> 4500 RPM scale so 4500 RPM fans read 100% rather than 75%
+        snap.fan_writable_ceiling = 45;
+        snap.cpu_rpm = 4400;
+        snap.gpu_rpm = 4200;
+        assert_eq!(compute_fan_rpm_scale(&snap), 4500);
+
+        // High-RPM fan (>6000 RPM) expands headroom cleanly in 500 RPM steps (zero clipping!)
+        snap.fan_writable_ceiling = 55;
+        snap.cpu_rpm = 6800;
+        snap.gpu_rpm = 6100;
+        assert_eq!(compute_fan_rpm_scale(&snap), 7000);
+
+        // Zero-ceiling safety floor (>= 1, zero div-by-zero)
+        let zero_snap = MonitorSnapshot {
+            fan_writable_ceiling: 0,
+            cpu_rpm: 0,
+            gpu_rpm: 0,
+            ..Default::default()
+        };
+        assert!(compute_fan_rpm_scale(&zero_snap) >= 1);
+
+        // Verify UI synchronization pushes dynamic progress, scale, and available refresh rates
+        let w = create_test_window();
+        let cs = Rc::new(RefCell::new(CurveEditorState::default()));
+        let (tx, _rx) = mpsc::channel();
+        apply_snapshot_to_ui(&w, None, &snap, &cs, &tx);
+
+        assert_eq!(w.get_fan_rpm_scale(), 7000);
+        assert!((w.get_cpu_rpm_progress() - (6800.0 / 7000.0)).abs() < 0.001);
+        assert!((w.get_gpu_rpm_progress() - (6100.0 / 7000.0)).abs() < 0.001);
+        assert!(w.get_cpu_rpm_progress() < 1.0);
+        assert_eq!(w.get_available_refresh_rates().row_count(), 4);
+        assert_eq!(w.get_available_refresh_rates().row_data(0), Some(60));
+        assert_eq!(w.get_available_refresh_rates().row_data(3), Some(240));
     }
 }

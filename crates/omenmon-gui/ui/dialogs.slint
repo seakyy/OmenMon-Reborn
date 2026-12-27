@@ -1,4 +1,5 @@
 import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
 import { Card, AuroraButton, AuroraCheckBox, AuroraInput } from "common.slint";
 
 export component DialogOverlays inherits Rectangle {
@@ -25,6 +26,7 @@ export component DialogOverlays inherits Rectangle {
     in property <string> diag-title: "Diagnostics & Hardware Contribution";
     in property <string> diag-markdown: "";
     in-out property <bool> diag-include-serial: false;
+    in-out property <bool> diag-is-probe: false;
     in-out property <string> diag-save-path: "OmenMon-Diag.md";
 
     // About / Board info
@@ -69,6 +71,7 @@ export component DialogOverlays inherits Rectangle {
         y: (parent.height - self.height) / 2;
         width: Math.min(680px, parent.width - 48px);
         height: Math.min(500px, parent.height - 48px);
+        border-radius: Theme.r-lg;
 
         VerticalLayout {
             padding: 20px;
@@ -78,7 +81,7 @@ export component DialogOverlays inherits Rectangle {
                 alignment: space-between;
                 Text {
                     text: "Auto-Calibration Wizard (4-Step EC Sweep)";
-                    color: #f5f7fb;
+                    color: Theme.fg-0;
                     font-size: 16px;
                     font-weight: 700;
                 }
@@ -93,22 +96,24 @@ export component DialogOverlays inherits Rectangle {
                 text: root.has-max-fan-freeze
                     ? "Freeze-safe profile active: sweep steps capped strictly below 100% (0%, 30%, 70%, 95%) with automatic fan state restore."
                     : "Sweeps fans through 0%, 30%, 70%, 100% plus return-to-idle verification to detect tachometer registers & save OmenMon-AutoCal.xml.";
-                color: #9ca3af;
+                color: Theme.fg-2;
                 font-size: 11px;
                 wrap: word-wrap;
             }
 
             Rectangle {
                 height: 10px;
-                background: #1e2440;
+                background: Theme.bg-3;
                 border-radius: 5px;
+                clip: true;
                 Rectangle {
                     x: 0px;
                     y: 0px;
                     width: parent.width * (Math.min(100, Math.max(0, root.autocal-percent)) / 100);
                     height: parent.height;
-                    background: #03ef9b;
+                    background: Theme.aurora-grad;
                     border-radius: 5px;
+                    animate width { duration: 150ms; easing: ease-out; }
                 }
             }
 
@@ -116,15 +121,15 @@ export component DialogOverlays inherits Rectangle {
                 alignment: space-between;
                 Text {
                     text: root.autocal-detail;
-                    color: #e5e7eb;
+                    color: Theme.fg-1;
                     font-size: 12px;
                     horizontal-stretch: 1;
                     wrap: word-wrap;
                 }
                 Text {
                     text: root.autocal-percent + "%";
-                    color: #03ef9b;
-                    font-family: "Consolas";
+                    color: Theme.aurora-1;
+                    font-family: Theme.font-mono;
                     font-size: 12px;
                     font-weight: 700;
                 }
@@ -152,20 +157,20 @@ export component DialogOverlays inherits Rectangle {
             }
 
             Rectangle {
-                background: #090d18;
+                background: Theme.bg-input;
                 border-radius: 6px;
                 border-width: 1px;
-                border-color: #232a42;
+                border-color: Theme.hairline;
                 ScrollView {
                     VerticalLayout {
                         padding: 10px;
                         TextInput {
                             read-only: true;
                             wrap: word-wrap;
-                            color: #d1d5db;
-                            selection-background-color: #4182c9;
+                            color: Theme.fg-1;
+                            selection-background-color: Theme.aurora-2;
                             selection-foreground-color: #ffffff;
-                            font-family: "Consolas";
+                            font-family: Theme.font-mono;
                             font-size: 11px;
                             text: root.autocal-report == "" ? "Calibration report will appear here after the sweep finishes." : root.autocal-report;
                         }
@@ -181,6 +186,7 @@ export component DialogOverlays inherits Rectangle {
         y: (parent.height - self.height) / 2;
         width: Math.min(720px, parent.width - 48px);
         height: Math.min(540px, parent.height - 48px);
+        border-radius: Theme.r-lg;
 
         VerticalLayout {
             padding: 20px;
@@ -190,7 +196,7 @@ export component DialogOverlays inherits Rectangle {
                 alignment: space-between;
                 Text {
                     text: root.diag-title;
-                    color: #f5f7fb;
+                    color: Theme.fg-0;
                     font-size: 16px;
                     font-weight: 700;
                     horizontal-stretch: 1;
@@ -209,7 +215,7 @@ export component DialogOverlays inherits Rectangle {
                     text: root.diag-include-serial
                         ? "Warning: Unredacted motherboard serial will be included."
                         : "Serial numbers and local usernames are redacted to [REDACTED] by default.";
-                    color: root.diag-include-serial ? #fbbf24 : #03ef9b;
+                    color: root.diag-include-serial ? Theme.warn-soft : Theme.aurora-1;
                     font-size: 11px;
                     vertical-alignment: center;
                     horizontal-stretch: 1;
@@ -218,6 +224,13 @@ export component DialogOverlays inherits Rectangle {
                 AuroraCheckBox {
                     text: "Include Serial";
                     checked <=> root.diag-include-serial;
+                    toggled => {
+                        if root.diag-is-probe {
+                            root.generate-probe(root.diag-include-serial);
+                        } else {
+                            root.generate-diag(root.diag-include-serial);
+                        }
+                    }
                 }
             }
 
@@ -227,11 +240,17 @@ export component DialogOverlays inherits Rectangle {
                 AuroraButton {
                     text: "Full Diagnostics";
                     primary: true;
-                    clicked => { root.generate-diag(root.diag-include-serial); }
+                    clicked => {
+                        root.diag-is-probe = false;
+                        root.generate-diag(root.diag-include-serial);
+                    }
                 }
                 AuroraButton {
                     text: "Contribute Probe";
-                    clicked => { root.generate-probe(root.diag-include-serial); }
+                    clicked => {
+                        root.diag-is-probe = true;
+                        root.generate-probe(root.diag-include-serial);
+                    }
                 }
                 AuroraButton {
                     text: "Copy";
@@ -244,20 +263,20 @@ export component DialogOverlays inherits Rectangle {
             }
 
             Rectangle {
-                background: #090d18;
+                background: Theme.bg-input;
                 border-radius: 6px;
                 border-width: 1px;
-                border-color: #232a42;
+                border-color: Theme.hairline;
                 ScrollView {
                     VerticalLayout {
                         padding: 10px;
                         TextInput {
                             read-only: true;
                             wrap: word-wrap;
-                            color: #d1d5db;
-                            selection-background-color: #4182c9;
+                            color: Theme.fg-1;
+                            selection-background-color: Theme.aurora-2;
                             selection-foreground-color: #ffffff;
-                            font-family: "Consolas";
+                            font-family: Theme.font-mono;
                             font-size: 11px;
                             text: root.diag-markdown == "" ? "Click Full Diagnostics or Contribute Probe to generate a Markdown bundle." : root.diag-markdown;
                         }
@@ -280,78 +299,89 @@ export component DialogOverlays inherits Rectangle {
         }
     }
 
-    // 3: About Dialog (auto-height safe for long model names)
+    // 3: About Dialog (with Aurora brand gradient hairline accent)
     if root.active-dialog == 3 : Card {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         width: Math.min(520px, parent.width - 48px);
         height: Math.min(self.preferred-height, parent.height - 48px);
+        border-radius: Theme.r-lg;
+        clip: true;
 
         VerticalLayout {
-            padding: 22px;
-            spacing: 10px;
+            spacing: 0px;
 
-            HorizontalLayout {
-                alignment: space-between;
+            Rectangle {
+                height: 3px;
+                background: Theme.aurora-grad;
+            }
+
+            VerticalLayout {
+                padding: 22px;
+                spacing: 10px;
+
                 HorizontalLayout {
-                    spacing: 10px;
-                    Image {
-                        source: @image-url("../../../Resources/Logo128.png");
-                        width: 28px;
-                        height: 28px;
-                        image-fit: contain;
+                    alignment: space-between;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Image {
+                            source: @image-url("../../../Resources/Logo128.png");
+                            width: 28px;
+                            height: 28px;
+                            image-fit: contain;
+                        }
+                        Text {
+                            text: "About OmenMon Reborn";
+                            color: Theme.fg-0;
+                            font-size: 17px;
+                            font-weight: 800;
+                            vertical-alignment: center;
+                        }
                     }
-                    Text {
-                        text: "About OmenMon Reborn";
-                        color: #f5f7fb;
-                        font-size: 17px;
-                        font-weight: 800;
-                        vertical-alignment: center;
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        AuroraButton {
+                            text: "Close";
+                            clicked => { root.active-dialog = 0; }
+                        }
                     }
                 }
-                VerticalLayout {
-                    alignment: center;
-                    horizontal-stretch: 0;
-                    AuroraButton {
-                        text: "Close";
-                        clicked => { root.active-dialog = 0; }
-                    }
-                }
-            }
 
-            Text {
-                text: "Version 2.0.0 — Rust + Slint + PawnIO Hardware Monitor & Control";
-                color: #03ef9b;
-                font-size: 12px;
-                font-weight: 700;
-                wrap: word-wrap;
-            }
-            Text {
-                text: "License: GPL-3.0-or-later\nOriginal OmenMon: Copyright (c) 2023-2024 Piotr Szczepanski\nOmenMon-Reborn: Copyright (c) 2026 OmenMon Contributors\nRepository: https://github.com/seakyy/OmenMon-Reborn";
-                color: #d1d5db;
-                font-size: 11px;
-                wrap: word-wrap;
-            }
-            Rectangle { height: 1px; background: #232a42; }
-            Text {
-                text: "System: " + root.product-name
-                    + "\nBoard ID: " + root.board-id + " (" + root.preset-display-name + ")"
-                    + "\nBIOS WMI: " + (root.bios-available ? "Connected" : "Unavailable")
-                    + "   |   EC (PawnIO): " + (root.ec-available ? "Connected" : "Unavailable");
-                color: #9ca3af;
-                font-family: "Consolas";
-                font-size: 11px;
-                wrap: word-wrap;
-            }
-            HorizontalLayout {
-                alignment: end;
-                spacing: 8px;
-                AuroraButton {
-                    text: "Open Help & Manual (F1)";
-                    primary: true;
-                    clicked => {
-                        root.active-dialog = 0;
-                        root.open-help-manual();
+                Text {
+                    text: "Version 2.0.0 — Rust + Slint + PawnIO Hardware Monitor & Control";
+                    color: Theme.aurora-1;
+                    font-size: 12px;
+                    font-weight: 700;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: "License: GPL-3.0-or-later\nOriginal OmenMon: Copyright (c) 2023-2024 Piotr Szczepanski\nOmenMon-Reborn: Copyright (c) 2026 OmenMon Contributors\nRepository: https://github.com/seakyy/OmenMon-Reborn";
+                    color: Theme.fg-1;
+                    font-size: 11px;
+                    wrap: word-wrap;
+                }
+                Rectangle { height: 1px; background: Theme.hairline; }
+                Text {
+                    text: "System: " + root.product-name
+                        + "\nBoard ID: " + root.board-id + " (" + root.preset-display-name + ")"
+                        + "\nBIOS WMI: " + (root.bios-available ? "Connected" : "Unavailable")
+                        + "   |   EC (PawnIO): " + (root.ec-available ? "Connected" : "Unavailable");
+                    color: Theme.fg-2;
+                    font-family: Theme.font-mono;
+                    font-size: 11px;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    AuroraButton {
+                        text: "Open Help & Manual (F1)";
+                        primary: true;
+                        clicked => {
+                            root.active-dialog = 0;
+                            root.open-help-manual();
+                        }
                     }
                 }
             }
@@ -364,6 +394,7 @@ export component DialogOverlays inherits Rectangle {
         y: (parent.height - self.height) / 2;
         width: Math.min(520px, parent.width - 48px);
         height: Math.min(self.preferred-height, parent.height - 48px);
+        border-radius: Theme.r-lg;
         border-color: #ea580c;
 
         VerticalLayout {
@@ -372,14 +403,14 @@ export component DialogOverlays inherits Rectangle {
 
             Text {
                 text: "Fan Safety Warning — Board " + root.board-id;
-                color: #fbbf24;
+                color: Theme.warn-soft;
                 font-size: 16px;
                 font-weight: 800;
                 wrap: word-wrap;
             }
             Text {
                 text: "Model " + root.board-id + " has a known HP firmware issue where setting fans to true 100% via BIOS Max Fan can lock the Embedded Controller until a hard reboot.\n\nOmenMon will instead engage the freeze-safe maximum ceiling (98% — Level " + root.fan-writable-ceiling + "/55) and cleanly release it when turned off.";
-                color: #e5e7eb;
+                color: Theme.fg-1;
                 font-size: 12px;
                 wrap: word-wrap;
             }
@@ -408,7 +439,8 @@ export component DialogOverlays inherits Rectangle {
         y: (parent.height - self.height) / 2;
         width: Math.min(460px, parent.width - 48px);
         height: Math.min(self.preferred-height, parent.height - 48px);
-        border-color: #4182c9;
+        border-radius: Theme.r-lg;
+        border-color: Theme.aurora-2;
 
         VerticalLayout {
             padding: 22px;
@@ -416,13 +448,13 @@ export component DialogOverlays inherits Rectangle {
 
             Text {
                 text: "Restart Windows Now?";
-                color: #f5f7fb;
+                color: Theme.fg-0;
                 font-size: 16px;
                 font-weight: 800;
             }
             Text {
                 text: "Switching the hardware GPU MUX mode takes effect on the next boot. Save all open work before restarting.";
-                color: #d1d5db;
+                color: Theme.fg-1;
                 font-size: 12px;
                 wrap: word-wrap;
             }
@@ -451,7 +483,8 @@ export component DialogOverlays inherits Rectangle {
         y: (parent.height - self.height) / 2;
         width: Math.min(540px, parent.width - 48px);
         height: Math.min(self.preferred-height, parent.height - 48px);
-        border-color: #4182c9;
+        border-radius: Theme.r-lg;
+        border-color: Theme.aurora-2;
 
         VerticalLayout {
             padding: 22px;
@@ -459,14 +492,14 @@ export component DialogOverlays inherits Rectangle {
 
             Text {
                 text: "Unknown HP Model Detected (" + root.board-id + ")";
-                color: #f5f7fb;
+                color: Theme.fg-0;
                 font-size: 16px;
                 font-weight: 800;
                 wrap: word-wrap;
             }
             Text {
                 text: "Motherboard " + root.board-id + " is not in the built-in OmenMon.xml database yet.\n\nYou can run a strictly read-only EC heuristic scan (zero hardware writes) to verify whether your laptop matches the standard register layout and save it automatically, or run the 4-step Auto-Calibration Wizard.";
-                color: #d1d5db;
+                color: Theme.fg-1;
                 font-size: 12px;
                 wrap: word-wrap;
             }
@@ -480,6 +513,8 @@ export component DialogOverlays inherits Rectangle {
                 AuroraButton {
                     text: "Contribute";
                     clicked => {
+                        root.diag-include-serial = false;
+                        root.diag-is-probe = true;
                         root.active-dialog = 2;
                         root.generate-probe(false);
                     }
@@ -506,7 +541,8 @@ export component DialogOverlays inherits Rectangle {
         y: (parent.height - self.height) / 2;
         width: Math.min(480px, parent.width - 48px);
         height: Math.min(self.preferred-height, parent.height - 48px);
-        border-color: #ef4444;
+        border-radius: Theme.r-lg;
+        border-color: Theme.danger-btn;
 
         VerticalLayout {
             padding: 22px;
@@ -514,13 +550,13 @@ export component DialogOverlays inherits Rectangle {
 
             Text {
                 text: "Reset Settings to Safe Defaults?";
-                color: #f5f7fb;
+                color: Theme.fg-0;
                 font-size: 16px;
                 font-weight: 800;
             }
             Text {
                 text: "This restores recommended hardware safety guards (Battery Glitch, AC Flicker, Battery-Safe Keep-Alive), default sensor toggles (TNT2–TNT5 off), OMEN Key behavior, and UI preferences.\n\nYour built-in and detected motherboard database will be preserved.";
-                color: #d1d5db;
+                color: Theme.fg-1;
                 font-size: 12px;
                 wrap: word-wrap;
             }

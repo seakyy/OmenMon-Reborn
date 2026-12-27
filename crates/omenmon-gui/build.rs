@@ -3,6 +3,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../../Resources/Icon.ico");
     println!("cargo:rerun-if-changed=../../Resources/Logo.png");
     println!("cargo:rerun-if-changed=../../Resources/Logo128.png");
+    println!("cargo:rerun-if-changed=../../Resources/IoMon.ttf");
     println!("cargo:rerun-if-changed=../../OmenMon.manifest");
 
     slint_build::compile("ui/main.slint").expect("Failed to compile Slint UI");

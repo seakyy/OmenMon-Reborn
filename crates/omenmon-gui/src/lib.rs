@@ -81,19 +81,53 @@ mod visual_tests {
         w.set_cpu_temp_str("68".into());
         w.set_cpu_temp_progress(0.68);
         w.set_cpu_temp_raw(68);
+        w.set_cpu_temp_spark_line(
+            "M 0.0 21.0 L 66.7 19.0 L 133.3 17.5 L 200.0 15.0 L 266.7 13.5 L 333.3 11.0 L 400.0 12.4".into(),
+        );
+        w.set_cpu_temp_spark_fill(
+            "M 0.0 21.0 L 66.7 19.0 L 133.3 17.5 L 200.0 15.0 L 266.7 13.5 L 333.3 11.0 L 400.0 12.4 L 400.0 30.0 L 0.0 30.0 Z".into(),
+        );
         w.set_gpu_parked(false);
         w.set_gpu_temp_observed(true);
         w.set_gpu_temp_str("61".into());
         w.set_gpu_temp_progress(0.61);
         w.set_gpu_temp_raw(61);
+        w.set_gpu_temp_spark_line(
+            "M 0.0 22.0 L 66.7 20.5 L 133.3 19.2 L 200.0 17.8 L 266.7 16.4 L 333.3 15.2 L 400.0 14.7".into(),
+        );
+        w.set_gpu_temp_spark_fill(
+            "M 0.0 22.0 L 66.7 20.5 L 133.3 19.2 L 200.0 17.8 L 266.7 16.4 L 333.3 15.2 L 400.0 14.7 L 400.0 30.0 L 0.0 30.0 Z".into(),
+        );
         w.set_cpu_rpm_str("3400".into());
-        w.set_cpu_rpm_progress(3400.0 / 6000.0);
+        w.set_cpu_rpm_progress(3400.0 / 5500.0);
+        w.set_cpu_rpm_spark_line(
+            "M 0.0 23.0 L 66.7 21.0 L 133.3 18.5 L 200.0 16.0 L 266.7 14.2 L 333.3 13.5 L 400.0 13.3".into(),
+        );
+        w.set_cpu_rpm_spark_fill(
+            "M 0.0 23.0 L 66.7 21.0 L 133.3 18.5 L 200.0 16.0 L 266.7 14.2 L 333.3 13.5 L 400.0 13.3 L 400.0 30.0 L 0.0 30.0 Z".into(),
+        );
         w.set_gpu_rpm_str("3600".into());
-        w.set_gpu_rpm_progress(3600.0 / 6000.0);
+        w.set_gpu_rpm_progress(3600.0 / 5500.0);
+        w.set_fan_rpm_scale(5500);
+        w.set_gpu_rpm_spark_line(
+            "M 0.0 22.5 L 66.7 19.8 L 133.3 17.4 L 200.0 15.2 L 266.7 13.4 L 333.3 12.6 L 400.0 12.4".into(),
+        );
+        w.set_gpu_rpm_spark_fill(
+            "M 0.0 22.5 L 66.7 19.8 L 133.3 17.4 L 200.0 15.2 L 266.7 13.4 L 333.3 12.6 L 400.0 12.4 L 400.0 30.0 L 0.0 30.0 Z".into(),
+        );
+        w.set_fan_countdown_secs(240);
+        w.set_adapter_status_str("AC OK".into());
+        w.set_adapter_ok(true);
+        w.set_throttling_active(false);
         w.set_fan_level_cpu(34);
         w.set_fan_level_gpu(36);
         w.set_fan_writable_ceiling(55);
+        w.set_manual_fan_linked(true);
+        w.set_manual_fan_cpu_percent(62);
+        w.set_manual_fan_gpu_percent(62);
         w.set_manual_fan_percent(62);
+        w.set_memory_xmp_supported(true);
+        w.set_kbd_anim_supported(false);
         w.set_current_fan_mode("Performance".into());
         w.set_active_fan_program("Power".into());
         w.set_fan_program_names(ModelRc::new(VecModel::from(vec![
@@ -135,6 +169,7 @@ mod visual_tests {
         w.set_current_refresh_hz(165);
         w.set_preset_refresh_high(165);
         w.set_preset_refresh_low(60);
+        w.set_available_refresh_rates(ModelRc::new(VecModel::from(vec![60, 144, 165, 240])));
         w.set_battery_care_available(true);
         w.set_battery_care_setting_name("Adaptive Battery Extender".into());
         w.set_is_adaptive_extender_only(true);
@@ -259,6 +294,7 @@ mod visual_tests {
         for &(tab_idx, adv_mode, filename) in tabs {
             main_window.set_advanced_mode(adv_mode);
             main_window.set_active_tab(tab_idx);
+            advance_headless_clock(250);
             let (checksum, rgba) = render_and_check(&sw_window, W, H, &mut buf);
             assert_ne!(
                 checksum,
@@ -292,9 +328,17 @@ mod visual_tests {
         let mut prev_dlg = 0u64;
         for dlg in 1..=7 {
             main_window.set_active_dialog(dlg);
-            let (dlg_cs, _) = render_and_check(&sw_window, W, H, &mut buf);
+            let (dlg_cs, dlg_rgba) = render_and_check(&sw_window, W, H, &mut buf);
             assert_ne!(dlg_cs, prev_dlg, "Dialog {} rendered identically", dlg);
             prev_dlg = dlg_cs;
+
+            if let Some(ref dir) = out_dir {
+                std::fs::create_dir_all(dir).expect("Create snapshot dir");
+                let img = image::RgbaImage::from_raw(W as u32, H as u32, dlg_rgba)
+                    .expect("Build RGBA image");
+                img.save(dir.join(format!("dialog{}.png", dlg - 1)))
+                    .expect("Save rendered dialog PNG snapshot");
+            }
         }
         main_window.set_active_dialog(2);
         let (dlg2_no_toast, _) = render_and_check(&sw_window, W, H, &mut buf);
@@ -320,7 +364,15 @@ mod visual_tests {
         for &(tab_idx, adv_mode, _) in tabs {
             main_window.set_advanced_mode(adv_mode);
             main_window.set_active_tab(tab_idx);
-            let _ = render_and_check(&sw_window, NW, NH, &mut narrow_buf);
+            advance_headless_clock(250);
+            let (_, narrow_rgba) = render_and_check(&sw_window, NW, NH, &mut narrow_buf);
+            if let Some(ref dir) = out_dir {
+                std::fs::create_dir_all(dir).expect("Create snapshot dir");
+                let img = image::RgbaImage::from_raw(NW as u32, NH as u32, narrow_rgba)
+                    .expect("Build RGBA image");
+                img.save(dir.join(format!("narrow_tab{}.png", tab_idx)))
+                    .expect("Save rendered narrow tab PNG snapshot");
+            }
         }
         for dlg in [1, 2, 3, 6] {
             main_window.set_active_dialog(dlg);
@@ -388,7 +440,7 @@ mod visual_tests {
         advance_headless_clock(500);
         let (dash_zero_cs, _) = render_and_check(&sw, W, H, &mut buf);
         let dragged_fan =
-            drag_slider_probe(&sw, (W, H), &mut buf, 450..=660, (260.0, 900.0), || {
+            drag_slider_probe(&sw, (W, H), &mut buf, 540..=660, (300.0, 900.0), || {
                 w.get_manual_fan_percent() > 20
             });
         assert!(dragged_fan, "Should drag manual_fan_percent slider thumb");
@@ -574,7 +626,7 @@ mod visual_tests {
         let (_, rgba) = render_and_check(&sw, W, H, &mut buf);
 
         // Scan x=165 (right side of NavItem pill, clear of text/glyph) across Dashboard -> gap -> Fan Curves
-        let sidebar_bg = (0x0du8, 0x12u8, 0x22u8);
+        let sidebar_bg = (0x0fu8, 0x14u8, 0x26u8);
         let is_bg = |rgb: (u8, u8, u8)| {
             rgb.0.abs_diff(sidebar_bg.0) <= 2
                 && rgb.1.abs_diff(sidebar_bg.1) <= 2
@@ -643,7 +695,7 @@ mod visual_tests {
         let mut buf = vec![PremultipliedRgbaColor::default(); W * H];
         let (_, base_rgba) = render_and_check(&sw, W, H, &mut buf);
 
-        // 1. OSD Toast must render compactly near y=54..220 (never 100%-height tower!)
+        // 1. OSD Toast must render compactly in bottom-right (never obscuring top-right CTAs or exploding!)
         w.set_toast_title("Clipboard Error".into());
         w.set_toast_body("Compact toast regression check.".into());
         w.set_toast_is_warning(true);
@@ -653,18 +705,23 @@ mod visual_tests {
         let mut min_y = H;
         let mut max_y = 0usize;
         for y in 0..H {
-            for x in 720..1090 {
+            for x in 680..1090 {
                 if px_at(&toast_rgba, W, x, y) != px_at(&base_rgba, W, x, y) {
                     min_y = min_y.min(y);
                     max_y = max_y.max(y);
                 }
             }
         }
-        assert!(min_y <= 60 && max_y > min_y + 40, "Toast must be visibly drawn near top-right (min_y={}, max_y={})", min_y, max_y);
         assert!(
-            max_y < 220,
-            "OSD Toast must remain compact (max_y={} >= 220 indicates full-height explosion!)",
+            min_y >= 540 && max_y > min_y + 40 && max_y < H,
+            "Toast must render compactly at bottom-right without touching top-right CTAs (min_y={}, max_y={})",
+            min_y,
             max_y
+        );
+        assert!(
+            max_y - min_y < 140,
+            "OSD Toast must remain compact (height={} >= 140 indicates explosion!)",
+            max_y - min_y
         );
         w.set_toast_visible(false);
 
@@ -693,6 +750,28 @@ mod visual_tests {
             }
         }
         assert!(lower_diff > 500, "Floating Notice banner must render visibly at bottom-right");
+
+        // 2b. OSD Toast stacks cleanly above Floating Warning Notice when both are visible
+        w.set_toast_visible(true);
+        let (_, both_rgba) = render_and_check(&sw, W, H, &mut buf);
+        let mut stacked_min_y = H;
+        let mut stacked_max_y = 0usize;
+        for y in 0..H {
+            for x in 680..1090 {
+                if px_at(&both_rgba, W, x, y) != px_at(&warn_rgba, W, x, y) {
+                    stacked_min_y = stacked_min_y.min(y);
+                    stacked_max_y = stacked_max_y.max(y);
+                }
+            }
+        }
+        assert!(
+            stacked_min_y >= 460 && stacked_max_y < min_y,
+            "Toast must stack cleanly above bottom-right warning notice (stacked={}..{}, solo_min={})",
+            stacked_min_y,
+            stacked_max_y,
+            min_y
+        );
+        w.set_toast_visible(false);
         w.set_last_warning("".into());
 
         // 3. All 5 previously-exploded auto-height modals (3..=7) must preserve dark top & bottom scrim margins
@@ -785,9 +864,16 @@ mod visual_tests {
         });
         w.set_active_tab(0);
         let _ = render_and_check(&sw, W, H, &mut buf);
+        // Scroll Dashboard ScrollView down so Thermal Sensors card sits squarely in viewport
+        sw.dispatch_event(WindowEvent::PointerScrolled {
+            position: LogicalPosition::new(600.0, 400.0),
+            delta_x: 0.0,
+            delta_y: -360.0,
+        });
+        let _ = render_and_check(&sw, W, H, &mut buf);
         let mut clicked_sensors = false;
-        for y in (600..=700).step_by(8) {
-            click_logical(&sw, 1005.0, y as f32);
+        for y in (500..=690).step_by(8) {
+            click_logical(&sw, 995.0, y as f32);
             let _ = render_and_check(&sw, W, H, &mut buf);
             if w.get_show_all_sensors() {
                 clicked_sensors = true;
@@ -807,5 +893,235 @@ mod visual_tests {
         });
         w.invoke_toggle_advanced_mode(true);
         assert_eq!(adv_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_aurora_slider_keyboard_step_independent_cpu_gpu_and_dragging_invariant() {
+        const W: usize = 1100;
+        const H: usize = 720;
+        let (w, sw) = create_headless_window(W as u32, H as u32);
+        populate_demo_state(&w);
+        w.set_active_tab(0);
+        w.set_manual_fan_linked(false);
+        w.set_manual_fan_cpu_percent(20);
+        w.set_manual_fan_gpu_percent(30);
+        w.set_manual_fan_percent(30);
+        w.show().expect("Show headless window");
+
+        let last_pair = Arc::new(std::sync::Mutex::new((0i32, 0i32)));
+        let last_pair_cb = Arc::clone(&last_pair);
+        w.on_set_manual_fan_percents(move |cpu, gpu| {
+            *last_pair_cb.lock().unwrap() = (cpu, gpu);
+        });
+
+        let mut buf = vec![PremultipliedRgbaColor::default(); W * H];
+        let _ = render_and_check(&sw, W, H, &mut buf);
+
+        // Drag CPU AuroraSlider while unlinked -> GPU must remain 30%, CPU increases > 50%, dragging clears!
+        let mut cpu_slider_y = None;
+        for y in (540..=660).step_by(6) {
+            let yf = y as f32;
+            sw.dispatch_event(WindowEvent::PointerPressed {
+                position: LogicalPosition::new(320.0, yf),
+                button: PointerEventButton::Left,
+            });
+            sw.dispatch_event(WindowEvent::PointerMoved {
+                position: LogicalPosition::new(780.0, yf),
+            });
+            let _ = render_and_check(&sw, W, H, &mut buf);
+            if w.get_manual_fan_cpu_percent() > 50 {
+                assert!(w.get_manual_fan_dragging(), "dragging must be true while pointer held");
+                sw.dispatch_event(WindowEvent::PointerReleased {
+                    position: LogicalPosition::new(780.0, yf),
+                    button: PointerEventButton::Left,
+                });
+                let _ = render_and_check(&sw, W, H, &mut buf);
+                cpu_slider_y = Some(yf);
+                break;
+            }
+            sw.dispatch_event(WindowEvent::PointerReleased {
+                position: LogicalPosition::new(780.0, yf),
+                button: PointerEventButton::Left,
+            });
+            let _ = render_and_check(&sw, W, H, &mut buf);
+        }
+        assert!(cpu_slider_y.is_some(), "Should drag independent CPU AuroraSlider");
+        assert!(!w.get_manual_fan_dragging(), "dragging must clear on pointer release");
+        let cpu_after_drag = w.get_manual_fan_cpu_percent();
+        assert_eq!(w.get_manual_fan_gpu_percent(), 30, "Unlinked GPU slider must stay at 30%");
+        assert_eq!(*last_pair.lock().unwrap(), (cpu_after_drag, 30));
+
+        // Keyboard step on focused AuroraSlider: RightArrow +1, PageUp +5, dragging stays false
+        let right_key: SharedString = slint::platform::Key::RightArrow.into();
+        sw.dispatch_event(WindowEvent::KeyPressed { text: right_key.clone() });
+        sw.dispatch_event(WindowEvent::KeyReleased { text: right_key });
+        let _ = render_and_check(&sw, W, H, &mut buf);
+        assert_eq!(w.get_manual_fan_cpu_percent(), (cpu_after_drag + 1).min(100));
+        assert!(!w.get_manual_fan_dragging(), "Keyboard step must never leave dragging stuck");
+
+        let page_up: SharedString = slint::platform::Key::PageUp.into();
+        sw.dispatch_event(WindowEvent::KeyPressed { text: page_up.clone() });
+        sw.dispatch_event(WindowEvent::KeyReleased { text: page_up });
+        let _ = render_and_check(&sw, W, H, &mut buf);
+        assert_eq!(w.get_manual_fan_cpu_percent(), (cpu_after_drag + 6).min(100));
+        assert_eq!(*last_pair.lock().unwrap(), (w.get_manual_fan_cpu_percent(), 30));
+    }
+
+    #[test]
+    fn test_sparklines_6_row_keyboard_and_collapsed_experimental_anim_section() {
+        const W: usize = 1100;
+        const H: usize = 720;
+        let (w, sw) = create_headless_window(W as u32, H as u32);
+        populate_demo_state(&w);
+        w.show().expect("Show headless window");
+        let mut buf = vec![PremultipliedRgbaColor::default(); W * H];
+
+        // 1. Dashboard sparklines visually render (differs from cleared paths)
+        w.set_active_tab(0);
+        let (with_sparks, _) = render_and_check(&sw, W, H, &mut buf);
+        w.set_cpu_temp_spark_line("".into());
+        w.set_cpu_temp_spark_fill("".into());
+        w.set_gpu_temp_spark_line("".into());
+        w.set_gpu_temp_spark_fill("".into());
+        let (no_sparks, _) = render_and_check(&sw, W, H, &mut buf);
+        assert_ne!(with_sparks, no_sparks, "Sparkline SVG paths must visibly render on Dashboard");
+
+        // 2. Lighting 6-row vector keyboard selects canonical zones (Right=0 on right edge, WASD=3)
+        w.set_active_tab(3);
+        w.set_selected_rgb_zone(3);
+        let _ = render_and_check(&sw, W, H, &mut buf);
+        // Click a keycap on the far right of Row 2/3 (Zone 0 = Right)
+        let mut selected_right = false;
+        for y in (130..=230).step_by(12) {
+            click_logical(&sw, 1000.0, y as f32);
+            let _ = render_and_check(&sw, W, H, &mut buf);
+            if w.get_selected_rgb_zone() == 0 {
+                selected_right = true;
+                break;
+            }
+        }
+        assert!(selected_right, "Clicking right-side keycaps in 6-row matrix must select Zone 0");
+
+        // 3. Collapsed Experimental AnimTable section toggles Show chip only in advanced_mode
+        w.set_advanced_mode(false);
+        let (normal_lighting_cs, _) = render_and_check(&sw, W, H, &mut buf);
+        w.set_advanced_mode(true);
+        let (adv_lighting_cs, _) = render_and_check(&sw, W, H, &mut buf);
+        assert_ne!(
+            normal_lighting_cs, adv_lighting_cs,
+            "Enabling advanced_mode must expose Experimental Firmware Effects Show control"
+        );
+    }
+
+    #[test]
+    fn test_refresh_rate_quick_pick_chips_and_lighting_preset_delete_ux() {
+        const W: usize = 1100;
+        const H: usize = 720;
+        let (w, sw) = create_headless_window(W as u32, H as u32);
+        populate_demo_state(&w);
+        w.show().expect("Show headless window");
+        let mut buf = vec![PremultipliedRgbaColor::default(); W * H];
+
+        // 1. Power & GPU Display Refresh Rate quick-pick chips (both <=4 and >4 scrolling + 880x600)
+        let picked_hz = Arc::new(AtomicU64::new(0));
+        let picked_cb = Arc::clone(&picked_hz);
+        w.on_set_refresh_rate(move |hz| {
+            picked_cb.store(hz as u64, Ordering::SeqCst);
+        });
+        w.set_active_tab(2);
+        w.set_available_refresh_rates(ModelRc::new(VecModel::from(vec![60, 144, 165, 240])));
+        let (with_chips_cs, _) = render_and_check(&sw, W, H, &mut buf);
+        w.set_available_refresh_rates(ModelRc::new(VecModel::from(Vec::<i32>::new())));
+        let (no_chips_cs, _) = render_and_check(&sw, W, H, &mut buf);
+        assert_ne!(
+            with_chips_cs, no_chips_cs,
+            "Detected refresh rate chips must render visibly in DisplayCard"
+        );
+        // Many refresh rates (>4) scroll cleanly at both 1100x720 and narrow 880x600
+        w.set_available_refresh_rates(ModelRc::new(VecModel::from(vec![
+            48, 60, 90, 120, 144, 165, 240,
+        ])));
+        let _ = render_and_check(&sw, W, H, &mut buf);
+        sw.set_size(PhysicalSize::new(880, 600));
+        let mut narrow_buf = vec![PremultipliedRgbaColor::default(); 880 * 600];
+        let _ = render_and_check(&sw, 880, 600, &mut narrow_buf);
+        sw.set_size(PhysicalSize::new(W as u32, H as u32));
+        w.invoke_set_refresh_rate(240);
+        assert_eq!(picked_hz.load(Ordering::SeqCst), 240);
+
+        // 2. Lighting Color Presets: select -> confirm delete -> clears selected & input cleanly
+        let deleted_name = Arc::new(std::sync::Mutex::new(String::new()));
+        let deleted_cb = Arc::clone(&deleted_name);
+        w.on_delete_color_preset(move |name| {
+            *deleted_cb.lock().unwrap() = name.to_string();
+        });
+        w.set_active_tab(3);
+        w.set_selected_preset_name("".into());
+        w.set_preset_name_input("".into());
+        let _ = render_and_check(&sw, W, H, &mut buf);
+
+        // Scroll Lighting tab down so Color Presets card sits cleanly in viewport
+        sw.dispatch_event(WindowEvent::PointerScrolled {
+            position: LogicalPosition::new(600.0, 400.0),
+            delta_x: 0.0,
+            delta_y: -320.0,
+        });
+        let _ = render_and_check(&sw, W, H, &mut buf);
+
+        // Click first preset chip ("DefaultApp") in the Presets row
+        let mut selected_chip = false;
+        for y in (420..=600).step_by(10) {
+            click_logical(&sw, 325.0, y as f32);
+            let _ = render_and_check(&sw, W, H, &mut buf);
+            if w.get_selected_preset_name().as_str() == "DefaultApp" {
+                selected_chip = true;
+                break;
+            }
+        }
+        assert!(selected_chip, "Clicking DefaultApp preset chip must select it");
+        assert_eq!(w.get_preset_name_input().as_str(), "DefaultApp");
+        assert!(
+            deleted_name.lock().unwrap().is_empty(),
+            "Selecting a preset must never trigger deletion"
+        );
+
+        // First click on Delete Selected arms confirmation without deleting yet
+        let mut clicked_delete_y = None;
+        for y in (470..=660).step_by(10) {
+            let (before_cs, _) = render_and_check(&sw, W, H, &mut buf);
+            click_logical(&sw, 995.0, y as f32);
+            let (after_cs, _) = render_and_check(&sw, W, H, &mut buf);
+            if after_cs != before_cs && deleted_name.lock().unwrap().is_empty() {
+                // Verify second click on the armed button confirms & clears input
+                let mut confirmed = false;
+                for cy in ((y - 10)..=(y + 70)).step_by(10) {
+                    click_logical(&sw, 995.0, cy as f32);
+                    let _ = render_and_check(&sw, W, H, &mut buf);
+                    if !deleted_name.lock().unwrap().is_empty() {
+                        confirmed = true;
+                        clicked_delete_y = Some(cy);
+                        break;
+                    }
+                }
+                if confirmed {
+                    break;
+                }
+            }
+        }
+        assert!(
+            clicked_delete_y.is_some(),
+            "Two-step delete confirmation must invoke delete_color_preset"
+        );
+        assert_eq!(deleted_name.lock().unwrap().as_str(), "DefaultApp");
+        assert_eq!(
+            w.get_selected_preset_name().as_str(),
+            "",
+            "selected-preset-name must clear after deletion"
+        );
+        assert_eq!(
+            w.get_preset_name_input().as_str(),
+            "",
+            "preset-name-input must clear after deletion (zero lingering text)"
+        );
     }
 }

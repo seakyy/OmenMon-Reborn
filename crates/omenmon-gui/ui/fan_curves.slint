@@ -1,7 +1,9 @@
 import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
 import { Card, ActionChip, AuroraButton, AuroraSwitch, AuroraInput, PillBadge, CurvePointItem } from "common.slint";
 
 export component FanCurvesView inherits VerticalLayout {
+    in property <bool> compact-layout: false;
     in property <[string]> fan-program-names;
     in-out property <string> selected-program-name: "Power";
     in property <string> active-fan-program: "";
@@ -20,6 +22,7 @@ export component FanCurvesView inherits VerticalLayout {
     in-out property <int> hover-temp: 0;
     in-out property <int> hover-level: 0;
     in-out property <bool> show-direct-xml-path: false;
+    in-out property <string> pending-select-program: "";
 
     in-out property <string> new-program-name: "";
     in-out property <string> new-point-temp: "60";
@@ -60,6 +63,20 @@ export component FanCurvesView inherits VerticalLayout {
         return root.fmt-temp(c);
     }
 
+    function request-select-program(name: string) {
+        if name == root.selected-program-name {
+            root.pending-select-program = "";
+            return;
+        }
+        if root.curve-dirty {
+            root.pending-select-program = name;
+        } else {
+            root.pending-select-program = "";
+            root.selected-program-name = name;
+            root.select-program(name);
+        }
+    }
+
     spacing: 14px;
 
     // Card 1: Fan Programs & Profile Metadata
@@ -75,7 +92,7 @@ export component FanCurvesView inherits VerticalLayout {
                     spacing: 8px;
                     Text {
                         text: "Fan Programs & Custom Curves";
-                        color: #f5f7fb;
+                        color: Theme.fg-0;
                         font-size: 15px;
                         font-weight: 700;
                         vertical-alignment: center;
@@ -85,7 +102,7 @@ export component FanCurvesView inherits VerticalLayout {
                         horizontal-stretch: 0;
                         PillBadge {
                             text: "● Unsaved Changes";
-                            accent: #f59e0b;
+                            accent: Theme.warn;
                         }
                     }
                 }
@@ -104,20 +121,17 @@ export component FanCurvesView inherits VerticalLayout {
                 }
             }
 
-            // Program selector chips (direct row when <= 6, compact scroll strip when > 6)
-            if root.fan-program-names.length <= 6 : HorizontalLayout {
+            // Program selector chips (scroll strip kicks in early at compact widths to avoid 880px overflow)
+            if (root.compact-layout ? root.fan-program-names.length <= 3 : root.fan-program-names.length <= 5) : HorizontalLayout {
                 spacing: 8px;
                 alignment: start;
                 for name in root.fan-program-names : ActionChip {
                     text: name == root.active-fan-program ? name + " (ACTIVE)" : name;
                     active: name == root.selected-program-name;
-                    clicked => {
-                        root.selected-program-name = name;
-                        root.select-program(name);
-                    }
+                    clicked => { root.request-select-program(name); }
                 }
             }
-            if root.fan-program-names.length > 6 : ScrollView {
+            if (root.compact-layout ? root.fan-program-names.length > 3 : root.fan-program-names.length > 5) : ScrollView {
                 height: 30px;
                 vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                 HorizontalLayout {
@@ -127,9 +141,59 @@ export component FanCurvesView inherits VerticalLayout {
                     for name in root.fan-program-names : ActionChip {
                         text: name == root.active-fan-program ? name + " (ACTIVE)" : name;
                         active: name == root.selected-program-name;
-                        clicked => {
-                            root.selected-program-name = name;
-                            root.select-program(name);
+                        clicked => { root.request-select-program(name); }
+                    }
+                }
+            }
+
+            // Inline unsaved-changes confirmation bar when switching profiles while curve-dirty
+            if root.pending-select-program != "" && root.curve-dirty : Rectangle {
+                background: #2b1f09;
+                border-radius: Theme.r-sm;
+                border-width: 1px;
+                border-color: Theme.warn;
+                HorizontalLayout {
+                    padding: 10px;
+                    spacing: 8px;
+                    alignment: space-between;
+                    Text {
+                        text: "Unsaved changes in '" + root.selected-program-name + "'. Save before switching to '" + root.pending-select-program + "'?";
+                        color: Theme.warn-text;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        horizontal-stretch: 0;
+                        ActionChip {
+                            text: "Save & Switch";
+                            active: true;
+                            clicked => {
+                                root.save-selected-program(
+                                    root.selected-program-name,
+                                    root.editing-fan-mode,
+                                    root.editing-gpu-power,
+                                );
+                                root.selected-program-name = root.pending-select-program;
+                                root.select-program(root.pending-select-program);
+                                root.pending-select-program = "";
+                            }
+                        }
+                        ActionChip {
+                            text: "Discard";
+                            active-accent: Theme.danger-btn;
+                            clicked => {
+                                root.curve-dirty = false;
+                                root.selected-program-name = root.pending-select-program;
+                                root.select-program(root.pending-select-program);
+                                root.pending-select-program = "";
+                            }
+                        }
+                        ActionChip {
+                            text: "Cancel";
+                            clicked => { root.pending-select-program = ""; }
                         }
                     }
                 }
@@ -143,6 +207,7 @@ export component FanCurvesView inherits VerticalLayout {
                     text <=> root.new-program-name;
                     accepted(txt) => {
                         if txt != "" {
+                            root.pending-select-program = "";
                             root.create-program(txt);
                             root.new-program-name = "";
                         }
@@ -152,6 +217,7 @@ export component FanCurvesView inherits VerticalLayout {
                     text: "Create";
                     clicked => {
                         if root.new-program-name != "" {
+                            root.pending-select-program = "";
                             root.create-program(root.new-program-name);
                             root.new-program-name = "";
                         }
@@ -161,6 +227,7 @@ export component FanCurvesView inherits VerticalLayout {
                     text: root.curve-dirty ? "Save & Run" : "Run";
                     primary: true;
                     clicked => {
+                        root.pending-select-program = "";
                         if root.curve-dirty {
                             root.save-selected-program(
                                 root.selected-program-name,
@@ -179,15 +246,18 @@ export component FanCurvesView inherits VerticalLayout {
                     text: "Delete";
                     danger: true;
                     enabled: root.fan-program-names.length > 1;
-                    clicked => { root.delete-program(root.selected-program-name); }
+                    clicked => {
+                        root.pending-select-program = "";
+                        root.delete-program(root.selected-program-name);
+                    }
                 }
             }
 
-            // Stacked Base Mode & GPU Power metadata rows (zero overflow at 880px!)
+            // Stacked Base Mode & GPU Power metadata rows
             HorizontalLayout {
                 spacing: 8px;
                 alignment: start;
-                Text { text: "Base BIOS Mode:"; color: #9ca3af; font-size: 12px; width: 112px; vertical-alignment: center; }
+                Text { text: "Base BIOS Mode:"; color: Theme.fg-2; font-size: 12px; width: 112px; vertical-alignment: center; }
                 for m in ["Default", "Performance", "Cool", "Quiet"] : ActionChip {
                     text: m;
                     active: root.editing-fan-mode == m;
@@ -200,7 +270,7 @@ export component FanCurvesView inherits VerticalLayout {
             HorizontalLayout {
                 spacing: 8px;
                 alignment: start;
-                Text { text: "GPU Power Limit:"; color: #9ca3af; font-size: 12px; width: 112px; vertical-alignment: center; }
+                Text { text: "GPU Power Limit:"; color: Theme.fg-2; font-size: 12px; width: 112px; vertical-alignment: center; }
                 ActionChip {
                     text: "Eco (Min)";
                     active: root.editing-gpu-power == "Minimum";
@@ -234,13 +304,13 @@ export component FanCurvesView inherits VerticalLayout {
                     horizontal-stretch: 1;
                     Text {
                         text: "Interactive 2D Fan Curve";
-                        color: #f5f7fb;
+                        color: Theme.fg-0;
                         font-size: 14px;
                         font-weight: 700;
                     }
                     Text {
                         text: "Click or drag anywhere on the graph to adjust the nearest temperature step.";
-                        color: #8a90a8;
+                        color: Theme.fg-2;
                         font-size: 11px;
                         wrap: word-wrap;
                     }
@@ -254,32 +324,32 @@ export component FanCurvesView inherits VerticalLayout {
                         ActionChip {
                             text: "Edit: CPU Fan";
                             active: !root.pen-is-gpu;
-                            active-accent: #03ef9b;
+                            active-accent: Theme.aurora-1;
                             clicked => { root.pen-is-gpu = false; }
                         }
                         ActionChip {
                             text: "Edit: GPU Fan";
                             active: root.pen-is-gpu;
-                            active-accent: #ff4d6d;
+                            active-accent: Theme.gpu-curve;
                             clicked => { root.pen-is-gpu = true; }
                         }
                     }
                 }
             }
 
-            // 1-Click Curve Templates + Live/Cursor Readout
-            HorizontalLayout {
+            // 1-Click Curve Templates + Live/Cursor Readout (stacks on <980px to avoid elision!)
+            if !root.compact-layout : HorizontalLayout {
                 alignment: space-between;
                 spacing: 8px;
                 HorizontalLayout {
                     spacing: 6px;
                     alignment: start;
                     horizontal-stretch: 0;
-                    Text { text: "Templates:"; color: #9ca3af; font-size: 11px; vertical-alignment: center; }
-                    ActionChip { text: "Quiet"; clicked => { root.apply-curve-template("Quiet"); } }
-                    ActionChip { text: "Balanced"; clicked => { root.apply-curve-template("Balanced"); } }
-                    ActionChip { text: "Performance"; clicked => { root.apply-curve-template("Performance"); } }
-                    ActionChip { text: "Reset"; clicked => { root.apply-curve-template("Reset"); } }
+                    Text { text: "Templates:"; color: Theme.fg-2; font-size: 11px; vertical-alignment: center; }
+                    ActionChip { text: "Quiet"; clicked => { root.pending-select-program = ""; root.apply-curve-template("Quiet"); } }
+                    ActionChip { text: "Balanced"; clicked => { root.pending-select-program = ""; root.apply-curve-template("Balanced"); } }
+                    ActionChip { text: "Performance"; clicked => { root.pending-select-program = ""; root.apply-curve-template("Performance"); } }
+                    ActionChip { text: "Reset"; clicked => { root.pending-select-program = ""; root.apply-curve-template("Reset"); } }
                 }
                 Text {
                     horizontal-stretch: 1;
@@ -289,20 +359,42 @@ export component FanCurvesView inherits VerticalLayout {
                         ? "Cursor: " + root.fmt-temp(root.hover-temp) + "  ->  Level " + root.hover-level + "/" + root.fan-writable-ceiling
                         : "Live: CPU " + root.fmt-live-temp(root.current-cpu-temp)
                           + "  |  GPU " + (root.gpu-parked || root.current-gpu-temp <= 0 ? "Asleep" : root.fmt-live-temp(root.current-gpu-temp));
-                    color: (canvas-touch.has-hover || canvas-touch.pressed) ? #03ef9b : #9ca3af;
-                    font-family: "Consolas";
+                    color: (canvas-touch.has-hover || canvas-touch.pressed) ? Theme.aurora-1 : Theme.fg-2;
+                    font-family: Theme.font-mono;
                     font-size: 11px;
                     vertical-alignment: center;
+                }
+            }
+
+            if root.compact-layout : VerticalLayout {
+                spacing: 6px;
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+                    Text { text: "Templates:"; color: Theme.fg-2; font-size: 11px; vertical-alignment: center; }
+                    ActionChip { text: "Quiet"; clicked => { root.pending-select-program = ""; root.apply-curve-template("Quiet"); } }
+                    ActionChip { text: "Balanced"; clicked => { root.pending-select-program = ""; root.apply-curve-template("Balanced"); } }
+                    ActionChip { text: "Performance"; clicked => { root.pending-select-program = ""; root.apply-curve-template("Performance"); } }
+                    ActionChip { text: "Reset"; clicked => { root.pending-select-program = ""; root.apply-curve-template("Reset"); } }
+                }
+                Text {
+                    text: (canvas-touch.has-hover || canvas-touch.pressed)
+                        ? "Cursor: " + root.fmt-temp(root.hover-temp) + "  ->  Level " + root.hover-level + "/" + root.fan-writable-ceiling
+                        : "Live: CPU " + root.fmt-live-temp(root.current-cpu-temp)
+                          + "  |  GPU " + (root.gpu-parked || root.current-gpu-temp <= 0 ? "Asleep" : root.fmt-live-temp(root.current-gpu-temp));
+                    color: (canvas-touch.has-hover || canvas-touch.pressed) ? Theme.aurora-1 : Theme.fg-2;
+                    font-family: Theme.font-mono;
+                    font-size: 11px;
                 }
             }
 
             // 2D Chart Surface
             chart := Rectangle {
                 height: 214px;
-                background: #080b14;
-                border-radius: 8px;
+                background: Theme.bg-0;
+                border-radius: Theme.r-sm;
                 border-width: 1px;
-                border-color: #1f2740;
+                border-color: Theme.hairline-strong;
                 clip: true;
 
                 property <length> pad-l: 38px;
@@ -319,8 +411,8 @@ export component FanCurvesView inherits VerticalLayout {
                     y: 4px;
                     spacing: 12px;
                     alignment: start;
-                    Text { text: "■ CPU Curve & Temp"; color: #03ef9b; font-family: "Consolas"; font-size: 9px; font-weight: 700; }
-                    Text { text: "■ GPU Curve & Temp"; color: #ff4d6d; font-family: "Consolas"; font-size: 9px; font-weight: 700; }
+                    Text { text: "■ CPU Curve & Temp"; color: Theme.aurora-1; font-family: Theme.font-mono; font-size: 9px; font-weight: 700; }
+                    Text { text: "■ GPU Curve & Temp"; color: Theme.gpu-curve; font-family: Theme.font-mono; font-size: 9px; font-weight: 700; }
                 }
 
                 // Horizontal gridlines
@@ -329,15 +421,15 @@ export component FanCurvesView inherits VerticalLayout {
                     y: chart.pad-t + chart.plot-h * (1.0 - frac / 100.0);
                     width: chart.plot-w;
                     height: 1px;
-                    background: #ffffff.transparentize(92%);
+                    background: Theme.hairline;
                 }
                 for frac in [0, 50, 100] : Text {
                     x: 4px;
                     y: chart.pad-t + chart.plot-h * (1.0 - frac / 100.0) - 6px;
                     width: 30px;
                     text: Math.round(root.fan-writable-ceiling * frac / 100);
-                    color: #6b7280;
-                    font-family: "Consolas";
+                    color: Theme.fg-3;
+                    font-family: Theme.font-mono;
                     font-size: 10px;
                     horizontal-alignment: right;
                 }
@@ -359,8 +451,8 @@ export component FanCurvesView inherits VerticalLayout {
                     y: chart.pad-t + chart.plot-h + 6px;
                     width: 34px;
                     text: root.use-fahrenheit ? Math.round(deg * 9.0 / 5.0 + 32.0) + "°" : deg + "°";
-                    color: deg >= 80 ? #f87171 : (deg >= 60 ? #fbbf24 : #6b7280);
-                    font-family: "Consolas";
+                    color: deg >= 80 ? Theme.danger-soft : (deg >= 60 ? Theme.warn-soft : Theme.fg-3);
+                    font-family: Theme.font-mono;
                     font-size: 10px;
                     horizontal-alignment: deg == 0 ? left : (deg == 100 ? right : center);
                 }
@@ -371,17 +463,17 @@ export component FanCurvesView inherits VerticalLayout {
                     y: chart.pad-t;
                     width: 1px;
                     height: chart.plot-h;
-                    background: #03ef9b.transparentize(40%);
+                    background: Theme.aurora-1.transparentize(40%);
                 }
                 if !root.gpu-parked && root.current-gpu-temp > 0 : Rectangle {
                     x: chart.pad-l + chart.plot-w * (Math.min(100, root.current-gpu-temp) / 100.0);
                     y: chart.pad-t;
                     width: 1px;
                     height: chart.plot-h;
-                    background: #ff4d6d.transparentize(45%);
+                    background: Theme.gpu-curve.transparentize(45%);
                 }
 
-                // Ghost curve line + vertical step-risers for inactive fan (clamped within plot bounds)
+                // Ghost curve line + vertical step-risers for inactive fan
                 for pt[idx] in root.curve-points : Rectangle {
                     property <int> lvl: root.pen-is-gpu ? pt.cpu : pt.gpu;
                     property <length> raw-y: chart.pad-t + chart.plot-h * (1.0 - Math.min(chart.ceil-f, Math.max(0.0, lvl)) / chart.ceil-f);
@@ -397,7 +489,7 @@ export component FanCurvesView inherits VerticalLayout {
                         y: cur-y;
                         width: Math.max(2px, chart.plot-w * ((Math.min(100, pt.next-temp) - Math.min(100, pt.temp)) / 100.0));
                         height: 2px;
-                        background: (root.pen-is-gpu ? #03ef9b : #ff4d6d).transparentize(55%);
+                        background: (root.pen-is-gpu ? Theme.aurora-1 : Theme.gpu-curve).transparentize(55%);
                     }
 
                     if idx + 1 < root.curve-points.length : Rectangle {
@@ -408,11 +500,11 @@ export component FanCurvesView inherits VerticalLayout {
                         y: Math.min(cur-y, next-y);
                         width: 2px;
                         height: Math.abs(next-y - cur-y);
-                        background: (root.pen-is-gpu ? #03ef9b : #ff4d6d).transparentize(55%);
+                        background: (root.pen-is-gpu ? Theme.aurora-1 : Theme.gpu-curve).transparentize(55%);
                     }
                 }
 
-                // Active shaded area + bright step cap + vertical step-risers (clamped within plot bounds)
+                // Active shaded area + bright step cap + vertical step-risers
                 for pt[idx] in root.curve-points : Rectangle {
                     property <int> lvl: root.pen-is-gpu ? pt.gpu : pt.cpu;
                     property <length> raw-y: chart.pad-t + chart.plot-h * (1.0 - Math.min(chart.ceil-f, Math.max(0.0, lvl)) / chart.ceil-f);
@@ -428,14 +520,14 @@ export component FanCurvesView inherits VerticalLayout {
                         y: top-y;
                         width: Math.max(2px, chart.plot-w * ((Math.min(100, pt.next-temp) - Math.min(100, pt.temp)) / 100.0));
                         height: Math.max(2px, (chart.pad-t + chart.plot-h) - top-y);
-                        background: (root.pen-is-gpu ? #ff4d6d : #03ef9b).transparentize(84%);
+                        background: (root.pen-is-gpu ? Theme.gpu-curve : Theme.aurora-1).transparentize(84%);
 
                         Rectangle {
                             x: 0px;
                             y: 0px;
                             width: parent.width;
                             height: 2px;
-                            background: root.pen-is-gpu ? #ff4d6d : #03ef9b;
+                            background: root.pen-is-gpu ? Theme.gpu-curve : Theme.aurora-1;
                         }
                     }
 
@@ -447,11 +539,11 @@ export component FanCurvesView inherits VerticalLayout {
                         y: Math.min(top-y, next-y);
                         width: 2px;
                         height: Math.abs(next-y - top-y);
-                        background: root.pen-is-gpu ? #ff4d6d : #03ef9b;
+                        background: root.pen-is-gpu ? Theme.gpu-curve : Theme.aurora-1;
                     }
                 }
 
-                // Draggable circular node handles (centered directly on the plotted step line at 0%..100%)
+                // Draggable circular node handles
                 for pt in root.curve-points : Rectangle {
                     property <int> lvl: root.pen-is-gpu ? pt.gpu : pt.cpu;
                     property <length> raw-y: chart.pad-t + chart.plot-h * (1.0 - Math.min(chart.ceil-f, Math.max(0.0, lvl)) / chart.ceil-f);
@@ -461,17 +553,17 @@ export component FanCurvesView inherits VerticalLayout {
                     width: 10px;
                     height: 10px;
                     border-radius: 5px;
-                    background: root.pen-is-gpu ? #ff4d6d : #03ef9b;
+                    background: root.pen-is-gpu ? Theme.gpu-curve : Theme.aurora-1;
                     border-width: 2px;
-                    border-color: #080b14;
+                    border-color: Theme.bg-0;
                 }
 
-                // Interactive click & drag TouchArea (has-hover || pressed keeps Cursor readout active!)
+                // Interactive click & drag TouchArea (0..100 aligned with plot / 100.0, clamped 0..99)
                 canvas-touch := TouchArea {
                     mouse-cursor: crosshair;
 
                     function compute-temp(mx: length) -> int {
-                        return Math.round(Math.min(1.0, Math.max(0.0, (mx - chart.pad-l) / chart.plot-w)) * 99.0);
+                        return Math.min(99, Math.max(0, Math.round(Math.min(1.0, Math.max(0.0, (mx - chart.pad-l) / chart.plot-w)) * 100.0)));
                     }
 
                     function compute-level(my: length) -> int {
@@ -511,7 +603,7 @@ export component FanCurvesView inherits VerticalLayout {
                 spacing: 8px;
                 Text {
                     text: "Curve Stop Points (Safe Ceiling: 0.." + root.fan-writable-ceiling + ")";
-                    color: #f5f7fb;
+                    color: Theme.fg-0;
                     font-size: 13px;
                     font-weight: 700;
                     vertical-alignment: center;
@@ -520,6 +612,7 @@ export component FanCurvesView inherits VerticalLayout {
                     text: root.curve-dirty ? "Save Changes" : "Save Curve";
                     primary: true;
                     clicked => {
+                        root.pending-select-program = "";
                         root.save-selected-program(
                             root.selected-program-name,
                             root.editing-fan-mode,
@@ -530,8 +623,10 @@ export component FanCurvesView inherits VerticalLayout {
             }
 
             for pt[idx] in root.curve-points : Rectangle {
-                background: #171d32;
+                background: Theme.bg-1;
                 border-radius: 6px;
+                border-width: 1px;
+                border-color: Theme.hairline;
                 HorizontalLayout {
                     padding: 8px;
                     spacing: 8px;
@@ -539,21 +634,21 @@ export component FanCurvesView inherits VerticalLayout {
 
                     HorizontalLayout {
                         spacing: 6px;
-                        Text { text: root.fmt-temp(pt.temp); color: #fbbf24; font-family: "Consolas"; font-size: 12px; font-weight: 700; vertical-alignment: center; width: 62px; }
+                        Text { text: root.fmt-temp(pt.temp); color: Theme.warn-soft; font-family: Theme.font-mono; font-size: 12px; font-weight: 700; vertical-alignment: center; width: 62px; }
                         ActionChip { text: "-5°"; clicked => { root.update-curve-point(idx, Math.max(0, pt.temp - 5), pt.cpu, pt.gpu); } }
                         ActionChip { text: "+5°"; clicked => { root.update-curve-point(idx, Math.min(99, pt.temp + 5), pt.cpu, pt.gpu); } }
                     }
 
                     HorizontalLayout {
                         spacing: 6px;
-                        Text { text: "CPU " + pt.cpu; color: #03ef9b; font-family: "Consolas"; font-size: 12px; font-weight: 700; vertical-alignment: center; width: 56px; }
+                        Text { text: "CPU " + pt.cpu; color: Theme.aurora-1; font-family: Theme.font-mono; font-size: 12px; font-weight: 700; vertical-alignment: center; width: 56px; }
                         ActionChip { text: "-"; clicked => { root.update-curve-point(idx, pt.temp, Math.max(0, pt.cpu - 2), pt.gpu); } }
                         ActionChip { text: "+"; clicked => { root.update-curve-point(idx, pt.temp, Math.min(root.fan-writable-ceiling, pt.cpu + 2), pt.gpu); } }
                     }
 
                     HorizontalLayout {
                         spacing: 6px;
-                        Text { text: "GPU " + pt.gpu; color: #ff4d6d; font-family: "Consolas"; font-size: 12px; font-weight: 700; vertical-alignment: center; width: 56px; }
+                        Text { text: "GPU " + pt.gpu; color: Theme.gpu-curve; font-family: Theme.font-mono; font-size: 12px; font-weight: 700; vertical-alignment: center; width: 56px; }
                         ActionChip { text: "-"; clicked => { root.update-curve-point(idx, pt.temp, pt.cpu, Math.max(0, pt.gpu - 2)); } }
                         ActionChip { text: "+"; clicked => { root.update-curve-point(idx, pt.temp, pt.cpu, Math.min(root.fan-writable-ceiling, pt.gpu + 2)); } }
                     }
@@ -566,22 +661,30 @@ export component FanCurvesView inherits VerticalLayout {
                 }
             }
 
-            // Add new point row (validated in Rust — never silently converts bad text to 0°C!)
+            // Add new point row (°F-aware label when use-fahrenheit is active)
             HorizontalLayout {
                 spacing: 8px;
-                Text { text: "Add Stop (°C / CPU / GPU):"; color: #9ca3af; font-size: 11px; vertical-alignment: center; }
+                Text {
+                    text: root.use-fahrenheit ? "Add Stop (°F / CPU / GPU):" : "Add Stop (°C / CPU / GPU):";
+                    color: Theme.fg-2;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                }
                 AuroraInput {
                     width: 60px;
+                    horizontal-stretch: 0;
                     text <=> root.new-point-temp;
                     accepted(_) => { root.add-curve-point-raw(root.new-point-temp, root.new-point-cpu, root.new-point-gpu); }
                 }
                 AuroraInput {
                     width: 60px;
+                    horizontal-stretch: 0;
                     text <=> root.new-point-cpu;
                     accepted(_) => { root.add-curve-point-raw(root.new-point-temp, root.new-point-cpu, root.new-point-gpu); }
                 }
                 AuroraInput {
                     width: 60px;
+                    horizontal-stretch: 0;
                     text <=> root.new-point-gpu;
                     accepted(_) => { root.add-curve-point-raw(root.new-point-temp, root.new-point-cpu, root.new-point-gpu); }
                 }
@@ -612,13 +715,13 @@ export component FanCurvesView inherits VerticalLayout {
                     horizontal-stretch: 1;
                     Text {
                         text: "Import / Export Fan Profiles";
-                        color: #f5f7fb;
+                        color: Theme.fg-0;
                         font-size: 13px;
                         font-weight: 700;
                     }
                     Text {
                         text: "Back up or share OmenMon XML fan curves across laptops.";
-                        color: #8a90a8;
+                        color: Theme.fg-2;
                         font-size: 11px;
                     }
                 }

@@ -1,7 +1,8 @@
-use crate::state::MonitorSnapshot;
+use crate::state::{format_color_table_hex, parse_color_preset, MonitorSnapshot};
 use crate::tray_icon_gen::{build_tray_icon, celsius_to_fahrenheit};
 use muda::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use omenmon_core::config::AppConfig;
+use omenmon_core::hw::battery_care::{BatteryCareLimit, ADAPTIVE_BATTERY_EXTENDER_SETTING_NAME};
 use omenmon_core::hw::traits::TaskKind;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -25,6 +26,7 @@ pub enum TrayAction {
     SetRefreshLow,
     ReloadColorSettings,
     SetDisplayOff,
+    SetBatteryCare(BatteryCareLimit),
     ToggleBacklight,
     ApplyColorPreset(String),
     ToggleSetting(TraySettingToggle),
@@ -89,8 +91,12 @@ pub struct SystemTray {
     item_refresh_high: MenuItem,
     item_refresh_low: MenuItem,
 
+    chk_battery_care_80: CheckMenuItem,
+    chk_battery_care_50: CheckMenuItem,
+    chk_battery_care_100: CheckMenuItem,
+
     chk_backlight: CheckMenuItem,
-    preset_items: Vec<MenuItem>,
+    chk_presets: Vec<(String, CheckMenuItem)>,
 
     chk_set_dyn_icon: CheckMenuItem,
     chk_set_dyn_bg: CheckMenuItem,
@@ -107,6 +113,7 @@ pub struct SystemTray {
     last_program_names: Vec<String>,
     last_preset_names: Vec<String>,
     last_refresh_presets: (u16, u16),
+    last_fan_max_freeze: bool,
     last_icon_key: Option<IconRenderKey>,
     last_tooltip: String,
 }
@@ -230,11 +237,32 @@ impl SystemTray {
         gpu_submenu.append(&item_reload_color)?;
         gpu_submenu.append(&item_display_off)?;
 
+        // --- Battery Care submenu ---
+        let chk_battery_care_80 = CheckMenuItem::new("80%", false, false, None);
+        let chk_battery_care_50 = CheckMenuItem::new("50%", false, false, None);
+        let chk_battery_care_100 = CheckMenuItem::new("100% / Off", false, false, None);
+        map.insert(
+            chk_battery_care_80.id().clone(),
+            TrayAction::SetBatteryCare(BatteryCareLimit::Percent80),
+        );
+        map.insert(
+            chk_battery_care_50.id().clone(),
+            TrayAction::SetBatteryCare(BatteryCareLimit::Percent50),
+        );
+        map.insert(
+            chk_battery_care_100.id().clone(),
+            TrayAction::SetBatteryCare(BatteryCareLimit::Percent100),
+        );
+        let battery_care_submenu = Submenu::new("Battery Care", true);
+        battery_care_submenu.append(&chk_battery_care_80)?;
+        battery_care_submenu.append(&chk_battery_care_50)?;
+        battery_care_submenu.append(&chk_battery_care_100)?;
+
         // --- Lighting & Color Presets submenu (dynamically rebuilt when presets change) ---
         let chk_backlight = CheckMenuItem::new("Keyboard Backlight", true, true, None);
         let lighting_submenu = Submenu::new("Keyboard Lighting", true);
         let initial_preset_names: Vec<String> = config.color_presets.keys().cloned().collect();
-        let preset_items = populate_lighting_submenu(
+        let chk_presets = populate_lighting_submenu(
             &lighting_submenu,
             &chk_backlight,
             &initial_preset_names,
@@ -377,6 +405,7 @@ impl SystemTray {
         menu.append(&chk_fan_off)?;
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&gpu_submenu)?;
+        menu.append(&battery_care_submenu)?;
         menu.append(&lighting_submenu)?;
         menu.append(&settings_submenu)?;
         menu.append(&PredefinedMenuItem::separator())?;
@@ -449,8 +478,11 @@ impl SystemTray {
             chk_gpu_pwr_min,
             item_refresh_high,
             item_refresh_low,
+            chk_battery_care_80,
+            chk_battery_care_50,
+            chk_battery_care_100,
             chk_backlight,
-            preset_items,
+            chk_presets,
             chk_set_dyn_icon,
             chk_set_dyn_bg,
             chk_set_fahrenheit,
@@ -468,6 +500,7 @@ impl SystemTray {
                 config.preset_refresh_rate_high,
                 config.preset_refresh_rate_low,
             ),
+            last_fan_max_freeze: false,
             last_icon_key: None,
             last_tooltip: String::new(),
         })
@@ -500,7 +533,7 @@ impl SystemTray {
             kbd_color_supported,
             &mut map,
         ) {
-            self.preset_items = new_presets;
+            self.chk_presets = new_presets;
             self.last_preset_names = preset_names.to_vec();
         }
     }
@@ -550,6 +583,14 @@ impl SystemTray {
             item.set_checked(active);
         }
 
+        if snap.has_max_fan_freeze != self.last_fan_max_freeze {
+            self.chk_fan_max.set_text(if snap.has_max_fan_freeze {
+                "Fan Max (Safe 98%)"
+            } else {
+                "Fan Max"
+            });
+            self.last_fan_max_freeze = snap.has_max_fan_freeze;
+        }
         self.chk_fan_max.set_checked(snap.is_fan_max);
         self.chk_fan_off.set_checked(snap.is_fan_off);
 
@@ -571,10 +612,30 @@ impl SystemTray {
         self.chk_gpu_pwr_min
             .set_checked(gpu_pwr_lower == "minimum" || gpu_pwr_lower == "min");
 
+        let bc_states = battery_care_menu_states(snap);
+        self.chk_battery_care_80.set_enabled(bc_states.enable_80);
+        self.chk_battery_care_50.set_enabled(bc_states.enable_50);
+        self.chk_battery_care_100.set_enabled(bc_states.enable_100);
+        self.chk_battery_care_80.set_checked(bc_states.check_80);
+        self.chk_battery_care_50.set_checked(bc_states.check_50);
+        self.chk_battery_care_100.set_checked(bc_states.check_100);
+
         self.chk_backlight.set_checked(snap.backlight_enabled);
         self.chk_backlight.set_enabled(snap.kbd_backlight_supported);
-        for item in &self.preset_items {
+        let active_hex = format_color_table_hex(&snap.color_table);
+        for (preset_name, item) in &self.chk_presets {
             item.set_enabled(snap.kbd_color_supported);
+            let is_active = snap.kbd_color_supported
+                && snap
+                    .config
+                    .color_presets
+                    .get(preset_name)
+                    .is_some_and(|spec| {
+                        spec.trim().eq_ignore_ascii_case(&active_hex)
+                            || parse_color_preset(spec)
+                                .is_some_and(|zones| zones == snap.color_table.zones)
+                    });
+            item.set_checked(is_active);
         }
 
         self.chk_set_dyn_icon
@@ -631,6 +692,35 @@ impl SystemTray {
     }
 }
 
+/// Computes `(enabled, checked)` flags for the Battery Care tray submenu items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BatteryCareMenuStates {
+    enable_80: bool,
+    enable_50: bool,
+    enable_100: bool,
+    check_80: bool,
+    check_50: bool,
+    check_100: bool,
+}
+
+fn battery_care_menu_states(snap: &MonitorSnapshot) -> BatteryCareMenuStates {
+    let available = snap.battery_care_available;
+    let is_abe_only = snap
+        .battery_care_setting_name
+        .as_deref()
+        .is_some_and(|n| n.eq_ignore_ascii_case(ADAPTIVE_BATTERY_EXTENDER_SETTING_NAME));
+    BatteryCareMenuStates {
+        enable_80: available,
+        enable_50: available && !is_abe_only,
+        enable_100: available,
+        check_80: available && snap.battery_care_limit == Some(BatteryCareLimit::Percent80),
+        check_50: available
+            && !is_abe_only
+            && snap.battery_care_limit == Some(BatteryCareLimit::Percent50),
+        check_100: available && snap.battery_care_limit == Some(BatteryCareLimit::Percent100),
+    }
+}
+
 /// Truncates `s` to at most `max_bytes` UTF-8 bytes without ever splitting a multi-byte character.
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
@@ -671,7 +761,11 @@ pub fn format_tray_tooltip(snap: &MonitorSnapshot) -> String {
     } else if let Some(ref prog) = snap.active_fan_program {
         format!("Program: {}", prog)
     } else if snap.is_fan_max {
-        "Max Fan".to_string()
+        if snap.has_max_fan_freeze {
+            "Max Fan (Safe 98%)".to_string()
+        } else {
+            "Max Fan".to_string()
+        }
     } else if snap.is_fan_off {
         "Fan Off".to_string()
     } else if snap.manual_override_active {
@@ -729,20 +823,25 @@ fn populate_lighting_submenu(
     preset_names: &[String],
     kbd_color_supported: bool,
     map: &mut HashMap<MenuId, TrayAction>,
-) -> anyhow::Result<Vec<MenuItem>> {
+) -> anyhow::Result<Vec<(String, CheckMenuItem)>> {
     map.insert(chk_backlight.id().clone(), TrayAction::ToggleBacklight);
     submenu.append(chk_backlight)?;
     let mut items = Vec::new();
     if !preset_names.is_empty() {
         submenu.append(&PredefinedMenuItem::separator())?;
         for preset_name in preset_names {
-            let item = MenuItem::new(format!("Preset: {}", preset_name), kbd_color_supported, None);
+            let item = CheckMenuItem::new(
+                format!("Preset: {}", preset_name),
+                kbd_color_supported,
+                false,
+                None,
+            );
             map.insert(
                 item.id().clone(),
                 TrayAction::ApplyColorPreset(preset_name.clone()),
             );
             submenu.append(&item)?;
-            items.push(item);
+            items.push((preset_name.clone(), item));
         }
     }
     Ok(items)
@@ -795,5 +894,70 @@ mod tests {
                 assert!(tip.ends_with("..."));
             }
         }
+    }
+
+    #[test]
+    fn test_battery_care_menu_states_reflect_availability_limit_and_abe_only() {
+        // Unavailable -> all disabled & unchecked
+        let mut snap = MonitorSnapshot {
+            battery_care_available: false,
+            battery_care_limit: Some(BatteryCareLimit::Percent80),
+            ..Default::default()
+        };
+        assert_eq!(
+            battery_care_menu_states(&snap),
+            BatteryCareMenuStates {
+                enable_80: false,
+                enable_50: false,
+                enable_100: false,
+                check_80: false,
+                check_50: false,
+                check_100: false,
+            }
+        );
+
+        // Full Battery Care Function -> 80/50/100 enabled, active limit checked
+        snap.battery_care_available = true;
+        snap.battery_care_setting_name = Some("Battery Care Function".into());
+        snap.battery_care_limit = Some(BatteryCareLimit::Percent50);
+        assert_eq!(
+            battery_care_menu_states(&snap),
+            BatteryCareMenuStates {
+                enable_80: true,
+                enable_50: true,
+                enable_100: true,
+                check_80: false,
+                check_50: true,
+                check_100: false,
+            }
+        );
+
+        // Adaptive Battery Extender only -> 50% disabled, 80% & 100% enabled
+        snap.battery_care_setting_name = Some(ADAPTIVE_BATTERY_EXTENDER_SETTING_NAME.into());
+        snap.battery_care_limit = Some(BatteryCareLimit::Percent80);
+        assert_eq!(
+            battery_care_menu_states(&snap),
+            BatteryCareMenuStates {
+                enable_80: true,
+                enable_50: false,
+                enable_100: true,
+                check_80: true,
+                check_50: false,
+                check_100: false,
+            }
+        );
+
+        snap.battery_care_limit = Some(BatteryCareLimit::Percent100);
+        assert_eq!(
+            battery_care_menu_states(&snap),
+            BatteryCareMenuStates {
+                enable_80: true,
+                enable_50: false,
+                enable_100: true,
+                check_80: false,
+                check_50: false,
+                check_100: true,
+            }
+        );
     }
 }

@@ -1,11 +1,14 @@
-import { Slider } from "std-widgets.slint";
-import { Card, ModeButton, AuroraButton, AuroraSwitch, AuroraInput, PillBadge } from "common.slint";
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Card, ModeButton, ActionChip, AuroraButton, AuroraSwitch, AuroraInput, AuroraSlider, PillBadge } from "common.slint";
 
 component DisplayCard inherits Card {
     in property <int> current-refresh-hz: 60;
     in property <int> preset-refresh-high: 165;
     in property <int> preset-refresh-low: 60;
+    in property <[int]> available-refresh-rates;
 
+    callback set-refresh-rate(int);
     callback set-refresh-high();
     callback set-refresh-low();
     callback reload-color-settings();
@@ -22,13 +25,13 @@ component DisplayCard inherits Card {
                 horizontal-stretch: 1;
                 Text {
                     text: "Display Refresh Rate & Color Fix";
-                    color: #f5f7fb;
+                    color: Theme.fg-0;
                     font-size: 14px;
                     font-weight: 700;
                 }
                 Text {
                     text: "Switch display speed or reload ICC colors after a GPU switch.";
-                    color: #8a90a8;
+                    color: Theme.fg-2;
                     font-size: 11px;
                     wrap: word-wrap;
                 }
@@ -38,7 +41,7 @@ component DisplayCard inherits Card {
                 horizontal-stretch: 0;
                 PillBadge {
                     text: root.current-refresh-hz + " Hz";
-                    accent: root.current-refresh-hz > root.preset-refresh-low ? #03ef9b : #4182c9;
+                    accent: root.current-refresh-hz > root.preset-refresh-low ? Theme.aurora-1 : Theme.aurora-2;
                 }
             }
         }
@@ -46,8 +49,8 @@ component DisplayCard inherits Card {
             text: (root.current-refresh-hz != root.preset-refresh-high && root.current-refresh-hz != root.preset-refresh-low)
                 ? "Current: " + root.current-refresh-hz + " Hz (native panel rate — customize High/Low presets in Settings)"
                 : "Current: " + root.current-refresh-hz + " Hz";
-            color: #4182c9;
-            font-family: "Consolas";
+            color: Theme.aurora-2;
+            font-family: Theme.font-mono;
             font-size: 11px;
             font-weight: 600;
             wrap: word-wrap;
@@ -67,6 +70,47 @@ component DisplayCard inherits Card {
                 active: root.current-refresh-hz <= root.preset-refresh-low
                     && root.preset-refresh-high != root.preset-refresh-low;
                 clicked => { root.set-refresh-low(); }
+            }
+        }
+        if root.available-refresh-rates.length > 0 : HorizontalLayout {
+            spacing: 6px;
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                Text {
+                    text: "Detected:";
+                    color: Theme.fg-2;
+                    font-size: 11px;
+                }
+            }
+            if root.available-refresh-rates.length <= 4 : VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+                    for hz in root.available-refresh-rates : ActionChip {
+                        text: hz + " Hz";
+                        active: root.current-refresh-hz == hz;
+                        clicked => { root.set-refresh-rate(hz); }
+                    }
+                }
+            }
+            if root.available-refresh-rates.length > 4 : ScrollView {
+                height: 30px;
+                min-width: 80px;
+                horizontal-stretch: 1;
+                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+                HorizontalLayout {
+                    height: 28px;
+                    spacing: 6px;
+                    alignment: start;
+                    for hz in root.available-refresh-rates : ActionChip {
+                        text: hz + " Hz";
+                        active: root.current-refresh-hz == hz;
+                        clicked => { root.set-refresh-rate(hz); }
+                    }
+                }
             }
         }
         HorizontalLayout {
@@ -100,7 +144,7 @@ component BatteryCareCard inherits Card {
             spacing: 8px;
             Text {
                 text: "Battery Charge Limit";
-                color: #f5f7fb;
+                color: Theme.fg-0;
                 font-size: 14px;
                 font-weight: 700;
                 vertical-alignment: center;
@@ -109,7 +153,7 @@ component BatteryCareCard inherits Card {
             }
             if root.battery-care-setting-name != "" : PillBadge {
                 text: root.is-adaptive-extender-only ? "Adaptive Extender" : root.battery-care-setting-name;
-                accent: #03ef9b;
+                accent: Theme.aurora-1;
             }
         }
         Text {
@@ -118,14 +162,14 @@ component BatteryCareCard inherits Card {
                 : (root.is-adaptive-extender-only
                     ? "Caps charging around 80% via HP Adaptive Battery Extender to extend battery life (50% not supported by this firmware)."
                     : "Limits maximum battery charge in BIOS to reduce wear when plugged in.");
-            color: #8a90a8;
+            color: Theme.fg-2;
             font-size: 11px;
             wrap: word-wrap;
         }
         Text {
             text: "Current BIOS Limit: " + root.battery-care-str;
-            color: root.battery-care-available ? #03ef9b : #9ca3af;
-            font-family: "Consolas";
+            color: root.battery-care-available ? Theme.aurora-1 : Theme.fg-2;
+            font-family: Theme.font-mono;
             font-size: 12px;
             font-weight: 600;
         }
@@ -182,7 +226,21 @@ export component PowerGpuView inherits VerticalLayout {
     in-out property <float> pl1-slider-val: 65;
     in-out property <float> pl4-slider-val: 115;
 
+    in-out property <bool> memory-xmp-enabled: false;
+    in property <bool> memory-xmp-supported: true;
+    in-out property <bool> idle-enabled: false;
+    in property <int> current-refresh-hz: 60;
+    in property <int> preset-refresh-high: 165;
+    in property <int> preset-refresh-low: 60;
+    in property <[int]> available-refresh-rates;
+    in property <string> battery-care-str: "Unavailable";
+    in property <bool> battery-care-available: false;
+    in property <string> battery-care-setting-name: "";
+    in property <bool> is-adaptive-extender-only: false;
+    in-out property <string> bios-password: "";
+
     init => {
+        root.pl-slider-dragging = false;
         root.pl1-slider-val = root.pl1-limit;
         root.pl4-slider-val = root.pl4-limit;
     }
@@ -198,22 +256,13 @@ export component PowerGpuView inherits VerticalLayout {
             root.pl4-slider-val = root.pl4-limit;
         }
     }
-    in-out property <bool> memory-xmp-enabled: false;
-    in-out property <bool> idle-enabled: false;
-    in property <int> current-refresh-hz: 60;
-    in property <int> preset-refresh-high: 165;
-    in property <int> preset-refresh-low: 60;
-    in property <string> battery-care-str: "Unavailable";
-    in property <bool> battery-care-available: false;
-    in property <string> battery-care-setting-name: "";
-    in property <bool> is-adaptive-extender-only: false;
-    in-out property <string> bios-password: "";
 
     callback set-gpu-mode(string);
     callback set-gpu-power(string);
     callback apply-power-limits(int, int);
     callback set-memory-xmp(bool);
     callback set-idle(bool);
+    callback set-refresh-rate(int);
     callback set-refresh-high();
     callback set-refresh-low();
     callback reload-color-settings();
@@ -236,13 +285,13 @@ export component PowerGpuView inherits VerticalLayout {
                     horizontal-stretch: 1;
                     Text {
                         text: "Graphics Mode & GPU Power";
-                        color: #f5f7fb;
+                        color: Theme.fg-0;
                         font-size: 14px;
                         font-weight: 700;
                     }
                     Text {
                         text: "Choose how your laptop routes graphics (MUX switch requires a reboot) and set GPU wattage boost.";
-                        color: #8a90a8;
+                        color: Theme.fg-2;
                         font-size: 11px;
                         wrap: word-wrap;
                     }
@@ -258,7 +307,7 @@ export component PowerGpuView inherits VerticalLayout {
             }
             if !root.gpu-mode-supported : Text {
                 text: "Hardware MUX switch is not supported by this laptop's BIOS — graphics mode buttons are disabled.";
-                color: #fbbf24;
+                color: Theme.warn-soft;
                 font-size: 11px;
                 wrap: word-wrap;
             }
@@ -288,7 +337,7 @@ export component PowerGpuView inherits VerticalLayout {
             }
             Text {
                 text: "GPU Power Limit (Dynamic Boost)";
-                color: #9ca3af;
+                color: Theme.fg-2;
                 font-size: 12px;
                 font-weight: 600;
             }
@@ -325,13 +374,13 @@ export component PowerGpuView inherits VerticalLayout {
                 spacing: 2px;
                 Text {
                     text: "CPU Power Limits & System Tuning";
-                    color: #f5f7fb;
+                    color: Theme.fg-0;
                     font-size: 14px;
                     font-weight: 700;
                 }
                 Text {
                     text: "Tune sustained and short burst CPU wattage ceilings (PL1 always stays <= PL4).";
-                    color: #8a90a8;
+                    color: Theme.fg-2;
                     font-size: 11px;
                     wrap: word-wrap;
                 }
@@ -340,22 +389,25 @@ export component PowerGpuView inherits VerticalLayout {
                 spacing: 4px;
                 HorizontalLayout {
                     alignment: space-between;
-                    Text { text: "Sustained CPU Power (PL1)"; color: #d1d5db; font-size: 12px; }
-                    Text { text: root.pl1-limit + " W"; color: #03ef9b; font-family: "Consolas"; font-size: 12px; font-weight: 700; }
+                    Text { text: "Sustained CPU Power (PL1)"; color: Theme.fg-1; font-size: 12px; }
+                    Text { text: root.pl1-limit + " W"; color: Theme.aurora-1; font-family: Theme.font-mono; font-size: 12px; font-weight: 700; }
                 }
-                Slider {
+                pl1-slider := AuroraSlider {
                     minimum: 15;
                     maximum: 150;
+                    step: 1;
                     value <=> root.pl1-slider-val;
+                    fill-brush: Theme.cpu-bar-grad;
+                    dragging-changed(_) => {
+                        root.pl-slider-dragging = pl1-slider.dragging || pl4-slider.dragging;
+                    }
                     changed(v) => {
-                        root.pl-slider-dragging = true;
                         root.pl1-limit = Math.round(v);
                         if root.pl4-limit < root.pl1-limit {
                             root.pl4-limit = root.pl1-limit;
                         }
                     }
-                    released(v) => {
-                        root.pl-slider-dragging = false;
+                    committed(v) => {
                         root.pl1-limit = Math.round(v);
                         if root.pl4-limit < root.pl1-limit {
                             root.pl4-limit = root.pl1-limit;
@@ -367,22 +419,25 @@ export component PowerGpuView inherits VerticalLayout {
                 spacing: 4px;
                 HorizontalLayout {
                     alignment: space-between;
-                    Text { text: "Peak Burst Power (PL4)"; color: #d1d5db; font-size: 12px; }
-                    Text { text: root.pl4-limit + " W"; color: #ff4d6d; font-family: "Consolas"; font-size: 12px; font-weight: 700; }
+                    Text { text: "Peak Burst Power (PL4)"; color: Theme.fg-1; font-size: 12px; }
+                    Text { text: root.pl4-limit + " W"; color: Theme.gpu-curve; font-family: Theme.font-mono; font-size: 12px; font-weight: 700; }
                 }
-                Slider {
+                pl4-slider := AuroraSlider {
                     minimum: 35;
-                    maximum: 220;
+                    maximum: 255;
+                    step: 1;
                     value <=> root.pl4-slider-val;
+                    fill-brush: Theme.gpu-bar-grad;
+                    dragging-changed(_) => {
+                        root.pl-slider-dragging = pl1-slider.dragging || pl4-slider.dragging;
+                    }
                     changed(v) => {
-                        root.pl-slider-dragging = true;
                         root.pl4-limit = Math.round(v);
                         if root.pl1-limit > root.pl4-limit {
                             root.pl1-limit = root.pl4-limit;
                         }
                     }
-                    released(v) => {
-                        root.pl-slider-dragging = false;
+                    committed(v) => {
                         root.pl4-limit = Math.round(v);
                         if root.pl1-limit > root.pl4-limit {
                             root.pl1-limit = root.pl4-limit;
@@ -404,7 +459,8 @@ export component PowerGpuView inherits VerticalLayout {
                 }
                 AuroraSwitch {
                     text: "Memory XMP";
-                    subtitle: "High-speed RAM profile";
+                    subtitle: root.memory-xmp-supported ? "High-speed RAM profile" : "Unsupported by this BIOS";
+                    enabled: root.memory-xmp-supported;
                     checked <=> root.memory-xmp-enabled;
                     toggled => {
                         root.set-memory-xmp(root.memory-xmp-enabled);
@@ -436,7 +492,8 @@ export component PowerGpuView inherits VerticalLayout {
                     spacing: 16px;
                     AuroraSwitch {
                         text: "Memory XMP";
-                        subtitle: "High-speed RAM profile";
+                        subtitle: root.memory-xmp-supported ? "High-speed RAM profile" : "Unsupported by this BIOS";
+                        enabled: root.memory-xmp-supported;
                         checked <=> root.memory-xmp-enabled;
                         toggled => {
                             root.set-memory-xmp(root.memory-xmp-enabled);
@@ -452,6 +509,12 @@ export component PowerGpuView inherits VerticalLayout {
                     }
                 }
             }
+            Text {
+                text: "Note: HP BIOS does not expose readback for PL1, XMP, or Idle — controls reflect your last applied values.";
+                color: Theme.fg-3;
+                font-size: 10px;
+                wrap: word-wrap;
+            }
         }
     }
 
@@ -465,6 +528,8 @@ export component PowerGpuView inherits VerticalLayout {
             current-refresh-hz: root.current-refresh-hz;
             preset-refresh-high: root.preset-refresh-high;
             preset-refresh-low: root.preset-refresh-low;
+            available-refresh-rates: root.available-refresh-rates;
+            set-refresh-rate(hz) => { root.set-refresh-rate(hz); }
             set-refresh-high() => { root.set-refresh-high(); }
             set-refresh-low() => { root.set-refresh-low(); }
             reload-color-settings() => { root.reload-color-settings(); }
@@ -489,6 +554,8 @@ export component PowerGpuView inherits VerticalLayout {
             current-refresh-hz: root.current-refresh-hz;
             preset-refresh-high: root.preset-refresh-high;
             preset-refresh-low: root.preset-refresh-low;
+            available-refresh-rates: root.available-refresh-rates;
+            set-refresh-rate(hz) => { root.set-refresh-rate(hz); }
             set-refresh-high() => { root.set-refresh-high(); }
             set-refresh-low() => { root.set-refresh-low(); }
             reload-color-settings() => { root.reload-color-settings(); }

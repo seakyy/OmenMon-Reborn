@@ -579,14 +579,30 @@ fn t2_036_fa08_ec_read_word_torn_read_error() {
     assert!(matches!(err, EcError::TornRead(0xB0)));
 }
 
-/// E2E-T2-037 [FA-08]: Driver I/O failure propagates immediately without recording phantom EcTrace writes.
+/// E2E-T2-037 [FA-08]: Driver I/O failure propagates immediately; traces only committed hardware writes
+/// and records zero phantom EcTrace entries for failed bytes.
 #[test]
 fn t2_037_fa08_ec_driver_io_failure_no_phantom_trace() {
+    // 1. Failing on port write #4 (high byte 0x2F) traces only the committed low-byte write (0x2E = 0x34).
     let port = MockEcPortIo::default().with_fail_after_writes(3);
     let ec = EmbeddedController::with_backends(Box::new(port), Box::new(MockEcLockBackend::new()));
     let err = ec.write_word(0x2E, 0x1234).unwrap_err();
     assert!(matches!(err, EcError::ExecuteFailed(_)));
-    assert!(ec.trace_snapshot().is_empty());
+    let trace = ec.trace_snapshot();
+    assert_eq!(trace.len(), 1);
+    assert_eq!(trace[0].op, omenmon_core::hw::ec_trace::EcTraceOp::Write);
+    assert_eq!(trace[0].register, 0x2E);
+    assert_eq!(trace[0].value, 0x34);
+
+    // 2. Failing before the first byte commits (write #3) leaves the trace completely empty.
+    let port_early = MockEcPortIo::default().with_fail_after_writes(2);
+    let ec_early = EmbeddedController::with_backends(
+        Box::new(port_early),
+        Box::new(MockEcLockBackend::new()),
+    );
+    let err_early = ec_early.write_word(0x2E, 0x1234).unwrap_err();
+    assert!(matches!(err_early, EcError::ExecuteFailed(_)));
+    assert!(ec_early.trace_snapshot().is_empty());
 }
 
 /// E2E-T2-038 [FA-08]: EcLockBackend timeout increments lock_timeout_count and returns MutexTimeout.

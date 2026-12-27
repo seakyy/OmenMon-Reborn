@@ -1,3 +1,5 @@
+import { Theme } from "theme.slint";
+
 export struct SensorItem {
     name: string,
     friendly-name: string,
@@ -56,8 +58,8 @@ export component SidebarSectionHeader inherits Rectangle {
         padding-top: 6px;
         Text {
             text: root.title;
-            color: #64748b;
-            font-family: "Consolas";
+            color: Theme.fg-3;
+            font-family: Theme.font-mono;
             font-size: 9px;
             font-weight: 700;
             letter-spacing: 1.2px;
@@ -68,16 +70,32 @@ export component SidebarSectionHeader inherits Rectangle {
 
 export component NavItem inherits Rectangle {
     in property <string> title;
-    in property <string> glyph;
+    in property <string> icon-path: "";
     in property <string> badge: "";
     in property <bool> active: false;
     callback clicked();
 
     height: 36px;
     vertical-stretch: 0;
-    background: touch.has-hover ? (root.active ? #03ef9b.transparentize(84%) : #ffffff.transparentize(94%))
-                                : (root.active ? #03ef9b.transparentize(90%) : Colors.transparent);
-    border-radius: 8px;
+    background: touch.has-hover ? (root.active ? Theme.aurora-1.transparentize(84%) : #ffffff.transparentize(94%))
+                                : (root.active ? Theme.aurora-1.transparentize(90%) : Colors.transparent);
+    border-radius: Theme.r-sm;
+    border-width: fs.has-focus ? 1px : 0px;
+    border-color: Theme.aurora-1.transparentize(40%);
+
+    animate background { duration: 120ms; easing: ease-out; }
+
+    fs := FocusScope {
+        width: 100%;
+        height: 100%;
+        key-pressed(ev) => {
+            if ev.text == " " || ev.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
 
     touch := TouchArea {
         clicked => { root.clicked(); }
@@ -89,7 +107,7 @@ export component NavItem inherits Rectangle {
         y: 6px;
         width: 3px;
         height: 24px;
-        background: #03ef9b;
+        background: Theme.aurora-bar-v;
         border-radius: 2px;
     }
 
@@ -103,27 +121,32 @@ export component NavItem inherits Rectangle {
             alignment: center;
             Rectangle {
                 width: 24px;
-                height: 22px;
-                border-radius: 5px;
-                background: root.active ? #03ef9b.transparentize(82%) : #181f36;
+                height: 24px;
+                border-radius: 6px;
+                background: root.active ? Theme.aurora-1.transparentize(84%) : Theme.bg-2;
                 border-width: 1px;
-                border-color: root.active ? #03ef9b.transparentize(40%) : #262f4d;
+                border-color: root.active ? Theme.aurora-1.transparentize(42%) : Theme.hairline;
 
-                Text {
-                    text: root.glyph;
-                    color: root.active ? #03ef9b : #8a90a8;
-                    font-family: "Consolas";
-                    font-size: 10px;
-                    font-weight: 700;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
+                if root.icon-path != "" : Path {
+                    x: 3px;
+                    y: 3px;
+                    width: 18px;
+                    height: 18px;
+                    viewbox-x: 0;
+                    viewbox-y: 0;
+                    viewbox-width: 24;
+                    viewbox-height: 24;
+                    commands: root.icon-path;
+                    fill: Colors.transparent;
+                    stroke: root.active ? Theme.aurora-1 : Theme.fg-2;
+                    stroke-width: 1.8px;
                 }
             }
         }
 
         Text {
             text: root.title;
-            color: root.active ? #f5f7fb : #9ca3af;
+            color: root.active ? Theme.fg-0 : Theme.fg-1;
             font-size: 13px;
             font-weight: root.active ? 600 : 500;
             vertical-alignment: center;
@@ -135,17 +158,17 @@ export component NavItem inherits Rectangle {
             alignment: center;
             Rectangle {
                 height: 17px;
-                border-radius: 4px;
-                background: #f59e0b.transparentize(84%);
+                border-radius: Theme.r-xs;
+                background: Theme.warn.transparentize(84%);
                 border-width: 1px;
-                border-color: #f59e0b.transparentize(45%);
+                border-color: Theme.warn.transparentize(45%);
                 HorizontalLayout {
                     padding-left: 5px;
                     padding-right: 5px;
                     Text {
                         text: root.badge;
-                        color: #fbbf24;
-                        font-family: "Consolas";
+                        color: Theme.warn-soft;
+                        font-family: Theme.font-mono;
                         font-size: 8px;
                         font-weight: 700;
                         vertical-alignment: center;
@@ -157,21 +180,22 @@ export component NavItem inherits Rectangle {
 }
 
 export component Card inherits Rectangle {
-    background: #111626;
-    border-radius: 10px;
+    background: Theme.bg-2;
+    border-radius: Theme.r-md;
     border-width: 1px;
-    border-color: #232a42;
+    border-color: Theme.hairline;
 }
 
 export component PillBadge inherits Rectangle {
     in property <string> text;
-    in property <color> accent: #03ef9b;
+    in property <color> accent: Theme.aurora-1;
 
     height: 22px;
+    min-width: 0px;
     background: root.accent.transparentize(86%);
     border-width: 1px;
     border-color: root.accent.transparentize(45%);
-    border-radius: 5px;
+    border-radius: Theme.r-xs;
 
     HorizontalLayout {
         padding-left: 8px;
@@ -179,12 +203,73 @@ export component PillBadge inherits Rectangle {
         Text {
             text: root.text;
             color: root.accent;
-            font-family: "Consolas";
+            font-family: Theme.font-mono;
             font-size: 10px;
             font-weight: 700;
             vertical-alignment: center;
             overflow: elide;
         }
+    }
+}
+
+export component Sparkline inherits Rectangle {
+    in property <string> line-path: "";
+    in property <string> fill-path: "";
+    in property <color> accent: Theme.aurora-1;
+    in property <string> empty-label: "";
+
+    height: 30px;
+    vertical-stretch: 0;
+    background: Theme.bg-0.transparentize(35%);
+    border-radius: Theme.r-xs;
+    border-width: 1px;
+    border-color: Theme.hairline;
+    clip: true;
+
+    // Subtle mid reference line
+    Rectangle {
+        x: 0px;
+        y: parent.height / 2;
+        width: parent.width;
+        height: 1px;
+        background: #ffffff.transparentize(95%);
+    }
+
+    if root.line-path == "" && root.empty-label != "" : Text {
+        text: root.empty-label;
+        color: Theme.fg-3;
+        font-family: Theme.font-mono;
+        font-size: 9px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    if root.fill-path != "" : Path {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 400;
+        viewbox-height: 30;
+        commands: root.fill-path;
+        fill: root.accent.transparentize(82%);
+    }
+
+    if root.line-path != "" : Path {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 400;
+        viewbox-height: 30;
+        commands: root.line-path;
+        fill: Colors.transparent;
+        stroke: root.accent;
+        stroke-width: 1.5px;
     }
 }
 
@@ -194,9 +279,15 @@ export component StatCard inherits Card {
     in property <string> unit: "";
     in property <string> subtitle: "";
     in property <string> badge: "";
-    in property <color> badge-color: #6b7280;
+    in property <color> badge-color: Theme.fg-3;
     in property <float> progress: 0.0;
-    in property <color> accent-color: #03ef9b;
+    in property <color> accent-color: Theme.aurora-1;
+    in property <brush> bar-brush: root.accent-color;
+    in property <bool> show-sparkline: false;
+    in property <string> spark-line: "";
+    in property <string> spark-fill: "";
+    in property <color> spark-color: root.accent-color;
+    in property <string> spark-empty-label: "60s telemetry";
 
     horizontal-stretch: 1;
     preferred-width: 100px;
@@ -212,9 +303,11 @@ export component StatCard inherits Card {
             spacing: 8px;
             Text {
                 text: root.title;
-                color: #9ca3af;
-                font-size: 12px;
-                font-weight: 500;
+                color: Theme.fg-2;
+                font-family: Theme.font-mono;
+                font-size: 10px;
+                font-weight: 700;
+                letter-spacing: 0.6px;
                 vertical-alignment: center;
                 horizontal-stretch: 1;
                 overflow: elide;
@@ -225,14 +318,14 @@ export component StatCard inherits Card {
                 background: root.badge-color.transparentize(82%);
                 border-width: 1px;
                 border-color: root.badge-color;
-                border-radius: 4px;
+                border-radius: Theme.r-xs;
                 HorizontalLayout {
                     padding-left: 7px;
                     padding-right: 7px;
                     Text {
                         text: root.badge;
-                        color: #f5f7fb;
-                        font-family: "Consolas";
+                        color: Theme.fg-0;
+                        font-family: Theme.font-mono;
                         font-size: 9px;
                         font-weight: 700;
                         vertical-alignment: center;
@@ -242,41 +335,238 @@ export component StatCard inherits Card {
         }
 
         HorizontalLayout {
-            spacing: 5px;
+            spacing: 6px;
             alignment: start;
             Text {
                 text: root.value;
-                color: #f5f7fb;
-                font-size: 24px;
-                font-weight: 700;
+                color: Theme.fg-0;
+                font-family: Theme.font-figure;
+                font-size: 28px;
+                font-weight: 400;
             }
             if root.unit != "" : Text {
                 text: root.unit;
-                color: #8a90a8;
-                font-size: 13px;
+                color: Theme.fg-2;
+                font-family: Theme.font-mono;
+                font-size: 12px;
+                font-weight: 600;
                 vertical-alignment: bottom;
             }
         }
 
+        if root.show-sparkline || root.spark-line != "" : Sparkline {
+            line-path: root.spark-line;
+            fill-path: root.spark-fill;
+            accent: root.spark-color;
+            empty-label: root.spark-empty-label;
+        }
+
         Rectangle {
             height: 5px;
-            background: #1e2440;
-            border-radius: 2px;
+            background: Theme.bg-3;
+            border-radius: 3px;
+            clip: true;
             Rectangle {
                 x: 0px;
                 y: 0px;
                 width: parent.width * Math.min(1.0, Math.max(0.0, root.progress));
                 height: parent.height;
-                background: root.accent-color;
-                border-radius: 2px;
+                background: root.bar-brush;
+                border-radius: 3px;
+                animate width { duration: 150ms; easing: ease-out; }
             }
         }
 
         if root.subtitle != "" : Text {
             text: root.subtitle;
-            color: #7c849d;
+            color: Theme.fg-2;
             font-size: 11px;
             overflow: elide;
+        }
+    }
+}
+
+export component AuroraSlider inherits Rectangle {
+    in property <float> minimum: 0;
+    in property <float> maximum: 100;
+    in property <float> step: 1;
+    in-out property <float> value: 0;
+    in property <bool> enabled: true;
+    in property <brush> fill-brush: Theme.aurora-1;
+    in property <color> thumb-color: Theme.fg-0;
+    out property <bool> dragging: root.is-dragging;
+    out property <bool> has-focus: fs.has-focus;
+    callback changed(float);
+    callback committed(float);
+    callback dragging-changed(bool);
+
+    property <bool> is-dragging: false;
+    property <float> span: Math.max(0.0001, root.maximum - root.minimum);
+    property <float> clamped-val: Math.min(root.maximum, Math.max(root.minimum, root.value));
+    property <float> ratio: (root.clamped-val - root.minimum) / root.span;
+    property <float> key-step: root.step > 0 ? root.step : 1.0;
+    property <length> thumb-size: 16px;
+    property <length> track-pad: 8px;
+    property <length> track-w: Math.max(1px, root.width - root.track-pad * 2);
+
+    height: 24px;
+    vertical-stretch: 0;
+    horizontal-stretch: 1;
+    background: Colors.transparent;
+    opacity: root.enabled ? 1.0 : 0.45;
+
+    changed enabled => {
+        if !root.enabled && root.is-dragging {
+            root.is-dragging = false;
+            root.dragging-changed(false);
+        }
+    }
+
+    function snap-value(raw: float) -> float {
+        if root.step > 0 {
+            return Math.min(
+                root.maximum,
+                Math.max(
+                    root.minimum,
+                    root.minimum + Math.round((raw - root.minimum) / root.step) * root.step,
+                ),
+            );
+        }
+        return Math.min(root.maximum, Math.max(root.minimum, raw));
+    }
+
+    function value-from-x(mx: length) -> float {
+        return root.snap-value(
+            root.minimum + Math.min(1.0, Math.max(0.0, (mx - root.track-pad) / root.track-w)) * root.span
+        );
+    }
+
+    fs := FocusScope {
+        width: 100%;
+        height: 100%;
+        enabled: root.enabled;
+
+        key-pressed(ev) => {
+            if !root.enabled {
+                return reject;
+            }
+            if ev.text == Key.LeftArrow || ev.text == Key.DownArrow {
+                root.value = root.snap-value(root.clamped-val - root.key-step);
+                root.changed(root.value);
+                root.committed(root.value);
+                return accept;
+            }
+            if ev.text == Key.RightArrow || ev.text == Key.UpArrow {
+                root.value = root.snap-value(root.clamped-val + root.key-step);
+                root.changed(root.value);
+                root.committed(root.value);
+                return accept;
+            }
+            if ev.text == Key.PageDown {
+                root.value = root.snap-value(root.clamped-val - root.key-step * 5.0);
+                root.changed(root.value);
+                root.committed(root.value);
+                return accept;
+            }
+            if ev.text == Key.PageUp {
+                root.value = root.snap-value(root.clamped-val + root.key-step * 5.0);
+                root.changed(root.value);
+                root.committed(root.value);
+                return accept;
+            }
+            if ev.text == Key.Home {
+                root.value = root.minimum;
+                root.changed(root.value);
+                root.committed(root.value);
+                return accept;
+            }
+            if ev.text == Key.End {
+                root.value = root.maximum;
+                root.changed(root.value);
+                root.committed(root.value);
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    if fs.has-focus && root.enabled : Rectangle {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 2px;
+        border-radius: 6px;
+        border-width: 1px;
+        border-color: Theme.aurora-1.transparentize(45%);
+        background: Colors.transparent;
+    }
+
+    Rectangle {
+        x: root.track-pad;
+        y: (parent.height - self.height) / 2;
+        width: root.track-w;
+        height: 6px;
+        border-radius: 3px;
+        background: Theme.bg-3;
+        border-width: 1px;
+        border-color: Theme.hairline;
+        clip: true;
+
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: parent.width * root.ratio;
+            height: parent.height;
+            border-radius: 3px;
+            background: root.fill-brush;
+        }
+    }
+
+    Rectangle {
+        x: root.track-pad + root.track-w * root.ratio - root.thumb-size / 2;
+        y: (parent.height - root.thumb-size) / 2;
+        width: root.thumb-size;
+        height: root.thumb-size;
+        border-radius: root.thumb-size / 2;
+        background: root.thumb-color;
+        border-width: 2px;
+        border-color: touch.pressed || touch.has-hover || fs.has-focus ? Theme.aurora-1 : Theme.bg-1;
+    }
+
+    touch := TouchArea {
+        width: 100%;
+        height: 100%;
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+
+        pointer-event(ev) => {
+            if !root.enabled {
+                return;
+            }
+            if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
+                root.is-dragging = true;
+                root.dragging-changed(true);
+                fs.focus();
+                root.value = root.value-from-x(self.mouse-x);
+                root.changed(root.value);
+            } else if (ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left)
+                || ev.kind == PointerEventKind.cancel
+            {
+                if root.is-dragging {
+                    root.is-dragging = false;
+                    root.dragging-changed(false);
+                    root.value = root.value-from-x(self.mouse-x);
+                    root.changed(root.value);
+                    root.committed(root.value);
+                }
+            }
+        }
+
+        moved => {
+            if root.is-dragging && root.enabled {
+                root.value = root.value-from-x(self.mouse-x);
+                root.changed(root.value);
+            }
         }
     }
 }
@@ -286,7 +576,7 @@ export component ModeButton inherits Rectangle {
     in property <string> subtext: "";
     in property <bool> active: false;
     in property <bool> enabled: true;
-    in property <color> active-accent: #03ef9b;
+    in property <color> active-accent: Theme.aurora-1;
     callback clicked();
 
     property <bool> show-active: root.active && root.enabled;
@@ -299,10 +589,26 @@ export component ModeButton inherits Rectangle {
     horizontal-stretch: 1;
     opacity: root.enabled ? 1.0 : 0.48;
     background: root.show-active ? root.active-accent.transparentize(82%)
-                                 : (touch.has-hover && root.enabled ? #1e2440 : #151b2f);
-    border-radius: 8px;
+                                 : (touch.has-hover && root.enabled ? Theme.bg-3 : Theme.bg-1);
+    border-radius: Theme.r-sm;
     border-width: 1px;
-    border-color: root.show-active ? root.active-accent : #2a3350;
+    border-color: root.show-active ? root.active-accent
+                                   : (fs.has-focus && root.enabled ? Theme.aurora-1 : Theme.hairline-strong);
+
+    animate background { duration: 120ms; easing: ease-out; }
+
+    fs := FocusScope {
+        width: 100%;
+        height: 100%;
+        enabled: root.enabled;
+        key-pressed(ev) => {
+            if root.enabled && (ev.text == " " || ev.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
 
     touch := TouchArea {
         enabled: root.enabled;
@@ -319,7 +625,7 @@ export component ModeButton inherits Rectangle {
         spacing: 2px;
         Text {
             text: root.text;
-            color: root.show-active ? #f5f7fb : #d1d5db;
+            color: root.show-active ? Theme.fg-0 : Theme.fg-1;
             font-size: 12px;
             font-weight: 600;
             horizontal-alignment: center;
@@ -327,7 +633,7 @@ export component ModeButton inherits Rectangle {
         }
         if root.subtext != "" : Text {
             text: root.subtext;
-            color: root.show-active ? #d8e1f0 : #8a90a8;
+            color: root.show-active ? Theme.fg-1 : Theme.fg-2;
             font-size: 10px;
             horizontal-alignment: center;
             overflow: elide;
@@ -339,7 +645,7 @@ export component ActionChip inherits Rectangle {
     in property <string> text;
     in property <bool> active: false;
     in property <bool> enabled: true;
-    in property <color> active-accent: #03ef9b;
+    in property <color> active-accent: Theme.aurora-1;
     callback clicked();
 
     property <bool> show-active: root.active && root.enabled;
@@ -348,10 +654,26 @@ export component ActionChip inherits Rectangle {
     vertical-stretch: 0;
     opacity: root.enabled ? 1.0 : 0.48;
     background: root.show-active ? root.active-accent.transparentize(80%)
-                                 : (t.has-hover && root.enabled ? #222a44 : #171d32);
+                                 : (t.has-hover && root.enabled ? Theme.bg-3 : Theme.bg-1);
     border-radius: 6px;
     border-width: 1px;
-    border-color: root.show-active ? root.active-accent : #2c3552;
+    border-color: root.show-active ? root.active-accent
+                                   : (fs.has-focus && root.enabled ? Theme.aurora-1 : Theme.hairline-strong);
+
+    animate background { duration: 120ms; easing: ease-out; }
+
+    fs := FocusScope {
+        width: 100%;
+        height: 100%;
+        enabled: root.enabled;
+        key-pressed(ev) => {
+            if root.enabled && (ev.text == " " || ev.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
 
     t := TouchArea {
         enabled: root.enabled;
@@ -364,7 +686,7 @@ export component ActionChip inherits Rectangle {
         padding-right: 10px;
         Text {
             text: root.text;
-            color: root.show-active ? #f5f7fb : #d1d5db;
+            color: root.show-active ? Theme.fg-0 : Theme.fg-1;
             font-size: 11px;
             font-weight: 600;
             vertical-alignment: center;
@@ -383,17 +705,34 @@ export component AuroraButton inherits Rectangle {
     vertical-stretch: 0;
     opacity: root.enabled ? 1.0 : 0.48;
     background: !root.enabled
-        ? #141a2b
+        ? Theme.bg-1
         : (root.primary
-            ? (t.has-hover ? #03ef9b.transparentize(72%) : #03ef9b.transparentize(82%))
+            ? (t.has-hover ? Theme.aurora-1.transparentize(72%) : Theme.aurora-1.transparentize(82%))
             : (root.danger
-                ? (t.has-hover ? #ef4444.transparentize(72%) : #ef4444.transparentize(84%))
-                : (t.has-hover ? #243050 : #1a2238)));
-    border-radius: 6px;
+                ? (t.has-hover ? Theme.danger-btn.transparentize(72%) : Theme.danger-btn.transparentize(84%))
+                : (t.has-hover ? Theme.bg-3 : Theme.bg-1)));
+    border-radius: Theme.r-sm;
     border-width: 1px;
     border-color: !root.enabled
-        ? #2a3350
-        : (root.primary ? #03ef9b : (root.danger ? #ef4444 : #334162));
+        ? Theme.hairline
+        : (fs.has-focus
+            ? Theme.aurora-1
+            : (root.primary ? Theme.aurora-1 : (root.danger ? Theme.danger-btn : Theme.hairline-strong)));
+
+    animate background { duration: 120ms; easing: ease-out; }
+
+    fs := FocusScope {
+        width: 100%;
+        height: 100%;
+        enabled: root.enabled;
+        key-pressed(ev) => {
+            if root.enabled && (ev.text == " " || ev.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
 
     t := TouchArea {
         enabled: root.enabled;
@@ -409,7 +748,7 @@ export component AuroraButton inherits Rectangle {
         alignment: center;
         Text {
             text: root.text;
-            color: !root.enabled ? #94a3b8 : (root.primary ? #f5f7fb : (root.danger ? #fecaca : #e5e7eb));
+            color: !root.enabled ? Theme.fg-3 : (root.primary ? Theme.fg-0 : (root.danger ? Theme.danger-text : Theme.fg-1));
             font-size: 12px;
             font-weight: 600;
             vertical-alignment: center;
@@ -424,34 +763,65 @@ export component AuroraSwitch {
     in-out property <bool> checked: false;
     in property <bool> enabled: true;
     in property <bool> stretch-label: true;
+    out property <bool> has-focus: fs.has-focus;
     callback toggled();
 
     vertical-stretch: 0;
 
-    HorizontalLayout {
-        spacing: 10px;
-        alignment: start;
+    fs := FocusScope {
+        enabled: root.enabled;
 
-        VerticalLayout {
-            alignment: center;
-            Rectangle {
-                width: 36px;
-                height: 20px;
-                border-radius: 10px;
-                opacity: root.enabled ? 1.0 : 0.48;
-                background: root.enabled ? (root.checked ? #03ef9b : #1a2238) : #1a2238;
-                border-width: 1px;
-                border-color: root.enabled ? (root.checked ? #03ef9b : #334162) : #2b3550;
+        key-pressed(ev) => {
+            if root.enabled && (ev.text == " " || ev.text == Key.Return) {
+                root.checked = !root.checked;
+                root.toggled();
+                return accept;
+            }
+            return reject;
+        }
 
+        HorizontalLayout {
+            spacing: 10px;
+            alignment: start;
+
+            VerticalLayout {
+                alignment: center;
                 Rectangle {
-                    x: root.checked ? 18px : 2px;
-                    y: 2px;
-                    width: 14px;
-                    height: 14px;
-                    border-radius: 7px;
-                    background: (root.enabled && root.checked) ? #07090f : #94a3b8;
-                }
+                    width: 36px;
+                    height: 20px;
+                    border-radius: 10px;
+                    opacity: root.enabled ? 1.0 : 0.48;
+                    background: root.enabled ? (root.checked ? Theme.aurora-1 : Theme.bg-3) : Theme.bg-3;
+                    border-width: 1px;
+                    border-color: fs.has-focus && root.enabled
+                        ? Theme.fg-0
+                        : (root.enabled ? (root.checked ? Theme.aurora-1 : Theme.hairline-strong) : Theme.hairline);
 
+                    animate background { duration: 120ms; easing: ease-out; }
+
+                    Rectangle {
+                        x: root.checked ? 18px : 2px;
+                        y: 2px;
+                        width: 14px;
+                        height: 14px;
+                        border-radius: 7px;
+                        background: (root.enabled && root.checked) ? Theme.accent-ink : Theme.fg-2;
+                        animate x { duration: 120ms; easing: ease-out; }
+                    }
+
+                    TouchArea {
+                        enabled: root.enabled;
+                        mouse-cursor: root.enabled ? pointer : default;
+                        clicked => {
+                            root.checked = !root.checked;
+                            root.toggled();
+                        }
+                    }
+                }
+            }
+
+            if root.text != "" : Rectangle {
+                horizontal-stretch: root.stretch-label ? 1 : 0;
                 TouchArea {
                     enabled: root.enabled;
                     mouse-cursor: root.enabled ? pointer : default;
@@ -460,34 +830,22 @@ export component AuroraSwitch {
                         root.toggled();
                     }
                 }
-            }
-        }
-
-        if root.text != "" : Rectangle {
-            horizontal-stretch: root.stretch-label ? 1 : 0;
-            TouchArea {
-                enabled: root.enabled;
-                mouse-cursor: root.enabled ? pointer : default;
-                clicked => {
-                    root.checked = !root.checked;
-                    root.toggled();
-                }
-            }
-            VerticalLayout {
-                alignment: center;
-                spacing: 2px;
-                Text {
-                    text: root.text;
-                    color: root.enabled ? #e2e8f0 : #64748b;
-                    font-size: 12px;
-                    font-weight: 500;
-                    wrap: root.stretch-label ? word-wrap : no-wrap;
-                }
-                if root.subtitle != "" : Text {
-                    text: root.subtitle;
-                    color: root.enabled ? #7c849d : #475569;
-                    font-size: 10px;
-                    wrap: word-wrap;
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 2px;
+                    Text {
+                        text: root.text;
+                        color: root.enabled ? Theme.fg-0 : Theme.fg-3;
+                        font-size: 12px;
+                        font-weight: 500;
+                        wrap: root.stretch-label ? word-wrap : no-wrap;
+                    }
+                    if root.subtitle != "" : Text {
+                        text: root.subtitle;
+                        color: root.enabled ? Theme.fg-2 : Theme.fg-3;
+                        font-size: 10px;
+                        wrap: word-wrap;
+                    }
                 }
             }
         }
@@ -498,32 +856,61 @@ export component AuroraCheckBox {
     in property <string> text: "";
     in-out property <bool> checked: false;
     in property <bool> enabled: true;
+    out property <bool> has-focus: fs.has-focus;
     callback toggled();
 
-    HorizontalLayout {
-        spacing: 8px;
-        alignment: start;
+    fs := FocusScope {
+        enabled: root.enabled;
 
-        VerticalLayout {
-            alignment: center;
-            Rectangle {
-                width: 18px;
-                height: 18px;
-                border-radius: 4px;
-                opacity: root.enabled ? 1.0 : 0.42;
-                background: root.checked ? #03ef9b : #0c1020;
-                border-width: 1px;
-                border-color: root.checked ? #03ef9b : #3b4a6e;
+        key-pressed(ev) => {
+            if root.enabled && (ev.text == " " || ev.text == Key.Return) {
+                root.checked = !root.checked;
+                root.toggled();
+                return accept;
+            }
+            return reject;
+        }
 
-                if root.checked : Rectangle {
-                    x: 4px;
-                    y: 4px;
-                    width: 8px;
-                    height: 8px;
-                    border-radius: 2px;
-                    background: #07090f;
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 18px;
+                    height: 18px;
+                    border-radius: Theme.r-xs;
+                    opacity: root.enabled ? 1.0 : 0.42;
+                    background: root.checked ? Theme.aurora-1 : Theme.bg-input;
+                    border-width: 1px;
+                    border-color: fs.has-focus && root.enabled
+                        ? Theme.fg-0
+                        : (root.checked ? Theme.aurora-1 : Theme.hairline-strong);
+
+                    animate background { duration: 120ms; easing: ease-out; }
+
+                    if root.checked : Rectangle {
+                        x: 4px;
+                        y: 4px;
+                        width: 8px;
+                        height: 8px;
+                        border-radius: 2px;
+                        background: Theme.accent-ink;
+                    }
+
+                    TouchArea {
+                        enabled: root.enabled;
+                        mouse-cursor: root.enabled ? pointer : default;
+                        clicked => {
+                            root.checked = !root.checked;
+                            root.toggled();
+                        }
+                    }
                 }
+            }
 
+            if root.text != "" : Rectangle {
                 TouchArea {
                     enabled: root.enabled;
                     mouse-cursor: root.enabled ? pointer : default;
@@ -532,24 +919,13 @@ export component AuroraCheckBox {
                         root.toggled();
                     }
                 }
-            }
-        }
-
-        if root.text != "" : Rectangle {
-            TouchArea {
-                enabled: root.enabled;
-                mouse-cursor: root.enabled ? pointer : default;
-                clicked => {
-                    root.checked = !root.checked;
-                    root.toggled();
-                }
-            }
-            HorizontalLayout {
-                Text {
-                    text: root.text;
-                    color: root.enabled ? #e2e8f0 : #64748b;
-                    font-size: 12px;
-                    vertical-alignment: center;
+                HorizontalLayout {
+                    Text {
+                        text: root.text;
+                        color: root.enabled ? Theme.fg-1 : Theme.fg-3;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                    }
                 }
             }
         }
@@ -569,10 +945,10 @@ export component AuroraInput inherits Rectangle {
     vertical-stretch: 0;
     horizontal-stretch: 1;
     opacity: root.enabled ? 1.0 : 0.48;
-    background: #090d18;
+    background: Theme.bg-input;
     border-radius: 6px;
     border-width: 1px;
-    border-color: ti.has-focus ? #03ef9b : #2c3758;
+    border-color: ti.has-focus ? Theme.aurora-1 : Theme.hairline-strong;
     clip: true;
 
     TouchArea {
@@ -587,7 +963,7 @@ export component AuroraInput inherits Rectangle {
         width: parent.width - 20px;
         height: parent.height;
         text: root.placeholder-text;
-        color: #64748b;
+        color: Theme.fg-3;
         font-size: 12px;
         vertical-alignment: center;
         overflow: elide;
@@ -601,9 +977,9 @@ export component AuroraInput inherits Rectangle {
         text <=> root.text;
         enabled: root.enabled;
         input-type: root.input-type;
-        color: #f5f7fb;
+        color: Theme.fg-0;
         font-size: 12px;
-        selection-background-color: #4182c9;
+        selection-background-color: Theme.aurora-2;
         selection-foreground-color: #ffffff;
         single-line: true;
         vertical-alignment: center;

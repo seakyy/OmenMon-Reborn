@@ -1,0 +1,67 @@
+import "../../../Resources/IoMon.ttf";
+
+export global Theme {
+    // Surfaces
+    out property <color> bg-0: #07090f;
+    out property <color> bg-1: #0f1426;
+    out property <color> bg-2: #161b30;
+    out property <color> bg-3: #1e2440;
+    out property <color> bg-input: #090d18;
+    out property <color> bg-topbar-hi: #0e1326;
+    out property <color> bg-topbar-lo: #0b0f1e;
+    out property <brush> topbar-grad: @linear-gradient(180deg, #0e1326 0%, #0b0f1e 100%);
+
+    // Hairlines & borders
+    out property <color> hairline: #ffffff.transparentize(92%);
+    out property <color> hairline-strong: #ffffff.transparentize(84%);
+    out property <color> border-subtle: #232a42;
+    out property <color> border-control: #2c3552;
+
+    // Foregrounds
+    out property <color> fg-0: #f5f7fb;
+    out property <color> fg-1: #c6cbdc;
+    out property <color> fg-2: #8a90a8;
+    out property <color> fg-3: #5a6075;
+    out property <color> fg-inverse: #0f1426;
+    out property <color> accent-ink: #052016;
+
+    // Brand Aurora & Telemetry Palette
+    out property <color> aurora-1: #03ef9b;
+    out property <color> aurora-2: #4182c9;
+    out property <color> aurora-3: #8804ff;
+    out property <color> warm-lite: #ac02ff;
+    out property <color> warm-dark: #ff0802;
+
+    // Semantic Status
+    out property <color> accent: #03ef9b;
+    out property <color> info: #4182c9;
+    out property <color> warn: #f59e0b;
+    out property <color> warn-bright: #fde005;
+    out property <color> warn-text: #fde047;
+    out property <color> warn-soft: #fbbf24;
+    out property <color> hot: #fe6006;
+    out property <color> danger: #ff0802;
+    out property <color> danger-btn: #ef4444;
+    out property <color> danger-soft: #f87171;
+    out property <color> danger-text: #fecaca;
+    out property <color> gpu-curve: #ff4d6d;
+
+    // Gradients (bounded accents & telemetry bars)
+    out property <brush> aurora-grad: @linear-gradient(135deg, #03ef9b 0%, #4182c9 50%, #8804ff 100%);
+    out property <brush> aurora-bar-v: @linear-gradient(180deg, #03ef9b 0%, #4182c9 50%, #8804ff 100%);
+    out property <brush> cpu-bar-grad: @linear-gradient(90deg, #03ef9b 0%, #4182c9 50%, #8804ff 100%);
+    out property <brush> gpu-bar-grad: @linear-gradient(90deg, #ac02ff 0%, #ff0802 100%);
+    out property <brush> temp-bar-grad: @linear-gradient(90deg, #03ef9b 0%, #4182c9 35%, #fde005 65%, #fe6006 82%, #ff0802 100%);
+
+    // Typography
+    out property <string> font-ui: "Segoe UI";
+    out property <string> font-mono: "Consolas";
+    out property <string> font-figure: "IoMon";
+
+    // Radii
+    out property <length> r-xs: 4px;
+    out property <length> r-sm: 8px;
+    out property <length> r-md: 12px;
+    out property <length> r-lg: 16px;
+    out property <length> r-pill: 999px;
+}

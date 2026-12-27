@@ -1,7 +1,10 @@
 import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
 import { Card, ActionChip, AuroraButton, AuroraSwitch, AuroraInput, ModeButton, SensorItem } from "common.slint";
 
 export component SettingsView inherits VerticalLayout {
+    in property <bool> compact-layout: false;
+
     // Advanced developer mode toggle (gates EC Inspector in sidebar & developer card controls)
     in-out property <bool> advanced-mode: false;
 
@@ -52,13 +55,15 @@ export component SettingsView inherits VerticalLayout {
     in-out property <bool> task-key-enabled: false;
     in-out property <bool> task-mux-enabled: false;
 
-    // 9 Sensors
+    // Sensors
     in property <[SensorItem]> sensors;
 
     callback save-settings();
+    callback save-toggle-settings();
     callback request-reset-defaults();
     callback toggle-sensor-use(string, bool);
     callback set-ui-update-interval(int);
+    callback set-ui-update-interval-raw(string);
     callback set-task-enabled(string, bool);
     callback advanced-mode-changed(bool);
 
@@ -82,14 +87,15 @@ export component SettingsView inherits VerticalLayout {
                     horizontal-stretch: 1;
                     Text {
                         text: "General, Tray & Startup";
-                        color: #f5f7fb;
+                        color: Theme.fg-0;
                         font-size: 14px;
                         font-weight: 700;
                     }
                     Text {
-                        text: "Changes save automatically to OmenMon.xml.";
-                        color: #8a90a8;
+                        text: "Switch toggles save immediately; numeric fields validate and save on Apply / Save.";
+                        color: Theme.fg-2;
                         font-size: 11px;
+                        wrap: word-wrap;
                     }
                 }
                 VerticalLayout {
@@ -113,23 +119,23 @@ export component SettingsView inherits VerticalLayout {
                 text: "Show Live Temperature in System Tray";
                 subtitle: "Replaces the static tray icon with a live color-coded temperature badge.";
                 checked <=> root.icon-dyn;
-                toggled => { root.save-settings(); }
+                toggled => { root.save-toggle-settings(); }
             }
             AuroraSwitch {
                 text: "Solid Tray Badge Background";
                 subtitle: "Adds a dark rounded pill behind the tray temperature number for higher contrast.";
                 enabled: root.icon-dyn;
                 checked <=> root.icon-dyn-bg;
-                toggled => { root.save-settings(); }
+                toggled => { root.save-toggle-settings(); }
             }
             AuroraSwitch {
                 text: "Display Temperatures in Fahrenheit (°F)";
                 subtitle: "Applies across Dashboard gauges, Fan Curves, Tray tooltip, and CLI.";
                 checked <=> root.use-fahrenheit;
-                toggled => { root.save-settings(); }
+                toggled => { root.save-toggle-settings(); }
             }
 
-            Rectangle { height: 1px; background: #1e263d; }
+            Rectangle { height: 1px; background: Theme.hairline; }
 
             // Live Configurable UI Update Interval (100ms - 5000ms)
             VerticalLayout {
@@ -142,21 +148,21 @@ export component SettingsView inherits VerticalLayout {
                         horizontal-stretch: 1;
                         Text {
                             text: "UI Update Interval";
-                            color: #e2e8f0;
+                            color: Theme.fg-0;
                             font-size: 12px;
                             font-weight: 500;
                         }
                         Text {
                             text: "Controls live sensor & fan refresh cadence (100–5000 ms). Applies immediately without restart.";
-                            color: #7c849d;
+                            color: Theme.fg-2;
                             font-size: 10px;
                             wrap: word-wrap;
                         }
                     }
                     Text {
                         text: root.ui-update-interval-ms + " ms";
-                        color: #03ef9b;
-                        font-family: "Consolas";
+                        color: Theme.aurora-1;
+                        font-family: Theme.font-mono;
                         font-size: 11px;
                         font-weight: 700;
                         vertical-alignment: center;
@@ -183,18 +189,12 @@ export component SettingsView inherits VerticalLayout {
                         horizontal-stretch: 0;
                         placeholder-text: "250";
                         text <=> root.ui-update-interval-text;
-                        accepted(txt) => {
-                            if txt.is-float() {
-                                root.ui-update-interval-ms = Math.min(5000, Math.max(100, Math.round(txt.to-float())));
-                                root.ui-update-interval-text = root.ui-update-interval-ms + "";
-                                root.set-ui-update-interval(root.ui-update-interval-ms);
-                            }
-                        }
+                        accepted(txt) => { root.set-ui-update-interval-raw(txt); }
                     }
                     Text {
                         text: "ms";
-                        color: #9ca3af;
-                        font-family: "Consolas";
+                        color: Theme.fg-2;
+                        font-family: Theme.font-mono;
                         font-size: 11px;
                         vertical-alignment: center;
                     }
@@ -204,31 +204,25 @@ export component SettingsView inherits VerticalLayout {
                         ActionChip {
                             text: "Apply";
                             active: true;
-                            clicked => {
-                                if root.ui-update-interval-text.is-float() {
-                                    root.ui-update-interval-ms = Math.min(5000, Math.max(100, Math.round(root.ui-update-interval-text.to-float())));
-                                    root.ui-update-interval-text = root.ui-update-interval-ms + "";
-                                    root.set-ui-update-interval(root.ui-update-interval-ms);
-                                }
-                            }
+                            clicked => { root.set-ui-update-interval-raw(root.ui-update-interval-text); }
                         }
                     }
                 }
             }
 
-            Rectangle { height: 1px; background: #1e263d; }
+            Rectangle { height: 1px; background: Theme.hairline; }
 
             AuroraSwitch {
                 text: "Keep Window Always on Top";
                 subtitle: "Pins OmenMon above other desktop windows while monitoring.";
                 checked <=> root.stay-on-top;
-                toggled => { root.save-settings(); }
+                toggled => { root.save-toggle-settings(); }
             }
             AuroraSwitch {
                 text: "Quit App When Closing Window";
                 subtitle: "When off (default), clicking X minimizes cleanly to the system tray.";
                 checked <=> root.close-window-exit;
-                toggled => { root.save-settings(); }
+                toggled => { root.save-toggle-settings(); }
             }
         }
     }
@@ -242,13 +236,13 @@ export component SettingsView inherits VerticalLayout {
                 spacing: 2px;
                 Text {
                     text: "Cooling Automation & Display Presets";
-                    color: #f5f7fb;
+                    color: Theme.fg-0;
                     font-size: 14px;
                     font-weight: 700;
                 }
                 Text {
                     text: "Automatically switch fan curves when plugging in or unplugging AC power.";
-                    color: #8a90a8;
+                    color: Theme.fg-2;
                     font-size: 11px;
                     wrap: word-wrap;
                 }
@@ -258,7 +252,7 @@ export component SettingsView inherits VerticalLayout {
                 text: "Auto-Switch Fan Profiles on AC / Battery";
                 subtitle: "Activates your AC profile when plugged in and your Battery profile when unplugged.";
                 checked <=> root.auto-config;
-                toggled => { root.save-settings(); }
+                toggled => { root.save-toggle-settings(); }
             }
 
             HorizontalLayout {
@@ -266,9 +260,9 @@ export component SettingsView inherits VerticalLayout {
                 VerticalLayout {
                     alignment: center;
                     horizontal-stretch: 0;
-                    Text { text: "Plugged-In (AC):"; color: #9ca3af; font-size: 12px; width: 120px; }
+                    Text { text: "Plugged-In (AC):"; color: Theme.fg-2; font-size: 12px; width: 120px; }
                 }
-                if root.fan-program-names.length <= 5 : VerticalLayout {
+                if (root.compact-layout ? root.fan-program-names.length <= 3 : root.fan-program-names.length <= 5) : VerticalLayout {
                     alignment: center;
                     horizontal-stretch: 1;
                     HorizontalLayout {
@@ -279,12 +273,12 @@ export component SettingsView inherits VerticalLayout {
                             active: root.fan-program-default == name;
                             clicked => {
                                 root.fan-program-default = name;
-                                root.save-settings();
+                                root.save-toggle-settings();
                             }
                         }
                     }
                 }
-                if root.fan-program-names.length > 5 : ScrollView {
+                if (root.compact-layout ? root.fan-program-names.length > 3 : root.fan-program-names.length > 5) : ScrollView {
                     height: 30px;
                     min-width: 100px;
                     horizontal-stretch: 1;
@@ -298,7 +292,7 @@ export component SettingsView inherits VerticalLayout {
                             active: root.fan-program-default == name;
                             clicked => {
                                 root.fan-program-default = name;
-                                root.save-settings();
+                                root.save-toggle-settings();
                             }
                         }
                     }
@@ -309,9 +303,9 @@ export component SettingsView inherits VerticalLayout {
                 VerticalLayout {
                     alignment: center;
                     horizontal-stretch: 0;
-                    Text { text: "On Battery:"; color: #9ca3af; font-size: 12px; width: 120px; }
+                    Text { text: "On Battery:"; color: Theme.fg-2; font-size: 12px; width: 120px; }
                 }
-                if root.fan-program-names.length <= 5 : VerticalLayout {
+                if (root.compact-layout ? root.fan-program-names.length <= 3 : root.fan-program-names.length <= 5) : VerticalLayout {
                     alignment: center;
                     horizontal-stretch: 1;
                     HorizontalLayout {
@@ -322,12 +316,12 @@ export component SettingsView inherits VerticalLayout {
                             active: root.fan-program-default-alt == name;
                             clicked => {
                                 root.fan-program-default-alt = name;
-                                root.save-settings();
+                                root.save-toggle-settings();
                             }
                         }
                     }
                 }
-                if root.fan-program-names.length > 5 : ScrollView {
+                if (root.compact-layout ? root.fan-program-names.length > 3 : root.fan-program-names.length > 5) : ScrollView {
                     height: 30px;
                     min-width: 100px;
                     horizontal-stretch: 1;
@@ -341,7 +335,7 @@ export component SettingsView inherits VerticalLayout {
                             active: root.fan-program-default-alt == name;
                             clicked => {
                                 root.fan-program-default-alt = name;
-                                root.save-settings();
+                                root.save-toggle-settings();
                             }
                         }
                     }
@@ -350,15 +344,17 @@ export component SettingsView inherits VerticalLayout {
             HorizontalLayout {
                 spacing: 10px;
                 alignment: start;
-                Text { text: "Refresh High (Hz):"; color: #9ca3af; font-size: 12px; vertical-alignment: center; }
+                Text { text: "Refresh High (Hz):"; color: Theme.fg-2; font-size: 12px; vertical-alignment: center; }
                 AuroraInput {
                     width: 68px;
+                    horizontal-stretch: 0;
                     text <=> root.preset-refresh-high-str;
                     accepted(_) => { root.save-settings(); }
                 }
-                Text { text: "Low (Hz):"; color: #9ca3af; font-size: 12px; vertical-alignment: center; }
+                Text { text: "Low (Hz):"; color: Theme.fg-2; font-size: 12px; vertical-alignment: center; }
                 AuroraInput {
                     width: 68px;
+                    horizontal-stretch: 0;
                     text <=> root.preset-refresh-low-str;
                     accepted(_) => { root.save-settings(); }
                 }
@@ -370,7 +366,7 @@ export component SettingsView inherits VerticalLayout {
         }
     }
 
-    // Card 3: Hardware Safety Guards (plain-language titles + subtitles, zero overflow at 880px)
+    // Card 3: Hardware Safety Guards
     Card {
         VerticalLayout {
             padding: 16px;
@@ -383,13 +379,13 @@ export component SettingsView inherits VerticalLayout {
                     horizontal-stretch: 1;
                     Text {
                         text: "Hardware Safety Guards";
-                        color: #f5f7fb;
+                        color: Theme.fg-0;
                         font-size: 14px;
                         font-weight: 700;
                     }
                     Text {
                         text: "Protects against HP firmware battery glitches, adapter flickers, and overheating.";
-                        color: #8a90a8;
+                        color: Theme.fg-2;
                         font-size: 11px;
                         wrap: word-wrap;
                     }
@@ -411,16 +407,16 @@ export component SettingsView inherits VerticalLayout {
                     text: "Battery Glitch Protection";
                     subtitle: "Prevents false Windows hibernation if battery % suddenly drops while on AC power.";
                     checked <=> root.battery-glitch-guard;
-                    toggled => { root.save-settings(); }
+                    toggled => { root.save-toggle-settings(); }
                 }
                 if root.battery-glitch-guard : HorizontalLayout {
                     padding-left: 46px;
                     spacing: 8px;
                     alignment: start;
-                    Text { text: "Drop threshold (%):"; color: #9ca3af; font-size: 11px; vertical-alignment: center; }
-                    AuroraInput { width: 54px; text <=> root.battery-glitch-drop-pct; accepted(_) => { root.save-settings(); } }
-                    Text { text: "Hold duration (ms):"; color: #9ca3af; font-size: 11px; vertical-alignment: center; }
-                    AuroraInput { width: 76px; text <=> root.battery-glitch-hold-ms; accepted(_) => { root.save-settings(); } }
+                    Text { text: "Drop threshold (%):"; color: Theme.fg-2; font-size: 11px; vertical-alignment: center; }
+                    AuroraInput { width: 54px; horizontal-stretch: 0; text <=> root.battery-glitch-drop-pct; accepted(_) => { root.save-settings(); } }
+                    Text { text: "Hold duration (ms):"; color: Theme.fg-2; font-size: 11px; vertical-alignment: center; }
+                    AuroraInput { width: 76px; horizontal-stretch: 0; text <=> root.battery-glitch-hold-ms; accepted(_) => { root.save-settings(); } }
                 }
             }
 
@@ -431,34 +427,34 @@ export component SettingsView inherits VerticalLayout {
                     text: "Power Adapter Debounce";
                     subtitle: "Ignores brief AC/battery flickers before switching fan profiles.";
                     checked <=> root.ac-flicker-guard;
-                    toggled => { root.save-settings(); }
+                    toggled => { root.save-toggle-settings(); }
                 }
                 if root.ac-flicker-guard : HorizontalLayout {
                     padding-left: 46px;
                     spacing: 8px;
                     alignment: start;
-                    Text { text: "Debounce hold (ms):"; color: #9ca3af; font-size: 11px; vertical-alignment: center; }
-                    AuroraInput { width: 76px; text <=> root.ac-flicker-hold-ms; accepted(_) => { root.save-settings(); } }
+                    Text { text: "Debounce hold (ms):"; color: Theme.fg-2; font-size: 11px; vertical-alignment: center; }
+                    AuroraInput { width: 76px; horizontal-stretch: 0; text <=> root.ac-flicker-hold-ms; accepted(_) => { root.save-settings(); } }
                 }
             }
 
-            // Overheat Emergency Cooling
+            // Overheat Emergency Cooling (°F-aware labels)
             VerticalLayout {
                 spacing: 6px;
                 AuroraSwitch {
                     text: "Overheat Emergency Cooling (Thermal Panic)";
                     subtitle: "Forces maximum safe fan speed and alert if temperatures exceed your limit.";
                     checked <=> root.thermal-panic-enabled;
-                    toggled => { root.save-settings(); }
+                    toggled => { root.save-toggle-settings(); }
                 }
                 if root.thermal-panic-enabled : HorizontalLayout {
                     padding-left: 46px;
                     spacing: 8px;
                     alignment: start;
-                    Text { text: "Trigger (°C):"; color: #9ca3af; font-size: 11px; vertical-alignment: center; }
-                    AuroraInput { width: 54px; text <=> root.thermal-panic-temp; accepted(_) => { root.save-settings(); } }
-                    Text { text: "Recovery drop (°C):"; color: #9ca3af; font-size: 11px; vertical-alignment: center; }
-                    AuroraInput { width: 54px; text <=> root.thermal-panic-hyst; accepted(_) => { root.save-settings(); } }
+                    Text { text: root.use-fahrenheit ? "Trigger (°F):" : "Trigger (°C):"; color: Theme.fg-2; font-size: 11px; vertical-alignment: center; }
+                    AuroraInput { width: 54px; horizontal-stretch: 0; text <=> root.thermal-panic-temp; accepted(_) => { root.save-settings(); } }
+                    Text { text: root.use-fahrenheit ? "Recovery drop (°F):" : "Recovery drop (°C):"; color: Theme.fg-2; font-size: 11px; vertical-alignment: center; }
+                    AuroraInput { width: 54px; horizontal-stretch: 0; text <=> root.thermal-panic-hyst; accepted(_) => { root.save-settings(); } }
                 }
             }
 
@@ -466,18 +462,18 @@ export component SettingsView inherits VerticalLayout {
                 text: "Battery-Safe BIOS Keep-Alive";
                 subtitle: "Pauses periodic BIOS pings on battery power to avoid HP forced-hibernation quirks.";
                 checked <=> root.bios-heartbeat-pause-on-battery;
-                toggled => { root.save-settings(); }
+                toggled => { root.save-toggle-settings(); }
             }
             AuroraSwitch {
                 text: "Keep Awake When Screen Turns Off";
                 subtitle: "Prevents Modern Standby sleep when using OmenMon's 'Turn Display Off' action.";
                 checked <=> root.display-off-keep-awake;
-                toggled => { root.save-settings(); }
+                toggled => { root.save-toggle-settings(); }
             }
         }
     }
 
-    // Card 4: OMEN Key Behavior (Exclusive 4-Way Picker — zero conflicting toggles!)
+    // Card 4: OMEN Key Behavior (Exclusive 4-Way Picker)
     Card {
         VerticalLayout {
             padding: 16px;
@@ -486,13 +482,13 @@ export component SettingsView inherits VerticalLayout {
                 spacing: 2px;
                 Text {
                     text: "OMEN Key Action";
-                    color: #f5f7fb;
+                    color: Theme.fg-0;
                     font-size: 14px;
                     font-weight: 700;
                 }
                 Text {
                     text: "Choose what happens when you press the dedicated OMEN keyboard key.";
-                    color: #8a90a8;
+                    color: Theme.fg-2;
                     font-size: 11px;
                     wrap: word-wrap;
                 }
@@ -508,7 +504,7 @@ export component SettingsView inherits VerticalLayout {
                         root.key-toggle-color-preset = false;
                         root.key-toggle-fan-program = false;
                         root.key-custom-action-enabled = false;
-                        root.save-settings();
+                        root.save-toggle-settings();
                     }
                 }
                 ModeButton {
@@ -519,7 +515,7 @@ export component SettingsView inherits VerticalLayout {
                         root.key-toggle-color-preset = true;
                         root.key-toggle-fan-program = false;
                         root.key-custom-action-enabled = false;
-                        root.save-settings();
+                        root.save-toggle-settings();
                     }
                 }
                 ModeButton {
@@ -530,7 +526,7 @@ export component SettingsView inherits VerticalLayout {
                         root.key-toggle-color-preset = false;
                         root.key-toggle-fan-program = true;
                         root.key-custom-action-enabled = false;
-                        root.save-settings();
+                        root.save-toggle-settings();
                     }
                 }
                 ModeButton {
@@ -541,7 +537,7 @@ export component SettingsView inherits VerticalLayout {
                         root.key-toggle-color-preset = false;
                         root.key-toggle-fan-program = false;
                         root.key-custom-action-enabled = true;
-                        root.save-settings();
+                        root.save-toggle-settings();
                     }
                 }
             }
@@ -549,7 +545,7 @@ export component SettingsView inherits VerticalLayout {
             if root.omen-key-mode == 1 : AuroraSwitch {
                 text: "Silent Mode (no notification toast)";
                 checked <=> root.key-toggle-color-preset-silent;
-                toggled => { root.save-settings(); }
+                toggled => { root.save-toggle-settings(); }
             }
 
             if root.omen-key-mode == 2 : VerticalLayout {
@@ -558,18 +554,18 @@ export component SettingsView inherits VerticalLayout {
                     text: "Cycle Through All Fan Programs";
                     subtitle: "When off, toggles your default AC program on/off.";
                     checked <=> root.key-toggle-fan-program-cycle-all;
-                    toggled => { root.save-settings(); }
+                    toggled => { root.save-toggle-settings(); }
                 }
                 AuroraSwitch {
                     text: "Show Window First If Hidden";
                     subtitle: "First press opens OmenMon; next press switches profiles.";
                     checked <=> root.key-toggle-fan-program-show-gui-first;
-                    toggled => { root.save-settings(); }
+                    toggled => { root.save-toggle-settings(); }
                 }
                 AuroraSwitch {
                     text: "Silent Mode (no notification toast)";
                     checked <=> root.key-toggle-fan-program-silent;
-                    toggled => { root.save-settings(); }
+                    toggled => { root.save-toggle-settings(); }
                 }
             }
 
@@ -599,7 +595,7 @@ export component SettingsView inherits VerticalLayout {
                         stretch-label: false;
                         horizontal-stretch: 0;
                         checked <=> root.key-custom-action-minimized;
-                        toggled => { root.save-settings(); }
+                        toggled => { root.save-toggle-settings(); }
                     }
                 }
             }
@@ -619,13 +615,13 @@ export component SettingsView inherits VerticalLayout {
                     horizontal-stretch: 1;
                     Text {
                         text: "Advanced & Maintenance";
-                        color: #f5f7fb;
+                        color: Theme.fg-0;
                         font-size: 14px;
                         font-weight: 700;
                     }
                     Text {
-                        text: "Unlock low-level EC inspection, background WMI tasks, and sensor toggles, or restore safe defaults.";
-                        color: #8a90a8;
+                        text: "Unlock low-level EC inspection, experimental effects, background WMI tasks, and sensor toggles, or restore safe defaults.";
+                        color: Theme.fg-2;
                         font-size: 11px;
                         wrap: word-wrap;
                     }
@@ -643,7 +639,7 @@ export component SettingsView inherits VerticalLayout {
 
             AuroraSwitch {
                 text: "Enable Advanced Mode (EC Inspector & Developer Controls)";
-                subtitle: "Adds the EC Register Inspector tab to the sidebar and reveals integrations & sensor switches below.";
+                subtitle: "Adds the EC Register Inspector tab to the sidebar and reveals integrations, experimental lighting effects & sensor switches.";
                 checked <=> root.advanced-mode;
                 toggled => { root.advanced-mode-changed(root.advanced-mode); }
             }
@@ -651,13 +647,13 @@ export component SettingsView inherits VerticalLayout {
             if root.advanced-mode : VerticalLayout {
                 spacing: 12px;
 
-                Rectangle { height: 1px; background: #232a42; }
+                Rectangle { height: 1px; background: Theme.hairline; }
 
                 AuroraSwitch {
                     text: "Share Fan Speeds with External Apps";
                     subtitle: "Publishes live RPM over local named pipe \\\\.\\pipe\\OmenMon_FanData (for tools like DeltaT).";
                     checked <=> root.fan-data-pipe-server;
-                    toggled => { root.save-settings(); }
+                    toggled => { root.save-toggle-settings(); }
                 }
 
                 AuroraSwitch {
@@ -674,49 +670,51 @@ export component SettingsView inherits VerticalLayout {
                     toggled => { root.set-task-enabled("mux", root.task-mux-enabled); }
                 }
 
-                Rectangle { height: 1px; background: #232a42; }
+                Rectangle { height: 1px; background: Theme.hairline; }
 
                 VerticalLayout {
                     spacing: 6px;
                     Text {
                         text: "Thermal Sensor Inclusion Toggles";
-                        color: #e5e7eb;
+                        color: Theme.fg-0;
                         font-size: 12px;
                         font-weight: 700;
                     }
                     Text {
                         text: "Click a sensor to include or exclude it from peak temperature & Thermal Panic evaluation. Auxiliary sensors TNT2–TNT5 are disabled by default to avoid phantom readings.";
-                        color: #7c849d;
+                        color: Theme.fg-2;
                         font-size: 10px;
                         wrap: word-wrap;
                     }
 
-                    // Row 1: Primary 5 sensors (equal 5-column grid)
-                    if root.sensors.length >= 5 : HorizontalLayout {
+                    // Row 1: Primary sensors (indices 0..5, safe for any sensor count >= 1)
+                    if root.sensors.length > 0 : HorizontalLayout {
                         spacing: 8px;
                         for idx in [0, 1, 2, 3, 4] : Rectangle {
                             height: 58px;
                             min-width: 0px;
                             preferred-width: 60px;
                             horizontal-stretch: 1;
-                            background: #171d32;
+                            background: idx < root.sensors.length ? Theme.bg-1 : Colors.transparent;
                             border-radius: 6px;
-                            border-width: 1px;
-                            border-color: root.sensors[idx].use-flag ? #03ef9b : #2c3552;
-                            TouchArea {
+                            border-width: idx < root.sensors.length ? 1px : 0px;
+                            border-color: idx < root.sensors.length
+                                ? (root.sensors[idx].use-flag ? Theme.aurora-1 : Theme.hairline-strong)
+                                : Colors.transparent;
+                            if idx < root.sensors.length : TouchArea {
                                 clicked => { root.toggle-sensor-use(root.sensors[idx].name, !root.sensors[idx].use-flag); }
                                 mouse-cursor: pointer;
                             }
-                            VerticalLayout {
+                            if idx < root.sensors.length : VerticalLayout {
                                 padding: 6px;
                                 spacing: 2px;
                                 alignment: center;
-                                Text { text: root.sensors[idx].friendly-name + " (" + root.sensors[idx].name + ")"; color: #f5f7fb; font-size: 10px; font-weight: 600; horizontal-alignment: center; overflow: elide; }
-                                Text { text: root.sensors[idx].reg-hex; color: #9ca3af; font-family: "Consolas"; font-size: 9px; horizontal-alignment: center; }
+                                Text { text: root.sensors[idx].friendly-name + " (" + root.sensors[idx].name + ")"; color: Theme.fg-0; font-size: 10px; font-weight: 600; horizontal-alignment: center; overflow: elide; }
+                                Text { text: root.sensors[idx].reg-hex; color: Theme.fg-2; font-family: Theme.font-mono; font-size: 9px; horizontal-alignment: center; }
                                 Text {
                                     text: root.sensors[idx].use-flag ? "ON" : "OFF";
-                                    color: root.sensors[idx].use-flag ? #03ef9b : #6b7280;
-                                    font-family: "Consolas";
+                                    color: root.sensors[idx].use-flag ? Theme.aurora-1 : Theme.fg-3;
+                                    font-family: Theme.font-mono;
                                     font-size: 10px;
                                     font-weight: 700;
                                     horizontal-alignment: center;
@@ -725,44 +723,39 @@ export component SettingsView inherits VerticalLayout {
                         }
                     }
 
-                    // Row 2: Auxiliary 4 sensors (TNT2-TNT5), aligned 1:1 to columns 1-4 of Row 1
-                    if root.sensors.length >= 9 : HorizontalLayout {
+                    // Row 2: Auxiliary sensors (indices 5..10, safe for any sensor count 6..=10)
+                    if root.sensors.length > 5 : HorizontalLayout {
                         spacing: 8px;
-                        for idx in [5, 6, 7, 8] : Rectangle {
+                        for idx in [5, 6, 7, 8, 9] : Rectangle {
                             height: 58px;
                             min-width: 0px;
                             preferred-width: 60px;
                             horizontal-stretch: 1;
-                            background: #171d32;
+                            background: idx < root.sensors.length ? Theme.bg-1 : Colors.transparent;
                             border-radius: 6px;
-                            border-width: 1px;
-                            border-color: root.sensors[idx].use-flag ? #03ef9b : #2c3552;
-                            TouchArea {
+                            border-width: idx < root.sensors.length ? 1px : 0px;
+                            border-color: idx < root.sensors.length
+                                ? (root.sensors[idx].use-flag ? Theme.aurora-1 : Theme.hairline-strong)
+                                : Colors.transparent;
+                            if idx < root.sensors.length : TouchArea {
                                 clicked => { root.toggle-sensor-use(root.sensors[idx].name, !root.sensors[idx].use-flag); }
                                 mouse-cursor: pointer;
                             }
-                            VerticalLayout {
+                            if idx < root.sensors.length : VerticalLayout {
                                 padding: 6px;
                                 spacing: 2px;
                                 alignment: center;
-                                Text { text: root.sensors[idx].friendly-name + " (" + root.sensors[idx].name + ")"; color: #f5f7fb; font-size: 10px; font-weight: 600; horizontal-alignment: center; overflow: elide; }
-                                Text { text: root.sensors[idx].reg-hex; color: #9ca3af; font-family: "Consolas"; font-size: 9px; horizontal-alignment: center; }
+                                Text { text: root.sensors[idx].friendly-name + " (" + root.sensors[idx].name + ")"; color: Theme.fg-0; font-size: 10px; font-weight: 600; horizontal-alignment: center; overflow: elide; }
+                                Text { text: root.sensors[idx].reg-hex; color: Theme.fg-2; font-family: Theme.font-mono; font-size: 9px; horizontal-alignment: center; }
                                 Text {
                                     text: root.sensors[idx].use-flag ? "ON" : "OFF";
-                                    color: root.sensors[idx].use-flag ? #03ef9b : #6b7280;
-                                    font-family: "Consolas";
+                                    color: root.sensors[idx].use-flag ? Theme.aurora-1 : Theme.fg-3;
+                                    font-family: Theme.font-mono;
                                     font-size: 10px;
                                     font-weight: 700;
                                     horizontal-alignment: center;
                                 }
                             }
-                        }
-                        Rectangle {
-                            height: 58px;
-                            min-width: 0px;
-                            preferred-width: 60px;
-                            horizontal-stretch: 1;
-                            background: Colors.transparent;
                         }
                     }
                 }

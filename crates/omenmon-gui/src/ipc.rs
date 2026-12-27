@@ -1,3 +1,4 @@
+use omenmon_core::os::security::{OwnedSecurityAttributes, SDDL_ADMIN_ONLY_PIPE};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -458,6 +459,8 @@ fn create_duplex_overlapped_pipe(pipe_name: &str) -> std::io::Result<OwnedHandle
     let open_mode = FILE_FLAGS_AND_ATTRIBUTES(PIPE_ACCESS_DUPLEX.0 | FILE_FLAG_OVERLAPPED.0);
     let pipe_mode =
         PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
+    let sec_attrs = OwnedSecurityAttributes::from_sddl_for_current_owner(SDDL_ADMIN_ONLY_PIPE)
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
     let handle = unsafe {
         CreateNamedPipeW(
             PCWSTR(wide.as_ptr()),
@@ -467,7 +470,7 @@ fn create_duplex_overlapped_pipe(pipe_name: &str) -> std::io::Result<OwnedHandle
             PIPE_BUFFER_SIZE,
             PIPE_BUFFER_SIZE,
             0,
-            None,
+            Some(sec_attrs.as_ptr()),
         )
     };
     if handle == INVALID_HANDLE_VALUE {

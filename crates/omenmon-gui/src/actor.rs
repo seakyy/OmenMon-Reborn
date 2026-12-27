@@ -18,7 +18,8 @@ use omenmon_core::hw::autodetector::AutoDetector;
 use omenmon_core::hw::battery_care::{BatteryCareClient, BatteryCareLimit, WmiBatteryCareClient};
 use omenmon_core::hw::bios::BiosSession;
 use omenmon_core::hw::bios_types::{
-    Backlight, ColorTable, CpuPowerData, GpuMode, GpuPowerData, GpuPowerLevel, RgbColor,
+    AdapterStatus, Backlight, ColorTable, CpuPowerData, GpuMode, GpuPowerData, GpuPowerLevel,
+    RgbColor, Throttling,
 };
 use omenmon_core::hw::ec::{EcTimingConfig, EmbeddedController};
 use omenmon_core::hw::ec_diff_scanner::{
@@ -40,10 +41,11 @@ use omenmon_core::os::wmi_event::{
     is_omen_key_event, Win32WmiEventWatcher, WmiEventKind, WmiEventMultiplexer, WmiEventSource,
     DEFAULT_WMI_EVENT_POLL_INTERVAL,
 };
+use std::collections::VecDeque;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -58,6 +60,7 @@ use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM
 
 const CF_UNICODETEXT: u32 = 13;
 const EC_REGISTERS_TAB_INDEX: usize = 4;
+const TELEMETRY_HISTORY_LEN: usize = 60;
 
 /// Commands accepted by the dedicated MTA `HardwareActor` over an `mpsc` channel.
 #[derive(Debug, Clone)]
@@ -75,6 +78,12 @@ pub enum ActorCommand {
     ToggleFanOff,
     /// Manual fan slider percentage (`0..=100%`), scaled safely to `0..=resolve_writable_ceiling`.
     SetManualFanPercent(u8),
+    /// Independent manual CPU & GPU fan percentages (`0..=100%`), each scaled safely to
+    /// `0..=resolve_writable_ceiling`.
+    SetManualFanPercents {
+        cpu: u8,
+        gpu: u8,
+    },
     /// Direct hardware fan levels (clamped to `0..=resolve_writable_ceiling`).
     SetManualFanLevels {
         cpu: u8,
@@ -120,6 +129,7 @@ pub enum ActorCommand {
     },
     SetMemoryXmp(bool),
     SetIdle(bool),
+    SetDisplayRefreshRate(u32),
     SetDisplayRefreshRateHigh,
     SetDisplayRefreshRateLow,
     ToggleDisplayRefreshRate,
@@ -151,6 +161,7 @@ pub enum ActorCommand {
     },
 
     RefreshEcDump,
+    SetEcDumpPaused(bool),
     EcReadByte(u8),
     EcWriteByte {
         reg: u8,
@@ -396,6 +407,8 @@ impl HardwareActor {
         let cb: SnapshotCallback = Arc::new(on_snapshot);
         let wmi_stop = Arc::new(AtomicBool::new(false));
         let wmi_stop_worker = Arc::clone(&wmi_stop);
+        let wmi_reconnect_gen = Arc::new(AtomicU64::new(0));
+        let wmi_reconnect_bridge = Arc::clone(&wmi_reconnect_gen);
         let tx_for_wmi = tx.clone();
         let wake_tx = tx.clone();
 
@@ -416,6 +429,7 @@ impl HardwareActor {
                     forward_wmi_events(
                         sources,
                         wmi_stop_worker,
+                        wmi_reconnect_bridge,
                         tx_for_wmi,
                         DEFAULT_WMI_EVENT_POLL_INTERVAL,
                     );
@@ -447,6 +461,7 @@ impl HardwareActor {
                     deps,
                     rx,
                     wake_tx,
+                    wmi_reconnect_gen,
                     latest_worker,
                     cb,
                     true,
@@ -497,12 +512,14 @@ impl HardwareActor {
         let latest_worker = Arc::clone(&latest);
         let cb: SnapshotCallback = Arc::new(on_snapshot);
         let wmi_stop = Arc::new(AtomicBool::new(false));
+        let wmi_reconnect_gen = Arc::new(AtomicU64::new(0));
         let wake_tx = tx.clone();
 
         let wmi_bridge = if wmi_sources.is_empty() {
             None
         } else {
             let stop_flag = Arc::clone(&wmi_stop);
+            let reconnect_bridge = Arc::clone(&wmi_reconnect_gen);
             let tx_clone = tx.clone();
             thread::Builder::new()
                 .name("omenmon-wmi-bridge-test".into())
@@ -510,6 +527,7 @@ impl HardwareActor {
                     forward_wmi_events(
                         wmi_sources,
                         stop_flag,
+                        reconnect_bridge,
                         tx_clone,
                         Duration::from_millis(10),
                     );
@@ -521,7 +539,7 @@ impl HardwareActor {
             .name("omenmon-hw-actor-test".into())
             .spawn(move || {
                 let com_init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-                run_actor_loop(deps, rx, wake_tx, latest_worker, cb);
+                run_actor_loop(deps, rx, wake_tx, wmi_reconnect_gen, latest_worker, cb);
                 if com_init.is_ok() {
                     unsafe {
                         CoUninitialize();
@@ -594,11 +612,18 @@ impl Drop for HardwareActor {
 fn forward_wmi_events(
     sources: Vec<Arc<dyn WmiEventSource>>,
     stop: Arc<AtomicBool>,
+    reconnect_gen: Arc<AtomicU64>,
     tx: Sender<ActorCommand>,
     poll_interval: Duration,
 ) {
     let mux = WmiEventMultiplexer::start(sources, poll_interval);
+    let mut seen_gen = reconnect_gen.load(Ordering::Acquire);
     while !stop.load(Ordering::Acquire) {
+        let cur_gen = reconnect_gen.load(Ordering::Acquire);
+        if cur_gen != seen_gen {
+            seen_gen = cur_gen;
+            mux.trigger_reconnect();
+        }
         if let Some(ev) = mux.recv_timeout(poll_interval)
             && tx.send(ActorCommand::WmiEvent(ev)).is_err()
         {
@@ -681,6 +706,38 @@ fn make_fan_runner_config(cfg: &AppConfig) -> AppConfig {
     runner_cfg
 }
 
+struct AutoCalFinishNotifier {
+    finished: Arc<AtomicBool>,
+    wake_tx: Sender<ActorCommand>,
+}
+
+impl Drop for AutoCalFinishNotifier {
+    fn drop(&mut self) {
+        self.finished.store(true, Ordering::SeqCst);
+        let _ = self.wake_tx.send(ActorCommand::ForcePoll);
+    }
+}
+
+fn push_ring_u8(buf: &mut VecDeque<u8>, value: u8) {
+    if buf.len() >= TELEMETRY_HISTORY_LEN {
+        buf.pop_front();
+    }
+    buf.push_back(value);
+}
+
+fn push_ring_u16(buf: &mut VecDeque<u16>, value: u16) {
+    if buf.len() >= TELEMETRY_HISTORY_LEN {
+        buf.pop_front();
+    }
+    buf.push_back(value);
+}
+
+fn is_medium_bios_poll_due(live_mode: bool, last_medium_poll: Option<Instant>, now: Instant) -> bool {
+    !live_mode
+        || last_medium_poll
+            .is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_millis(1000))
+}
+
 struct ActorRuntime {
     platform: Platform,
     bios_init_error: Option<String>,
@@ -706,16 +763,22 @@ struct ActorRuntime {
     fast_repoll_at: Option<Instant>,
     last_medium_poll: Option<Instant>,
     last_slow_poll: Option<Instant>,
+    last_ec_dump_at: Option<Instant>,
+    last_countdown_maint_at: Option<Instant>,
+    last_bios_manual_refresh_at: Option<Instant>,
+    last_history_sample_at: Option<Instant>,
     last_bios_temp_c: Option<u8>,
     gpu_temp_observed: bool,
 
     window_visible: bool,
     active_tab: usize,
     show_all_sensors: bool,
+    ec_dump_paused: bool,
 
     bg_tx: Sender<BgJobResult>,
     bg_rx: Receiver<BgJobResult>,
     wake_tx: Sender<ActorCommand>,
+    wmi_reconnect_gen: Arc<AtomicU64>,
     bg_threads: Vec<JoinHandle<()>>,
 
     // Cached telemetry for low-EC-footprint ticks when hidden
@@ -726,6 +789,12 @@ struct ActorRuntime {
     last_cpu_rpm: u16,
     last_gpu_rpm: u16,
     last_fan_levels: (u8, u8),
+    last_countdown_secs: Option<u8>,
+    history_seq: u64,
+    cpu_temp_history: VecDeque<u8>,
+    gpu_temp_history: VecDeque<u8>,
+    cpu_rpm_history: VecDeque<u16>,
+    gpu_rpm_history: VecDeque<u16>,
 
     product_name: String,
     is_admin: bool,
@@ -738,17 +807,25 @@ struct ActorRuntime {
     kbd_color_supported: bool,
     kbd_backlight_supported: bool,
     kbd_unsupported_reason: Option<String>,
+    rgb_sync_seq: u64,
     fan_mode_label: String,
     is_fan_max: bool,
     is_fan_off: bool,
     manual_fan_percent: u8,
+    manual_cpu_percent: u8,
+    manual_gpu_percent: u8,
+    manual_target_levels: Option<(u8, u8)>,
     manual_override_active: bool,
+    max_fan_suspended_program: bool,
+    adapter_status: AdapterStatus,
+    throttling: Throttling,
     gpu_mode: String,
     gpu_mode_supported: bool,
     gpu_power: String,
     pl1_limit: u8,
     pl4_limit: u8,
     memory_xmp_enabled: bool,
+    memory_xmp_supported: bool,
     idle_enabled: bool,
     display_refresh_rate_hz: u32,
     available_refresh_rates: Vec<u32>,
@@ -779,14 +856,18 @@ struct ActorRuntime {
     autocal_state: Arc<Mutex<AutoCalProgress>>,
     autocal_cancel: Arc<AtomicBool>,
     autocal_pending_reload: Arc<AtomicBool>,
+    autocal_finished: Arc<AtomicBool>,
+    autocal_suspended_program: bool,
     autocal_thread: Option<JoinHandle<()>>,
 }
 
 impl ActorRuntime {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         deps: ActorDeps,
         live_mode: bool,
         wake_tx: Sender<ActorCommand>,
+        wmi_reconnect_gen: Arc<AtomicU64>,
         bios_init_error: Option<String>,
         ec_init_error: Option<String>,
     ) -> Self {
@@ -847,51 +928,50 @@ impl ActorRuntime {
         let mut gpu_power = deps.config.gpu_power_default.clone();
         let mut is_fan_max = false;
         let mut pl4_limit = 115u8;
+        let mut adapter_status = AdapterStatus::NotSupported;
+        let mut throttling = Throttling::Unknown;
+        let mut memory_xmp_supported = false;
 
         let gpu_mode_supported = deps.platform.is_gpu_mode_supported();
 
-        if deps.platform.is_transcend_14() {
-            kbd_color_supported = false;
-            kbd_backlight_supported = deps
-                .platform
-                .bios
-                .as_ref()
-                .and_then(|b| b.has_backlight().ok())
-                .unwrap_or(false);
-            kbd_unsupported_reason = Some(
-                "4-zone RGB color controls are disabled on Omen Transcend 14 (8E41) for firmware freeze safety."
-                    .into(),
-            );
-        } else if let Some(ref bios) = deps.platform.bios {
+        if let Some(ref bios) = deps.platform.bios {
             kbd_backlight_supported = bios.has_backlight().unwrap_or(false);
-            kbd_color_supported = bios.has_kbd_color_support().unwrap_or(false);
-            if !kbd_color_supported {
+            if deps.platform.is_transcend_14() {
+                kbd_color_supported = false;
                 kbd_unsupported_reason = Some(
-                    "4-zone BIOS RGB control is unavailable on this keyboard (Per-Key RGB or single-color backlight)."
+                    "4-zone RGB color controls are disabled on Omen Transcend 14 (8E41) for firmware freeze safety."
                         .into(),
                 );
-            }
-            if kbd_color_supported
-                && let Ok(table) = bios.get_color_table()
-                && table.zone_count > 0
-            {
-                color_table = table;
-                color_table_loaded = true;
+            } else {
+                kbd_color_supported = bios.has_kbd_color_support().unwrap_or(false);
+                if !kbd_color_supported {
+                    kbd_unsupported_reason = Some(
+                        "4-zone BIOS RGB control is unavailable on this keyboard (Per-Key RGB or single-color backlight)."
+                            .into(),
+                    );
+                }
+                if kbd_color_supported
+                    && let Ok(table) = bios.get_color_table()
+                    && table.zone_count > 0
+                {
+                    color_table = table;
+                    color_table_loaded = true;
+                }
+                if let Ok(gp) = bios.get_gpu_power() {
+                    gpu_power = if gp.custom_tgp > 0 && gp.ppab > 0 {
+                        "Maximum".into()
+                    } else if gp.custom_tgp > 0 {
+                        "Medium".into()
+                    } else {
+                        "Minimum".into()
+                    };
+                }
             }
             if let Ok(bl) = bios.get_backlight() {
                 backlight_enabled = bl.is_on();
             }
             if let Ok(gm) = bios.get_gpu_mode() {
                 gpu_mode = format!("{:?}", gm);
-            }
-            if let Ok(gp) = bios.get_gpu_power() {
-                gpu_power = if gp.custom_tgp > 0 && gp.ppab > 0 {
-                    "Maximum".into()
-                } else if gp.custom_tgp > 0 {
-                    "Medium".into()
-                } else {
-                    "Minimum".into()
-                };
             }
             if let Ok(mf) = bios.get_max_fan() {
                 is_fan_max = mf;
@@ -901,6 +981,16 @@ impl ActorRuntime {
             {
                 pl4_limit = sys.default_cpu_power_limit4;
             }
+            if let Ok(ad) = bios.get_adapter() {
+                adapter_status = ad;
+            }
+            if let Ok(th) = bios.get_throttling() {
+                throttling = th;
+            }
+            memory_xmp_supported = bios
+                .has_memory_overclock()
+                .map(|v| v != 0)
+                .unwrap_or(false);
         } else {
             kbd_unsupported_reason = Some("BIOS WMI interface unavailable.".into());
         }
@@ -990,16 +1080,22 @@ impl ActorRuntime {
             fast_repoll_at: None,
             last_medium_poll: None,
             last_slow_poll: None,
+            last_ec_dump_at: None,
+            last_countdown_maint_at: None,
+            last_bios_manual_refresh_at: None,
+            last_history_sample_at: None,
             last_bios_temp_c: None,
             gpu_temp_observed,
 
             window_visible: true,
             active_tab: 0,
             show_all_sensors: false,
+            ec_dump_paused: false,
 
             bg_tx,
             bg_rx,
             wake_tx,
+            wmi_reconnect_gen,
             bg_threads: Vec::new(),
 
             last_cpu_temp_c: 0,
@@ -1009,6 +1105,12 @@ impl ActorRuntime {
             last_cpu_rpm: 0,
             last_gpu_rpm: 0,
             last_fan_levels: (0, 0),
+            last_countdown_secs: None,
+            history_seq: 0,
+            cpu_temp_history: VecDeque::with_capacity(TELEMETRY_HISTORY_LEN),
+            gpu_temp_history: VecDeque::with_capacity(TELEMETRY_HISTORY_LEN),
+            cpu_rpm_history: VecDeque::with_capacity(TELEMETRY_HISTORY_LEN),
+            gpu_rpm_history: VecDeque::with_capacity(TELEMETRY_HISTORY_LEN),
 
             product_name,
             is_admin,
@@ -1021,17 +1123,25 @@ impl ActorRuntime {
             kbd_color_supported,
             kbd_backlight_supported,
             kbd_unsupported_reason,
+            rgb_sync_seq: 0,
             fan_mode_label,
             is_fan_max,
             is_fan_off: false,
             manual_fan_percent: 0,
+            manual_cpu_percent: 0,
+            manual_gpu_percent: 0,
+            manual_target_levels: None,
             manual_override_active: false,
+            max_fan_suspended_program: false,
+            adapter_status,
+            throttling,
             gpu_mode,
             gpu_mode_supported,
             gpu_power,
             pl1_limit: 65,
             pl4_limit,
             memory_xmp_enabled: false,
+            memory_xmp_supported,
             idle_enabled: false,
             display_refresh_rate_hz,
             available_refresh_rates,
@@ -1062,6 +1172,8 @@ impl ActorRuntime {
             autocal_state: Arc::new(Mutex::new(AutoCalProgress::default())),
             autocal_cancel: Arc::new(AtomicBool::new(false)),
             autocal_pending_reload: Arc::new(AtomicBool::new(false)),
+            autocal_finished: Arc::new(AtomicBool::new(false)),
+            autocal_suspended_program: false,
             autocal_thread: None,
         };
 
@@ -1142,11 +1254,16 @@ impl ActorRuntime {
         };
 
         if !self.window_visible && self.use_dynamic_poll_interval {
+            let holding_manual_levels = self.manual_override_active
+                || (self.is_fan_max && self.platform.has_max_fan_freeze());
             let needs_fast_background =
                 self.fan_runner.is_enabled() || self.fan_pipe.client_count() > 0;
             if !needs_fast_background {
-                let tray_floor =
+                let mut tray_floor =
                     Duration::from_secs(u64::from(self.config.update_icon_interval).max(1));
+                if holding_manual_levels {
+                    tray_floor = tray_floor.min(Duration::from_secs(5));
+                }
                 return base.max(tray_floor);
             }
         }
@@ -1327,6 +1444,7 @@ impl ActorRuntime {
     }
 
     fn refresh_ec_dump(&mut self) {
+        self.last_ec_dump_at = Some(Instant::now());
         if let Some(ref ec) = self.platform.ec {
             match ec.dump() {
                 Ok(dump) => {
@@ -1364,6 +1482,33 @@ impl ActorRuntime {
         store.prime(&self.platform.product_id);
         self.platform.fan_rpm_sources = store.resolve_rpm_sources(&self.platform.preset);
         info!("Reloaded fan RPM sources after Auto-Calibration");
+    }
+
+    fn handle_autocal_completion(&mut self) {
+        self.reload_autocal_if_pending();
+        if !self.autocal_finished.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        if let Some(handle) = self.autocal_thread.take() {
+            let _ = handle.join();
+        }
+        if std::mem::take(&mut self.autocal_suspended_program)
+            && !self.is_fan_max
+            && !self.is_fan_off
+            && !self.manual_override_active
+        {
+            if let Err(e) = self.fan_runner.resume(&self.platform) {
+                self.set_warning(format!(
+                    "Auto-Calibration finished, but failed to resume fan program: {}",
+                    e
+                ));
+            } else {
+                self.status_message = format!(
+                    "Auto-Calibration finished; resumed fan program '{}'.",
+                    self.fan_runner.name()
+                );
+            }
+        }
     }
 
     fn cycle_color_presets(&mut self) {
@@ -1405,6 +1550,7 @@ impl ActorRuntime {
                 }
             }
             self.status_message = format!("Keyboard preset: {}", next_name);
+            self.rgb_sync_seq = self.rgb_sync_seq.saturating_add(1);
             self.clear_warning();
             if !self.config.key_toggle_color_preset_silent {
                 self.push_notification(
@@ -1511,19 +1657,21 @@ impl ActorRuntime {
     fn handle_command(&mut self, cmd: ActorCommand) -> bool {
         match cmd {
             ActorCommand::Shutdown => {
+                // 1. Cancel any active Auto-Calibration sweep first (settle loop polls cancel
+                //    in ~100ms so FanStateGuard::drop finishes before final restoration).
                 self.autocal_cancel.store(true, Ordering::SeqCst);
                 if let Some(handle) = self.autocal_thread.take() {
                     let _ = handle.join();
                 }
-                for handle in self.bg_threads.drain(..) {
-                    let _ = handle.join();
-                }
+
+                // 2. IMMEDIATELY restore hardware fan state, wake locks, and pipe BEFORE joining
+                //    potentially slow read-only bg_threads (e.g. 5s --ec-diff / schtasks) so
+                //    WM_ENDSESSION's 2s window never cuts off fan restoration.
                 let _ = self.fan_runner.terminate(&self.platform);
                 if self.is_fan_max {
                     let _ = self.platform.set_max_fan(false);
                     if self.platform.has_max_fan_freeze() {
-                        let _ = self.platform.set_fan_levels(0xFF, 0xFF);
-                        let _ = self.platform.set_manual(false);
+                        let _ = self.platform.release_manual_fan_control();
                     }
                     self.is_fan_max = false;
                 }
@@ -1532,12 +1680,47 @@ impl ActorRuntime {
                     self.is_fan_off = false;
                 }
                 if self.manual_override_active {
-                    let _ = self.platform.set_fan_levels(0xFF, 0xFF);
-                    let _ = self.platform.set_manual(false);
+                    let _ = self.platform.release_manual_fan_control();
                     self.manual_override_active = false;
                 }
+                self.manual_target_levels = None;
+                self.manual_cpu_percent = 0;
+                self.manual_gpu_percent = 0;
+                self.manual_fan_percent = 0;
+                self.max_fan_suspended_program = false;
+                self.autocal_suspended_program = false;
                 let _ = self.policy.on_display_wake();
                 self.fan_pipe.stop();
+
+                // 3. Reap background jobs after hardware is safely restored: bounded 500ms in
+                //    live mode so slow read-only diag jobs don't delay OS shutdown; full join in tests.
+                if self.live_mode {
+                    let deadline = Instant::now() + Duration::from_millis(500);
+                    let mut remaining = std::mem::take(&mut self.bg_threads);
+                    while !remaining.is_empty() && Instant::now() < deadline {
+                        let mut next = Vec::new();
+                        for handle in remaining {
+                            if handle.is_finished() {
+                                let _ = handle.join();
+                            } else {
+                                next.push(handle);
+                            }
+                        }
+                        remaining = next;
+                        if !remaining.is_empty() {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                    for handle in remaining {
+                        if handle.is_finished() {
+                            let _ = handle.join();
+                        }
+                    }
+                } else {
+                    for handle in self.bg_threads.drain(..) {
+                        let _ = handle.join();
+                    }
+                }
                 return false;
             }
             ActorCommand::ForcePoll => {}
@@ -1576,8 +1759,11 @@ impl ActorRuntime {
                     self.set_warning(format!("SetFanMode failed: {}", e));
                     return true;
                 }
+                let had_manual_or_max = self.manual_override_active || self.is_fan_max;
                 if self.fan_runner.is_enabled() {
-                    let _ = self.fan_runner.terminate(&self.platform);
+                    let _ = self
+                        .fan_runner
+                        .terminate_with_mode_restore(&self.platform, false);
                 }
                 if self.is_fan_max {
                     let _ = self.platform.set_max_fan(false);
@@ -1587,11 +1773,15 @@ impl ActorRuntime {
                     let _ = self.platform.set_fan_off(false);
                     self.is_fan_off = false;
                 }
-                if self.manual_override_active || self.platform.has_max_fan_freeze() {
-                    let _ = self.platform.set_fan_levels(0xFF, 0xFF);
-                    let _ = self.platform.set_manual(false);
+                if had_manual_or_max || self.platform.has_max_fan_freeze() {
+                    let _ = self.platform.release_manual_fan_control();
                 }
+                self.max_fan_suspended_program = false;
+                self.autocal_suspended_program = false;
                 self.manual_override_active = false;
+                self.manual_target_levels = None;
+                self.manual_cpu_percent = 0;
+                self.manual_gpu_percent = 0;
                 self.manual_fan_percent = 0;
                 self.fan_mode_label = fan_mode_display_name(mode);
                 self.status_message = format!("Fan mode set to {}", self.fan_mode_label);
@@ -1599,11 +1789,11 @@ impl ActorRuntime {
                 self.schedule_fast_repoll();
             }
             ActorCommand::SetFanMax(enable) => {
-                self.apply_fan_max(enable);
+                self.apply_fan_max(enable, false);
             }
             ActorCommand::ToggleFanMax => {
                 let next = !self.is_fan_max;
-                self.apply_fan_max(next);
+                self.apply_fan_max(next, false);
             }
             ActorCommand::SetFanOff(off) => {
                 self.apply_fan_off(off);
@@ -1616,14 +1806,23 @@ impl ActorRuntime {
                 let pct = pct.min(100);
                 let ceiling = self.writable_ceiling();
                 let level = scale_fan_percent_to_level(pct, ceiling);
-                self.apply_manual_levels(level, level, Some(pct));
+                self.apply_manual_levels(level, level, Some((pct, pct)));
+            }
+            ActorCommand::SetManualFanPercents { cpu, gpu } => {
+                let cpu_pct = cpu.min(100);
+                let gpu_pct = gpu.min(100);
+                let ceiling = self.writable_ceiling();
+                let c = scale_fan_percent_to_level(cpu_pct, ceiling);
+                let g = scale_fan_percent_to_level(gpu_pct, ceiling);
+                self.apply_manual_levels(c, g, Some((cpu_pct, gpu_pct)));
             }
             ActorCommand::SetManualFanLevels { cpu, gpu } => {
                 let ceiling = self.writable_ceiling();
                 let c = cpu.min(ceiling);
                 let g = gpu.min(ceiling);
-                let pct = fan_level_to_percent(c.max(g), ceiling);
-                self.apply_manual_levels(c, g, Some(pct));
+                let cpu_pct = fan_level_to_percent(c, ceiling);
+                let gpu_pct = fan_level_to_percent(g, ceiling);
+                self.apply_manual_levels(c, g, Some((cpu_pct, gpu_pct)));
             }
             ActorCommand::RunFanProgram(name) => {
                 if self.is_fan_max {
@@ -1634,7 +1833,13 @@ impl ActorRuntime {
                     let _ = self.platform.set_fan_off(false);
                     self.is_fan_off = false;
                 }
+                self.max_fan_suspended_program = false;
+                self.autocal_suspended_program = false;
                 self.manual_override_active = false;
+                self.manual_target_levels = None;
+                self.manual_cpu_percent = 0;
+                self.manual_gpu_percent = 0;
+                self.manual_fan_percent = 0;
                 match self.fan_runner.run(&self.platform, &name, false) {
                     Ok(true) => {
                         self.status_message = format!("Active fan program: {}", name);
@@ -1647,14 +1852,19 @@ impl ActorRuntime {
                     Err(e) => self.set_warning(format!("RunFanProgram failed: {}", e)),
                 }
             }
-            ActorCommand::StopFanProgram => match self.fan_runner.terminate(&self.platform) {
-                Ok(_) => {
-                    self.status_message = "Fan program stopped; firmware control restored.".into();
-                    self.clear_warning();
-                    self.schedule_fast_repoll();
+            ActorCommand::StopFanProgram => {
+                self.max_fan_suspended_program = false;
+                self.autocal_suspended_program = false;
+                match self.fan_runner.terminate(&self.platform) {
+                    Ok(_) => {
+                        self.status_message =
+                            "Fan program stopped; firmware control restored.".into();
+                        self.clear_warning();
+                        self.schedule_fast_repoll();
+                    }
+                    Err(e) => self.set_warning(format!("StopFanProgram failed: {}", e)),
                 }
-                Err(e) => self.set_warning(format!("StopFanProgram failed: {}", e)),
-            },
+            }
             ActorCommand::SaveFanProgram(mut prog) => {
                 let name = prog.name.trim().to_string();
                 if name.is_empty() {
@@ -1744,10 +1954,12 @@ impl ActorRuntime {
                             .clone()
                             .unwrap_or_else(|| "4-zone RGB control unsupported on this board.".into()),
                     );
+                    self.rgb_sync_seq = self.rgb_sync_seq.saturating_add(1);
                     return true;
                 }
                 let Some(bios) = self.platform.bios.clone() else {
                     self.set_warning("SetZoneColor failed: BIOS WMI interface unavailable.");
+                    self.rgb_sync_seq = self.rgb_sync_seq.saturating_add(1);
                     return true;
                 };
                 self.ensure_color_table_loaded();
@@ -1757,6 +1969,7 @@ impl ActorRuntime {
                 next_table.zones[idx] = color;
                 if let Err(e) = bios.set_color_table(&next_table) {
                     self.set_warning(format!("SetColorTable failed: {}", e));
+                    self.rgb_sync_seq = self.rgb_sync_seq.saturating_add(1);
                 } else {
                     self.color_table = next_table;
                     self.status_message =
@@ -1771,10 +1984,12 @@ impl ActorRuntime {
                             .clone()
                             .unwrap_or_else(|| "4-zone RGB control unsupported on this board.".into()),
                     );
+                    self.rgb_sync_seq = self.rgb_sync_seq.saturating_add(1);
                     return true;
                 }
                 let Some(ref bios) = self.platform.bios else {
                     self.set_warning("SetAllZoneColors failed: BIOS WMI interface unavailable.");
+                    self.rgb_sync_seq = self.rgb_sync_seq.saturating_add(1);
                     return true;
                 };
                 let next_table = ColorTable {
@@ -1783,9 +1998,11 @@ impl ActorRuntime {
                 };
                 if let Err(e) = bios.set_color_table(&next_table) {
                     self.set_warning(format!("SetColorTable failed: {}", e));
+                    self.rgb_sync_seq = self.rgb_sync_seq.saturating_add(1);
                 } else {
                     self.color_table = next_table;
                     self.color_table_loaded = true;
+                    self.rgb_sync_seq = self.rgb_sync_seq.saturating_add(1);
                     self.status_message = "Updated all 4 RGB keyboard zones.".into();
                     self.clear_warning();
                 }
@@ -1797,16 +2014,19 @@ impl ActorRuntime {
                             .clone()
                             .unwrap_or_else(|| "4-zone RGB control unsupported on this board.".into()),
                     );
+                    self.rgb_sync_seq = self.rgb_sync_seq.saturating_add(1);
                     return true;
                 }
                 let Some(zones) = parse_color_preset(&spec) else {
                     self.set_warning(
                         "Invalid hex string — expected RRGGBB:RRGGBB:RRGGBB:RRGGBB (Right:Mid:Left:WASD).",
                     );
+                    self.rgb_sync_seq = self.rgb_sync_seq.saturating_add(1);
                     return true;
                 };
                 let Some(ref bios) = self.platform.bios else {
                     self.set_warning("ApplyHexColors failed: BIOS WMI interface unavailable.");
+                    self.rgb_sync_seq = self.rgb_sync_seq.saturating_add(1);
                     return true;
                 };
                 let next_table = ColorTable {
@@ -1815,9 +2035,11 @@ impl ActorRuntime {
                 };
                 if let Err(e) = bios.set_color_table(&next_table) {
                     self.set_warning(format!("ApplyHexColors failed: {}", e));
+                    self.rgb_sync_seq = self.rgb_sync_seq.saturating_add(1);
                 } else {
                     self.color_table = next_table;
                     self.color_table_loaded = true;
+                    self.rgb_sync_seq = self.rgb_sync_seq.saturating_add(1);
                     self.status_message = format!(
                         "Applied 4-zone hex colors: {}",
                         format_color_table_hex(&self.color_table)
@@ -1906,6 +2128,7 @@ impl ActorRuntime {
                         self.color_table = next_table;
                         self.color_table_loaded = true;
                         self.backlight_enabled = true;
+                        self.rgb_sync_seq = self.rgb_sync_seq.saturating_add(1);
                         self.status_message = format!("Applied color preset '{}'", preset_name);
                         self.clear_warning();
                     }
@@ -1963,10 +2186,19 @@ impl ActorRuntime {
             }
             ActorCommand::SetKeyboardBrightness(brightness) => {
                 if !self.kbd_color_supported {
+                    self.rgb_sync_seq = self.rgb_sync_seq.saturating_add(1);
+                    return true;
+                }
+                if !self.config.advanced_mode {
+                    self.set_warning(
+                        "HP 4-zone BIOS ignores AnimTable (0x07) brightness writes; use Backlight ON/OFF or zone RGB colors (enable Advanced Mode for experimental AnimTable writes).",
+                    );
+                    self.rgb_sync_seq = self.rgb_sync_seq.saturating_add(1);
                     return true;
                 }
                 let Some(ref bios) = self.platform.bios else {
                     self.set_warning("SetKeyboardBrightness failed: BIOS WMI interface unavailable.");
+                    self.rgb_sync_seq = self.rgb_sync_seq.saturating_add(1);
                     return true;
                 };
                 let clamped = brightness.min(100);
@@ -1977,18 +2209,41 @@ impl ActorRuntime {
                 anim.raw[0] = clamped;
                 if let Err(e) = bios.set_anim_table(&anim) {
                     self.set_warning(format!("SetKeyboardBrightness failed: {}", e));
+                    self.rgb_sync_seq = self.rgb_sync_seq.saturating_add(1);
                 } else {
                     self.backlight_brightness = clamped;
-                    self.status_message = format!("Keyboard brightness set to {}%", clamped);
-                    self.clear_warning();
+                    let readback_ok = bios
+                        .get_anim_table()
+                        .ok()
+                        .and_then(|rb| rb.raw.first().copied())
+                        .is_some_and(|v| v == clamped);
+                    if readback_ok {
+                        self.status_message =
+                            format!("Experimental AnimTable brightness set to {}%", clamped);
+                        self.clear_warning();
+                    } else {
+                        self.set_warning(format!(
+                            "AnimTable (0x07) brightness {}% accepted by BIOS, but readback did not match (HP 4-zone firmware typically ignores AnimTable writes).",
+                            clamped
+                        ));
+                    }
                 }
             }
             ActorCommand::SetKeyboardAnimation { mode, speed } => {
                 if !self.kbd_color_supported {
+                    self.rgb_sync_seq = self.rgb_sync_seq.saturating_add(1);
+                    return true;
+                }
+                if !self.config.advanced_mode {
+                    self.set_warning(
+                        "HP 4-zone BIOS ignores AnimTable (0x07) animation writes; enable Advanced Mode for experimental AnimTable writes.",
+                    );
+                    self.rgb_sync_seq = self.rgb_sync_seq.saturating_add(1);
                     return true;
                 }
                 let Some(ref bios) = self.platform.bios else {
                     self.set_warning("SetKeyboardAnimation failed: BIOS WMI interface unavailable.");
+                    self.rgb_sync_seq = self.rgb_sync_seq.saturating_add(1);
                     return true;
                 };
                 let clamped_speed = speed.min(100);
@@ -2001,14 +2256,29 @@ impl ActorRuntime {
                 anim.raw[2] = clamped_speed;
                 if let Err(e) = bios.set_anim_table(&anim) {
                     self.set_warning(format!("SetAnimTable failed: {}", e));
+                    self.rgb_sync_seq = self.rgb_sync_seq.saturating_add(1);
                 } else {
                     self.kbd_anim_mode = mode;
                     self.kbd_anim_speed = clamped_speed;
-                    self.status_message = format!(
-                        "Keyboard animation mode={} speed={}%",
-                        mode, self.kbd_anim_speed
-                    );
-                    self.clear_warning();
+                    let readback_ok = bios
+                        .get_anim_table()
+                        .ok()
+                        .is_some_and(|rb| {
+                            rb.raw.get(1).copied() == Some(mode)
+                                && rb.raw.get(2).copied() == Some(clamped_speed)
+                        });
+                    if readback_ok {
+                        self.status_message = format!(
+                            "Experimental AnimTable animation mode={} speed={}%",
+                            mode, self.kbd_anim_speed
+                        );
+                        self.clear_warning();
+                    } else {
+                        self.set_warning(format!(
+                            "AnimTable (0x07) animation mode={} speed={}% accepted by BIOS, but readback did not match (HP 4-zone firmware typically ignores AnimTable writes).",
+                            mode, clamped_speed
+                        ));
+                    }
                 }
             }
             ActorCommand::SetGpuMode(mode_str) => {
@@ -2028,6 +2298,14 @@ impl ActorRuntime {
                             self.gpu_mode
                         );
                         self.clear_warning();
+                        self.push_notification(
+                            "GPU Mode Updated — Reboot Required",
+                            format!(
+                                "Graphics mode set to {}. Restart Windows to apply the hardware MUX switch.",
+                                self.gpu_mode
+                            ),
+                            false,
+                        );
                     }
                     Err(e) => self.set_warning(format!("SetGpuMode failed: {}", e)),
                 }
@@ -2130,6 +2408,23 @@ impl ActorRuntime {
                         self.clear_warning();
                     }
                     Err(e) => self.set_warning(format!("SetIdle failed: {}", e)),
+                }
+            }
+            ActorCommand::SetDisplayRefreshRate(hz) => {
+                if hz == 0 {
+                    self.set_warning("Invalid display refresh rate: 0 Hz.");
+                    return true;
+                }
+                match self.display.set_refresh_rate(hz) {
+                    Ok(()) => {
+                        self.display_refresh_rate_hz = hz;
+                        self.status_message = format!("Display refresh rate set to {} Hz", hz);
+                        self.clear_warning();
+                    }
+                    Err(e) => self.set_warning(format!(
+                        "Set display refresh rate ({} Hz) failed: {}",
+                        hz, e
+                    )),
                 }
             }
             ActorCommand::SetDisplayRefreshRateHigh => {
@@ -2275,7 +2570,7 @@ impl ActorRuntime {
                 self.platform.sync_config_flags(&self.config);
                 let panic_action = self.policy.update_config(&self.config);
                 if panic_action == ThermalPanicAction::Release {
-                    self.apply_fan_max(false);
+                    self.apply_fan_max(false, true);
                 }
                 self.sync_fan_runner_config();
                 self.fan_pipe.set_enabled(self.config.fan_data_pipe_server);
@@ -2320,7 +2615,7 @@ impl ActorRuntime {
                 self.platform.sync_config_flags(&self.config);
                 let panic_action = self.policy.update_config(&self.config);
                 if panic_action == ThermalPanicAction::Release {
-                    self.apply_fan_max(false);
+                    self.apply_fan_max(false, true);
                 }
                 for s in &mut self.platform.sensors {
                     if let Some(cfg_s) = self
@@ -2415,12 +2710,30 @@ impl ActorRuntime {
                 self.refresh_ec_dump();
                 self.status_message = "Refreshed 256-byte EC register snapshot.".into();
             }
+            ActorCommand::SetEcDumpPaused(paused) => {
+                self.ec_dump_paused = paused;
+                if !paused {
+                    self.last_ec_dump_at = None;
+                }
+                self.status_message = if paused {
+                    "EC Inspector live dump paused.".into()
+                } else {
+                    "EC Inspector live dump resumed.".into()
+                };
+            }
             ActorCommand::EcReadByte(reg) => {
                 if let Some(ref ec) = self.platform.ec {
                     match ec.read_byte(reg) {
                         Ok(val) => {
                             self.ec_last_read = Some((reg, val));
+                            let changed = self.ec_dump[reg as usize] != val;
+                            self.ec_diff = [false; 256];
+                            self.ec_diff[reg as usize] = changed;
                             self.ec_dump[reg as usize] = val;
+                            if let Some(ref mut prev) = self.prev_ec_dump {
+                                prev[reg as usize] = val;
+                            }
+                            self.ec_dump_seq = self.ec_dump_seq.saturating_add(1);
                             self.status_message =
                                 format!("EC[0x{:02X}] = 0x{:02X} ({})", reg, val, val);
                             self.clear_warning();
@@ -2481,9 +2794,15 @@ impl ActorRuntime {
                 };
                 match AutoDetector::detect_from_ec(ec.as_ref(), &board_id) {
                     Ok(Some(preset)) => {
-                        self.platform.preset = preset.clone();
-                        self.config.upsert_model(preset);
+                        self.config.upsert_model(preset.clone());
+                        self.platform.apply_preset(
+                            preset,
+                            &self.config.models,
+                            self.autocal_path.as_deref(),
+                        );
+                        self.sync_fan_runner_config();
                         self.persist_config();
+                        self.schedule_fast_repoll();
                         self.status_message = format!(
                             "Read-only scan confirmed register layout for {} and saved to OmenMon.xml.",
                             board_id
@@ -2520,6 +2839,8 @@ impl ActorRuntime {
                     let _ = self.policy.on_display_wake();
                     self.policy.notify_resume(DEFAULT_RESUME_GRACE);
                     let _ = self.fan_runner.on_system_resume(&self.platform, grace_secs);
+                    self.wmi_reconnect_gen.fetch_add(1, Ordering::AcqRel);
+                    self.last_slow_poll = None;
                     self.status_message = format!(
                         "System resumed — EC grace period active ({}s).",
                         grace_secs
@@ -2527,6 +2848,7 @@ impl ActorRuntime {
                 }
                 PowerEvent::AcChange => {
                     self.policy.notify_power_event();
+                    self.last_slow_poll = None;
                     self.status_message = "Power source change detected (debouncing...).".into();
                 }
             },
@@ -2543,6 +2865,11 @@ impl ActorRuntime {
                     let _ = self.display.reload_color_settings();
                     if let Ok(hz) = self.display.current_refresh_rate() {
                         self.display_refresh_rate_hz = hz;
+                    }
+                    if let Ok(rates) = self.display.available_refresh_rates()
+                        && !rates.is_empty()
+                    {
+                        self.available_refresh_rates = rates;
                     }
                     self.status_message = match state {
                         Some(st) => format!(
@@ -2843,21 +3170,60 @@ impl ActorRuntime {
         true
     }
 
-    fn apply_fan_max(&mut self, enable: bool) {
+    fn apply_fan_max(&mut self, enable: bool, preserve_program: bool) {
         if self.platform.has_max_fan_freeze() {
             if enable {
-                if self.fan_runner.is_enabled() {
-                    let _ = self.fan_runner.terminate(&self.platform);
+                let can_write_levels = self.platform.bios.is_some()
+                    || (self.platform.fan_level_use_ec && self.platform.ec.is_some());
+                if !can_write_levels {
+                    self.set_warning(format!(
+                        "Safe Max Fan failed on board {}: no fan-level hardware interface available.",
+                        self.platform.product_id
+                    ));
+                    return;
                 }
                 if self.is_fan_off {
                     let _ = self.platform.set_fan_off(false);
                     self.is_fan_off = false;
                 }
                 let ceiling = self.writable_ceiling();
-                let _ = self.platform.set_fan_levels(ceiling, ceiling);
+                // Terminate active curve BEFORE writing (ceiling, ceiling) when not preserving
+                // so `release_manual_fan_control()` cannot overwrite (ceiling, ceiling) with 0xFF!
+                if !preserve_program && self.fan_runner.is_enabled() {
+                    self.max_fan_suspended_program = false;
+                    let _ = self
+                        .fan_runner
+                        .terminate_with_mode_restore(&self.platform, false);
+                }
+                if let Err(e) = self.platform.set_fan_levels(ceiling, ceiling) {
+                    self.set_warning(format!(
+                        "Safe Max Fan failed on board {}: {}",
+                        self.platform.product_id, e
+                    ));
+                    return;
+                }
+                if preserve_program
+                    && self.fan_runner.is_enabled()
+                    && self.fan_runner.pause_for_override()
+                {
+                    self.max_fan_suspended_program = true;
+                }
+                if !preserve_program {
+                    self.autocal_suspended_program = false;
+                }
                 self.is_fan_max = true;
                 self.manual_override_active = false;
+                self.manual_target_levels = Some((ceiling, ceiling));
+                self.manual_cpu_percent = 100;
+                self.manual_gpu_percent = 100;
                 self.manual_fan_percent = 100;
+                let now = self.clock.now();
+                self.last_countdown_maint_at = Some(now);
+                self.last_bios_manual_refresh_at = Some(now);
+                let _ = self.fan_runner.update_countdown(&self.platform, true, false);
+                if let Ok(cd) = self.platform.get_countdown() {
+                    self.last_countdown_secs = Some(cd);
+                }
                 self.status_message = format!(
                     "Safe Max Fan engaged (Level {}/55 on board {}).",
                     ceiling, self.platform.product_id
@@ -2870,16 +3236,32 @@ impl ActorRuntime {
                 // Release BOTH BIOS MaxFan and the freeze-safe manual level override so fans
                 // return to automatic firmware control instead of remaining pinned at Level 54!
                 let _ = self.platform.set_max_fan(false);
-                let _ = self.platform.set_fan_levels(0xFF, 0xFF);
-                let _ = self.platform.set_manual(false);
-                if let Some(mode) = parse_ui_fan_mode(&self.fan_mode_label) {
-                    let _ = self.platform.set_fan_mode(mode);
-                }
+                let _ = self.platform.release_manual_fan_control();
                 self.is_fan_max = false;
                 self.manual_override_active = false;
+                self.manual_target_levels = None;
+                self.manual_cpu_percent = 0;
+                self.manual_gpu_percent = 0;
                 self.manual_fan_percent = 0;
+                let resumed = if std::mem::take(&mut self.max_fan_suspended_program)
+                    && !self.is_fan_off
+                {
+                    matches!(self.fan_runner.resume(&self.platform), Ok(true))
+                } else {
+                    false
+                };
+                if !resumed && let Some(mode) = parse_ui_fan_mode(&self.fan_mode_label) {
+                    let _ = self.platform.set_fan_mode(mode);
+                }
                 self.clear_warning();
-                self.status_message = "Safe Max Fan released; automatic fan control restored.".into();
+                self.status_message = if resumed {
+                    format!(
+                        "Safe Max Fan released; resumed fan program '{}'.",
+                        self.fan_runner.name()
+                    )
+                } else {
+                    "Safe Max Fan released; automatic fan control restored.".into()
+                };
             }
             self.schedule_fast_repoll();
             return;
@@ -2889,15 +3271,44 @@ impl ActorRuntime {
             let _ = self.platform.set_fan_off(false);
             self.is_fan_off = false;
         }
+        // When user explicitly engages Max Fan (`!preserve_program`) with BIOS present, stop any
+        // active curve BEFORE calling `set_max_fan(true)` so `release_manual_fan_control()` cannot
+        // cancel the BIOS Max Fan latch afterwards.
+        if enable && !preserve_program && self.platform.bios.is_some() && self.fan_runner.is_enabled() {
+            self.max_fan_suspended_program = false;
+            let _ = self
+                .fan_runner
+                .terminate_with_mode_restore(&self.platform, false);
+        }
 
         match self.platform.set_max_fan(enable) {
             Ok(()) => {
                 self.is_fan_max = enable;
                 if enable {
+                    if preserve_program
+                        && self.fan_runner.is_enabled()
+                        && self.fan_runner.pause_for_override()
+                    {
+                        self.max_fan_suspended_program = true;
+                    }
+                    if !preserve_program {
+                        self.autocal_suspended_program = false;
+                    }
                     self.manual_override_active = false;
+                    self.manual_target_levels = None;
+                    self.manual_cpu_percent = 100;
+                    self.manual_gpu_percent = 100;
                     self.manual_fan_percent = 100;
                 } else {
+                    self.manual_cpu_percent = 0;
+                    self.manual_gpu_percent = 0;
                     self.manual_fan_percent = 0;
+                    if std::mem::take(&mut self.max_fan_suspended_program)
+                        && !self.is_fan_off
+                        && !self.manual_override_active
+                    {
+                        let _ = self.fan_runner.resume(&self.platform);
+                    }
                 }
                 if let Some(warn_msg) = self
                     .platform
@@ -2921,16 +3332,23 @@ impl ActorRuntime {
 
     fn apply_fan_off(&mut self, off: bool) {
         if off && self.fan_runner.is_enabled() {
-            let _ = self.fan_runner.terminate(&self.platform);
+            let _ = self
+                .fan_runner
+                .terminate_with_mode_restore(&self.platform, false);
         }
         if off && self.is_fan_max {
-            self.apply_fan_max(false);
+            self.apply_fan_max(false, false);
         }
         match self.platform.set_fan_off(off) {
             Ok(()) => {
                 self.is_fan_off = off;
                 if off {
+                    self.max_fan_suspended_program = false;
+                    self.autocal_suspended_program = false;
                     self.manual_override_active = false;
+                    self.manual_target_levels = None;
+                    self.manual_cpu_percent = 0;
+                    self.manual_gpu_percent = 0;
                     self.manual_fan_percent = 0;
                 }
                 self.status_message = format!(
@@ -2944,10 +3362,19 @@ impl ActorRuntime {
         }
     }
 
-    fn apply_manual_levels(&mut self, cpu_level: u8, gpu_level: u8, ui_percent: Option<u8>) {
+    fn apply_manual_levels(
+        &mut self,
+        cpu_level: u8,
+        gpu_level: u8,
+        ui_percents: Option<(u8, u8)>,
+    ) {
         if self.fan_runner.is_enabled() {
-            let _ = self.fan_runner.terminate(&self.platform);
+            let _ = self
+                .fan_runner
+                .terminate_with_mode_restore(&self.platform, false);
         }
+        self.max_fan_suspended_program = false;
+        self.autocal_suspended_program = false;
         if self.is_fan_max {
             let _ = self.platform.set_max_fan(false);
             self.is_fan_max = false;
@@ -2960,21 +3387,118 @@ impl ActorRuntime {
         let ceiling = self.writable_ceiling();
         let safe_cpu = cpu_level.min(ceiling);
         let safe_gpu = gpu_level.min(ceiling);
-        self.manual_fan_percent =
-            ui_percent.unwrap_or_else(|| fan_level_to_percent(safe_cpu, ceiling));
+        let (cpu_pct, gpu_pct) = ui_percents.unwrap_or_else(|| {
+            (
+                fan_level_to_percent(safe_cpu, ceiling),
+                fan_level_to_percent(safe_gpu, ceiling),
+            )
+        });
 
         match self.platform.set_fan_levels(safe_cpu, safe_gpu) {
             Ok(()) => {
                 self.manual_override_active = true;
+                self.manual_target_levels = Some((safe_cpu, safe_gpu));
+                self.manual_cpu_percent = cpu_pct;
+                self.manual_gpu_percent = gpu_pct;
+                self.manual_fan_percent = cpu_pct.max(gpu_pct);
+                let now = self.clock.now();
+                self.last_countdown_maint_at = Some(now);
+                self.last_bios_manual_refresh_at = Some(now);
+                let extend_secs = self
+                    .config
+                    .fan_countdown_extend_interval
+                    .min(u8::MAX as u16) as u8;
+                if self.platform.ec.is_some()
+                    && !self
+                        .platform
+                        .ec
+                        .as_ref()
+                        .is_some_and(|e| e.is_in_resume_grace())
+                    && self.platform.set_countdown(extend_secs).is_ok()
+                {
+                    self.last_countdown_secs = Some(extend_secs);
+                }
                 self.status_message = format!(
-                    "Manual fan level applied: CPU={}/{} GPU={}/{} ({}%)",
-                    safe_cpu, ceiling, safe_gpu, ceiling, self.manual_fan_percent
+                    "Manual fan level applied: CPU={}/{} ({}%) GPU={}/{} ({}%)",
+                    safe_cpu, ceiling, cpu_pct, safe_gpu, ceiling, gpu_pct
                 );
                 self.clear_warning();
                 self.schedule_fast_repoll();
             }
             Err(e) => self.set_warning(format!("SetFanLevels failed: {}", e)),
         }
+    }
+
+    fn maintain_manual_countdown(&mut self, in_resume_grace: bool, autocal_running: bool) {
+        let holding_manual_levels = self.manual_override_active
+            || (self.is_fan_max && self.platform.has_max_fan_freeze());
+        if !holding_manual_levels || in_resume_grace || autocal_running {
+            return;
+        }
+        let now = self.clock.now();
+        if self
+            .last_countdown_maint_at
+            .is_some_and(|last| now.saturating_duration_since(last) < Duration::from_secs(1))
+        {
+            return;
+        }
+        self.last_countdown_maint_at = Some(now);
+
+        let threshold_secs = self
+            .config
+            .update_program_interval
+            .max(15)
+            .saturating_add(self.config.fan_countdown_extend_threshold);
+        let extend_secs = self
+            .config
+            .fan_countdown_extend_interval
+            .min(u8::MAX as u16) as u8;
+
+        if self.platform.ec.is_some() {
+            if let Ok(cd) = self.platform.get_countdown() {
+                self.last_countdown_secs = Some(cd);
+                if (cd as u16) < threshold_secs {
+                    if (cd == 0 || !self.platform.fan_level_use_ec)
+                        && let Some((c, g)) = self.manual_target_levels
+                    {
+                        let _ = self.platform.set_fan_levels(c, g);
+                    }
+                    if self.platform.set_countdown(extend_secs).is_ok() {
+                        self.last_countdown_secs = Some(extend_secs);
+                    }
+                }
+            }
+        } else {
+            // BIOS-only host without EC countdown register: refresh BIOS fan levels periodically
+            let refresh_secs =
+                u64::from((self.config.fan_countdown_extend_interval / 2).max(30));
+            let due = self.last_bios_manual_refresh_at.is_none_or(|last| {
+                now.saturating_duration_since(last) >= Duration::from_secs(refresh_secs)
+            });
+            if due && let Some((c, g)) = self.manual_target_levels {
+                let _ = self.platform.set_fan_levels(c, g);
+                self.last_bios_manual_refresh_at = Some(now);
+            }
+        }
+    }
+
+    fn record_telemetry_history_if_due(&mut self, sampled_any: bool) {
+        if !sampled_any {
+            return;
+        }
+        let now = self.clock.now();
+        let due = self
+            .last_history_sample_at
+            .is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(1));
+        if !due {
+            return;
+        }
+        self.last_history_sample_at = Some(now);
+        push_ring_u8(&mut self.cpu_temp_history, self.last_cpu_temp_c);
+        push_ring_u8(&mut self.gpu_temp_history, self.last_gpu_temp_c);
+        push_ring_u16(&mut self.cpu_rpm_history, self.last_cpu_rpm);
+        push_ring_u16(&mut self.gpu_rpm_history, self.last_gpu_rpm);
+        self.history_seq = self.history_seq.saturating_add(1);
     }
 
     fn start_autocal(&mut self) {
@@ -3003,9 +3527,12 @@ impl ActorRuntime {
             return;
         };
 
-        if self.fan_runner.is_enabled() {
-            let _ = self.fan_runner.suspend(&self.platform);
-        }
+        self.autocal_finished.store(false, Ordering::SeqCst);
+        self.autocal_suspended_program = if self.fan_runner.is_enabled() {
+            matches!(self.fan_runner.suspend(&self.platform), Ok(true))
+        } else {
+            false
+        };
 
         self.autocal_cancel.store(false, Ordering::SeqCst);
         if let Ok(mut st) = self.autocal_state.lock() {
@@ -3028,6 +3555,8 @@ impl ActorRuntime {
         let cancel = Arc::clone(&self.autocal_cancel);
         let state_arc = Arc::clone(&self.autocal_state);
         let pending_reload = Arc::clone(&self.autocal_pending_reload);
+        let finished_flag = Arc::clone(&self.autocal_finished);
+        let wake_tx = self.wake_tx.clone();
         let mut sweep_cfg = self.autocal_sweep_config.clone().unwrap_or_default();
         sweep_cfg.configured_max_level = self.writable_ceiling();
         sweep_cfg.fan_level_use_ec = self.config.fan_level_use_ec;
@@ -3036,9 +3565,14 @@ impl ActorRuntime {
         if let Some(prev) = self.autocal_thread.take() {
             let _ = prev.join();
         }
-        self.autocal_thread = thread::Builder::new()
+        match thread::Builder::new()
             .name("omenmon-autocal".into())
             .spawn(move || {
+                // Guarantees actor wakeup & fan-program resume on ok, error, cancel, AND panic.
+                let _finish_guard = AutoCalFinishNotifier {
+                    finished: finished_flag,
+                    wake_tx,
+                };
                 let scanner =
                     EcDiffScanner::new(ec, bios, clock, &preset).with_config(sweep_cfg);
                 let state_cb = Arc::clone(&state_arc);
@@ -3089,8 +3623,23 @@ impl ActorRuntime {
                         }
                     }
                 }
-            })
-            .ok();
+            }) {
+            Ok(handle) => {
+                self.autocal_thread = Some(handle);
+            }
+            Err(e) => {
+                if let Ok(mut st) = self.autocal_state.lock() {
+                    st.running = false;
+                    st.phase = "error".into();
+                    st.detail = format!("Failed to spawn Auto-Calibration thread: {}", e);
+                    st.error = Some(e.to_string());
+                }
+                if std::mem::take(&mut self.autocal_suspended_program) {
+                    let _ = self.fan_runner.resume(&self.platform);
+                }
+                self.set_warning(format!("Failed to start Auto-Calibration thread: {}", e));
+            }
+        }
     }
 
     /// 3-Tier Fast-EC + Cached-WMI sensor pass:
@@ -3107,10 +3656,10 @@ impl ActorRuntime {
             .temp_policy
             .unwrap_or(TempPolicy::MaxOfCputAndWmi);
 
-        // 1. Collect all active EC sensor registers for ONE batched EC mutex acquisition
+        // 1. Collect all active EC sensor registers + XFCD countdown for ONE batched EC lock
         let sensor_count = self.platform.sensors.len();
         let mut ec_indices: Vec<usize> = Vec::with_capacity(sensor_count);
-        let mut ec_regs: Vec<u8> = Vec::with_capacity(sensor_count);
+        let mut ec_regs: Vec<u8> = Vec::with_capacity(sensor_count + 1);
         for (idx, s) in self.platform.sensors.iter().enumerate() {
             if s.source != SensorSource::Ec {
                 continue;
@@ -3124,11 +3673,11 @@ impl ActorRuntime {
                 ec_regs.push(s.reg);
             }
         }
+        let countdown_slot = ec_regs.len();
+        ec_regs.push(self.platform.preset.countdown_reg);
 
         let mut ec_readings: Vec<Option<u8>> = vec![None; sensor_count];
-        if !ec_regs.is_empty()
-            && let Some(ref ec) = self.platform.ec
-        {
+        if let Some(ref ec) = self.platform.ec {
             let mut raw_vals = vec![0u8; ec_regs.len()];
             if ec.read_registers(&ec_regs, &mut raw_vals).is_ok() {
                 for (&sensor_idx, &raw) in ec_indices.iter().zip(raw_vals.iter()) {
@@ -3136,6 +3685,7 @@ impl ActorRuntime {
                         ec_readings[sensor_idx] = Some(raw);
                     }
                 }
+                self.last_countdown_secs = Some(raw_vals[countdown_slot]);
             } else {
                 // Fallback per-register if one register in the batch timed out transiently
                 for (&sensor_idx, &reg) in ec_indices.iter().zip(ec_regs.iter()) {
@@ -3146,7 +3696,10 @@ impl ActorRuntime {
                         ec_readings[sensor_idx] = Some(raw);
                     }
                 }
+                self.last_countdown_secs = ec.read_byte(self.platform.preset.countdown_reg).ok();
             }
+        } else {
+            self.last_countdown_secs = None;
         }
 
         // Extract CPUT & GPTM from the single batch (with Issue #66 sticky GPTM latch)
@@ -3165,13 +3718,10 @@ impl ActorRuntime {
             }
         }
 
-        // 2. Medium tier (~1000 ms in live mode, or when CPUT invalid/missing): WMI BIOS temp
+        // 2. Medium tier (~1000 ms in live mode): WMI BIOS temp (never bypasses 1 Hz cap
+        //    when EC CPUT is missing/0xFF on 2023+ boards or EC-less hosts).
         let now = Instant::now();
-        let medium_due = !self.live_mode
-            || cput_reading.is_none()
-            || self
-                .last_medium_poll
-                .is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_millis(1000));
+        let medium_due = is_medium_bios_poll_due(self.live_mode, self.last_medium_poll, now);
         if medium_due {
             self.last_bios_temp_c = self
                 .platform
@@ -3234,6 +3784,11 @@ impl ActorRuntime {
         if let Ok(hz) = self.display.current_refresh_rate() {
             self.display_refresh_rate_hz = hz;
         }
+        if let Ok(rates) = self.display.available_refresh_rates()
+            && !rates.is_empty()
+        {
+            self.available_refresh_rates = rates;
+        }
         if !self.manual_override_active
             && !self.is_fan_max
             && !self.is_fan_off
@@ -3244,16 +3799,23 @@ impl ActorRuntime {
         if let Ok(off) = self.platform.get_fan_off() {
             self.is_fan_off = off;
         }
-        if !self.platform.has_max_fan_freeze()
-            && let Some(ref bios) = self.platform.bios
-            && let Ok(mf) = bios.get_max_fan()
-        {
-            self.is_fan_max = mf;
+        if let Some(ref bios) = self.platform.bios {
+            if !self.platform.has_max_fan_freeze()
+                && let Ok(mf) = bios.get_max_fan()
+            {
+                self.is_fan_max = mf;
+            }
+            if let Ok(ad) = bios.get_adapter() {
+                self.adapter_status = ad;
+            }
+            if let Ok(th) = bios.get_throttling() {
+                self.throttling = th;
+            }
         }
     }
 
     fn poll_and_build_snapshot(&mut self) -> MonitorSnapshot {
-        self.reload_autocal_if_pending();
+        self.handle_autocal_completion();
 
         // Single GetSystemPowerStatus syscall shared across AcFlickerGuard, BatteryGlitchGuard,
         // PowerPolicy, and this snapshot!
@@ -3298,10 +3860,14 @@ impl ActorRuntime {
         let gpu_rpm = self.last_gpu_rpm;
         let fan_levels = self.last_fan_levels;
 
-        // Publish fan RPM telemetry over \\.\pipe\OmenMon_FanData when enabled.
-        if self.config.fan_data_pipe_server {
+        // Publish fan RPM telemetry over \\.\pipe\OmenMon_FanData only when fresh RPMs were polled
+        // (avoids caching/serving stale RPMs when GUI is hidden with 0 connected clients).
+        if need_fan_poll && self.config.fan_data_pipe_server {
             self.fan_pipe.publish(cpu_rpm as i32, gpu_rpm as i32);
         }
+
+        // Append 1-Hz telemetry ring-buffer sample for Aurora 60s sparklines.
+        self.record_telemetry_history_if_due(need_temp_poll || need_fan_poll);
 
         // Run unified power & safety policy tick. Only pass a temperature when we did a
         // fresh hardware read (honoring v1.2.1 ThermalPanic + dynamic icon safety).
@@ -3314,7 +3880,7 @@ impl ActorRuntime {
 
         match decision.thermal_panic {
             ThermalPanicAction::EngageMaxFan => {
-                self.apply_fan_max(true);
+                self.apply_fan_max(true, true);
                 let hot_c = max_temp_c.max(cpu_temp_c);
                 let msg = format!(
                     "THERMAL PANIC ACTIVE: {}°C exceeded {}°C threshold — maximum cooling engaged.",
@@ -3324,7 +3890,7 @@ impl ActorRuntime {
                 self.push_notification("OmenMon — Thermal Panic", msg, true);
             }
             ThermalPanicAction::Release => {
-                self.apply_fan_max(false);
+                self.apply_fan_max(false, true);
                 let msg = "Temperature normalized — normal fan control restored.".to_string();
                 self.status_message = msg.clone();
                 self.push_notification("OmenMon — Thermal Panic Cleared", msg, false);
@@ -3332,12 +3898,16 @@ impl ActorRuntime {
             ThermalPanicAction::None => {}
         }
 
+        // Maintain XFCD countdown for manual constant speeds and freeze-board Safe Max Fan.
+        self.maintain_manual_countdown(decision.in_resume_grace, autocal_running);
+
         // Single BIOS heartbeat authority driven from PowerPolicy::tick() (eliminates duplicate
         // FanProgramRunner heartbeat timer while respecting resume grace & pause-on-battery).
-        if !autocal_running && decision.bios_heartbeat_due {
-            if let Some(ref bios) = self.platform.bios {
-                let _ = bios.get_fan_count();
-            }
+        if !autocal_running
+            && decision.bios_heartbeat_due
+            && let Some(ref bios) = self.platform.bios
+        {
+            let _ = bios.get_fan_count();
         }
 
         // Handle confirmed AC <-> Battery transition for AutoConfig fan program switching.
@@ -3357,13 +3927,24 @@ impl ActorRuntime {
             }
         }
 
-        // Slow-tier external hardware sync (display Hz, external mode/off/max changes) every ~4 s.
+        // Slow-tier external hardware sync (display Hz, external mode/off/max/adapter/throttling) every ~4 s.
         self.poll_slow_tier_if_due(autocal_running, decision.in_resume_grace);
 
-        // Only refresh full 256-byte EC dump when the window is visible AND EC tab is active.
-        if self.window_visible && self.active_tab == EC_REGISTERS_TAB_INDEX && !decision.in_resume_grace
+        // Only refresh full 256-byte EC dump when window is visible, EC tab is active, unpaused,
+        // and throttled to <= 1 Hz in live mode.
+        if self.window_visible
+            && self.active_tab == EC_REGISTERS_TAB_INDEX
+            && !decision.in_resume_grace
+            && !self.ec_dump_paused
         {
-            self.refresh_ec_dump();
+            let now = Instant::now();
+            let ec_dump_due = !self.live_mode
+                || self.last_ec_dump_at.is_none_or(|t| {
+                    now.saturating_duration_since(t) >= Duration::from_millis(1000)
+                });
+            if ec_dump_due {
+                self.refresh_ec_dump();
+            }
         }
 
         let ec_trace = if self.window_visible && self.active_tab == EC_REGISTERS_TAB_INDEX {
@@ -3443,11 +4024,19 @@ impl ActorRuntime {
             gpu_temp_observed,
             gpu_parked,
             sensors: self.last_sensors.clone(),
+            history_seq: self.history_seq,
+            cpu_temp_history: self.cpu_temp_history.iter().copied().collect(),
+            gpu_temp_history: self.gpu_temp_history.iter().copied().collect(),
+            cpu_rpm_history: self.cpu_rpm_history.iter().copied().collect(),
+            gpu_rpm_history: self.gpu_rpm_history.iter().copied().collect(),
 
             cpu_rpm,
             gpu_rpm,
             fan_levels,
+            fan_countdown_secs: self.last_countdown_secs,
             manual_fan_percent: self.manual_fan_percent,
+            manual_cpu_percent: self.manual_cpu_percent,
+            manual_gpu_percent: self.manual_gpu_percent,
             manual_override_active: self.manual_override_active,
             fan_mode: self.fan_mode_label.clone(),
             is_fan_max: self.is_fan_max,
@@ -3457,17 +4046,23 @@ impl ActorRuntime {
             fan_programs,
 
             power_source,
+            adapter_status: self.adapter_status,
+            throttling: self.throttling,
             gpu_mode: self.gpu_mode.clone(),
             gpu_mode_supported: self.gpu_mode_supported,
             gpu_power: self.gpu_power.clone(),
             pl1_limit: self.pl1_limit,
             pl4_limit: self.pl4_limit,
             memory_xmp_enabled: self.memory_xmp_enabled,
+            memory_xmp_supported: self.memory_xmp_supported,
             idle_enabled: self.idle_enabled,
             display_refresh_rate_hz: self.display_refresh_rate_hz,
             available_refresh_rates: self.available_refresh_rates.clone(),
             battery_care_limit: self.battery_care_limit,
-            battery_care_available: self.battery_care.is_some(),
+            battery_care_available: self.battery_care.is_some()
+                && (self.battery_care_setting_name.is_some()
+                    || self.battery_care_limit.is_some()
+                    || self.adaptive_battery_extender.is_some()),
             battery_care_setting_name: self.battery_care_setting_name.clone(),
             adaptive_battery_extender: self.adaptive_battery_extender,
 
@@ -3475,15 +4070,18 @@ impl ActorRuntime {
             backlight_brightness: self.backlight_brightness,
             kbd_anim_mode: self.kbd_anim_mode,
             kbd_anim_speed: self.kbd_anim_speed,
+            kbd_anim_supported: false,
             kbd_color_supported: self.kbd_color_supported,
             kbd_backlight_supported: self.kbd_backlight_supported,
             kbd_unsupported_reason: self.kbd_unsupported_reason.clone(),
             color_table: self.color_table.clone(),
             color_preset_names,
+            rgb_sync_seq: self.rgb_sync_seq,
 
             ec_dump: self.ec_dump,
             ec_diff: self.ec_diff,
             ec_dump_seq: self.ec_dump_seq,
+            ec_dump_paused: self.ec_dump_paused,
             ec_trace,
             ec_last_read: self.ec_last_read,
 
@@ -3533,10 +4131,21 @@ fn run_actor_loop(
     deps: ActorDeps,
     rx: Receiver<ActorCommand>,
     wake_tx: Sender<ActorCommand>,
+    wmi_reconnect_gen: Arc<AtomicU64>,
     latest: Arc<Mutex<MonitorSnapshot>>,
     on_snapshot: SnapshotCallback,
 ) {
-    run_actor_loop_inner(deps, rx, wake_tx, latest, on_snapshot, false, None, None);
+    run_actor_loop_inner(
+        deps,
+        rx,
+        wake_tx,
+        wmi_reconnect_gen,
+        latest,
+        on_snapshot,
+        false,
+        None,
+        None,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3544,13 +4153,21 @@ fn run_actor_loop_inner(
     deps: ActorDeps,
     rx: Receiver<ActorCommand>,
     wake_tx: Sender<ActorCommand>,
+    wmi_reconnect_gen: Arc<AtomicU64>,
     latest: Arc<Mutex<MonitorSnapshot>>,
     on_snapshot: SnapshotCallback,
     live_mode: bool,
     bios_init_error: Option<String>,
     ec_init_error: Option<String>,
 ) {
-    let mut runtime = ActorRuntime::new(deps, live_mode, wake_tx, bios_init_error, ec_init_error);
+    let mut runtime = ActorRuntime::new(
+        deps,
+        live_mode,
+        wake_tx,
+        wmi_reconnect_gen,
+        bios_init_error,
+        ec_init_error,
+    );
 
     let initial = runtime.poll_and_build_snapshot();
     *latest.lock().unwrap_or_else(|e| e.into_inner()) = initial.clone();
@@ -3675,15 +4292,15 @@ mod tests {
     use omenmon_core::hw::traits::{BiosClient, EcIo, PowerStatus, TaskStatus};
     use omenmon_core::hw::wmi_info::{BaseboardInfo, SystemMetaInfo};
     use omenmon_core::os::wmi_event::{NvMuxState, OMEN_KEY_EVENT_DATA, OMEN_KEY_EVENT_ID};
-    use std::collections::VecDeque;
-    use std::sync::atomic::AtomicU64;
-    use std::time::Instant;
     use tempfile::TempDir;
 
     struct FakeClock(Mutex<Instant>);
     impl FakeClock {
         fn new() -> Arc<Self> {
             Arc::new(Self(Mutex::new(Instant::now())))
+        }
+        fn advance(&self, dur: Duration) {
+            *self.0.lock().unwrap() += dur;
         }
     }
     impl Clock for FakeClock {
@@ -3821,10 +4438,21 @@ mod tests {
         fan_levels: Mutex<(u8, u8)>,
         set_level_calls: Mutex<Vec<(u8, u8)>>,
         set_mode_calls: Mutex<Vec<FanMode>>,
+        max_fan: Mutex<bool>,
+        set_max_calls: Mutex<Vec<bool>>,
+        fail_set_levels: AtomicBool,
         color_table: Mutex<ColorTable>,
         backlight: Mutex<Backlight>,
         backlight_writes: Mutex<Vec<Backlight>>,
         kbd_color_supported: bool,
+        gpu_mode: Mutex<GpuMode>,
+        pl4_limit: Mutex<u8>,
+        adapter_status: Mutex<AdapterStatus>,
+        throttling: Mutex<Throttling>,
+        memory_xmp_supported: AtomicBool,
+        anim_table_noop: AtomicBool,
+        anim_table: Mutex<AnimTable>,
+        set_anim_calls: AtomicU64,
     }
     impl MockBios {
         fn new(board_id: &str) -> Arc<Self> {
@@ -3843,10 +4471,21 @@ mod tests {
                 fan_levels: Mutex::new((20, 20)),
                 set_level_calls: Mutex::new(Vec::new()),
                 set_mode_calls: Mutex::new(Vec::new()),
+                max_fan: Mutex::new(false),
+                set_max_calls: Mutex::new(Vec::new()),
+                fail_set_levels: AtomicBool::new(false),
                 color_table: Mutex::new(table),
                 backlight: Mutex::new(Backlight::On),
                 backlight_writes: Mutex::new(Vec::new()),
                 kbd_color_supported: true,
+                gpu_mode: Mutex::new(GpuMode::Hybrid),
+                pl4_limit: Mutex::new(0),
+                adapter_status: Mutex::new(AdapterStatus::MeetsRequirement),
+                throttling: Mutex::new(Throttling::Default),
+                memory_xmp_supported: AtomicBool::new(false),
+                anim_table_noop: AtomicBool::new(true),
+                anim_table: Mutex::new(AnimTable::default()),
+                set_anim_calls: AtomicU64::new(0),
             })
         }
     }
@@ -3867,6 +4506,9 @@ mod tests {
             Ok(*self.fan_levels.lock().unwrap())
         }
         fn set_fan_level(&self, f1: u8, f2: u8) -> BiosResult<()> {
+            if self.fail_set_levels.load(Ordering::SeqCst) {
+                return Err(omenmon_core::error::BiosError::CommandUnavailable);
+            }
             *self.fan_levels.lock().unwrap() = (f1, f2);
             self.set_level_calls.lock().unwrap().push((f1, f2));
             Ok(())
@@ -3876,9 +4518,11 @@ mod tests {
             Ok(())
         }
         fn get_max_fan(&self) -> BiosResult<bool> {
-            Ok(false)
+            Ok(*self.max_fan.lock().unwrap())
         }
-        fn set_max_fan(&self, _enable: bool) -> BiosResult<()> {
+        fn set_max_fan(&self, enable: bool) -> BiosResult<()> {
+            *self.max_fan.lock().unwrap() = enable;
+            self.set_max_calls.lock().unwrap().push(enable);
             Ok(())
         }
         fn get_fan_table(&self) -> BiosResult<FanTable> {
@@ -3897,16 +4541,20 @@ mod tests {
             Ok(())
         }
         fn get_gpu_mode(&self) -> BiosResult<GpuMode> {
-            Ok(GpuMode::Hybrid)
+            Ok(*self.gpu_mode.lock().unwrap())
         }
-        fn set_gpu_mode(&self, _mode: GpuMode) -> BiosResult<()> {
+        fn set_gpu_mode(&self, mode: GpuMode) -> BiosResult<()> {
+            *self.gpu_mode.lock().unwrap() = mode;
             Ok(())
         }
         fn get_system_data(&self) -> BiosResult<SystemData> {
-            Ok(SystemData::default())
+            Ok(SystemData {
+                default_cpu_power_limit4: *self.pl4_limit.lock().unwrap(),
+                ..SystemData::default()
+            })
         }
         fn get_adapter(&self) -> BiosResult<AdapterStatus> {
-            Ok(AdapterStatus::MeetsRequirement)
+            Ok(*self.adapter_status.lock().unwrap())
         }
         fn get_born_date(&self) -> BiosResult<String> {
             Ok("20250101".into())
@@ -3936,9 +4584,13 @@ mod tests {
             Ok(())
         }
         fn get_anim_table(&self) -> BiosResult<AnimTable> {
-            Ok(AnimTable::default())
+            Ok(self.anim_table.lock().unwrap().clone())
         }
-        fn set_anim_table(&self, _table: &AnimTable) -> BiosResult<()> {
+        fn set_anim_table(&self, table: &AnimTable) -> BiosResult<()> {
+            self.set_anim_calls.fetch_add(1, Ordering::SeqCst);
+            if !self.anim_table_noop.load(Ordering::SeqCst) {
+                *self.anim_table.lock().unwrap() = table.clone();
+            }
             Ok(())
         }
         fn set_cpu_power(&self, _power: &CpuPowerData) -> BiosResult<()> {
@@ -3948,7 +4600,7 @@ mod tests {
             Ok(0)
         }
         fn has_memory_overclock(&self) -> BiosResult<u8> {
-            Ok(0)
+            Ok(u8::from(self.memory_xmp_supported.load(Ordering::SeqCst)))
         }
         fn set_memory_xmp(&self, _enable: bool) -> BiosResult<()> {
             Ok(())
@@ -3957,7 +4609,7 @@ mod tests {
             Ok(0)
         }
         fn get_throttling(&self) -> BiosResult<Throttling> {
-            Ok(Throttling::Default)
+            Ok(*self.throttling.lock().unwrap())
         }
         fn set_idle(&self, _on: bool) -> BiosResult<()> {
             Ok(())
@@ -4007,12 +4659,14 @@ mod tests {
 
     struct MockWmiEvents {
         queue: Mutex<VecDeque<WmiEventKind>>,
+        reconnect_calls: AtomicU64,
         closed: AtomicBool,
     }
     impl MockWmiEvents {
         fn with_events(events: Vec<WmiEventKind>) -> Arc<Self> {
             Arc::new(Self {
                 queue: Mutex::new(events.into()),
+                reconnect_calls: AtomicU64::new(0),
                 closed: AtomicBool::new(false),
             })
         }
@@ -4027,6 +4681,10 @@ mod tests {
             }
             std::thread::sleep(timeout.min(Duration::from_millis(5)));
             Ok(None)
+        }
+        fn reconnect(&self) -> CoreResult<()> {
+            self.reconnect_calls.fetch_add(1, Ordering::AcqRel);
+            Ok(())
         }
         fn close(&self) {
             self.closed.store(true, Ordering::Release);
@@ -4768,5 +5426,486 @@ mod tests {
         let s_bl = wait_snapshot(&rx2);
         assert!(s_bl.last_warning.is_some());
         actor2.shutdown();
+    }
+
+    #[test]
+    fn test_actor_set_fan_mode_while_program_active_does_not_revert_mode() {
+        let mut regs = [0u8; 256];
+        regs[0x57] = 64;
+        regs[0x95] = FanMode::Default as u8;
+        let ec = MockEc::new(regs);
+        let bios = MockBios::new("8BCD");
+        let (snap_tx, snap_rx) = mpsc::channel();
+        let actor = HardwareActor::spawn_with_deps(
+            make_test_deps("8BCD", ec, bios.clone(), None),
+            move |s| {
+                let _ = snap_tx.send(s);
+            },
+        );
+        let _init = wait_snapshot(&snap_rx);
+
+        actor.send(ActorCommand::RunFanProgram("Power".into()));
+        let running = wait_snapshot(&snap_rx);
+        assert_eq!(running.active_fan_program.as_deref(), Some("Power"));
+
+        // Switching to Cool while Power program is active MUST NOT revert BIOS back to Default!
+        actor.send(ActorCommand::SetFanMode("Cool".into()));
+        let after_cool = wait_snapshot(&snap_rx);
+        assert_eq!(after_cool.active_fan_program, None);
+        assert_eq!(after_cool.fan_mode, "Cool");
+        assert_eq!(
+            bios.set_mode_calls.lock().unwrap().last(),
+            Some(&FanMode::Cool)
+        );
+        actor.shutdown();
+    }
+
+    #[test]
+    fn test_actor_autocal_completion_resumes_suspended_fan_program() {
+        let mut regs = [0u8; 256];
+        regs[0x57] = 60;
+        regs[0x95] = FanMode::Default as u8;
+        let ec = MockEc::new(regs);
+        let bios = MockBios::new("8BCD");
+        let mut deps = make_test_deps("8BCD", ec, bios, None);
+        deps.autocal_sweep_config = Some(SweepConfig {
+            profile: vec![0, 50],
+            settle_duration: Duration::from_millis(1),
+            ..SweepConfig::default()
+        });
+        let (snap_tx, snap_rx) = mpsc::channel();
+        let actor = HardwareActor::spawn_with_deps(deps, move |s| {
+            let _ = snap_tx.send(s);
+        });
+        let _init = wait_snapshot(&snap_rx);
+
+        actor.send(ActorCommand::RunFanProgram("Power".into()));
+        let running = wait_snapshot(&snap_rx);
+        assert_eq!(running.active_fan_program.as_deref(), Some("Power"));
+
+        // Start AutoCal -> suspends Power, finishes rapidly, and resumes Power automatically!
+        actor.send(ActorCommand::StartAutoCal);
+        let mut resumed = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(s) = snap_rx.recv_timeout(Duration::from_millis(150))
+                && !s.autocal.running
+                && (s.autocal.completed || s.autocal.error.is_some())
+                && s.active_fan_program.as_deref() == Some("Power")
+            {
+                resumed = true;
+                break;
+            }
+        }
+        assert!(
+            resumed,
+            "Active FanProgramRunner must resume automatically after Auto-Calibration exits"
+        );
+        actor.shutdown();
+    }
+
+    #[test]
+    fn test_actor_thermal_panic_suspends_and_resumes_program_and_handles_freeze_board_errors() {
+        // 1. Standard board (8BCD): Thermal Panic suspends Power program (no tick fighting Max Fan)
+        //    and resumes Power cleanly on release.
+        let mut regs = [0u8; 256];
+        regs[0x57] = 60;
+        let ec = MockEc::new(regs);
+        let bios = MockBios::new("8BCD");
+        let clock = FakeClock::new();
+        let mut deps = make_test_deps("8BCD", ec.clone(), bios.clone(), None);
+        deps.clock = clock.clone();
+        deps.config.thermal_panic_enabled = true;
+        deps.config.thermal_panic_temperature = 90;
+        deps.config.thermal_panic_hysteresis = 5;
+
+        let (snap_tx, snap_rx) = mpsc::channel();
+        let actor = HardwareActor::spawn_with_deps(deps, move |s| {
+            let _ = snap_tx.send(s);
+        });
+        let _init = wait_snapshot(&snap_rx);
+
+        actor.send(ActorCommand::RunFanProgram("Power".into()));
+        let s_prog = wait_snapshot(&snap_rx);
+        assert_eq!(s_prog.active_fan_program.as_deref(), Some("Power"));
+
+        // Spike temp to 92 C -> Thermal Panic engages Max Fan & suspends Power
+        ec.regs.lock().unwrap()[0x57] = 92;
+        *bios.temp.lock().unwrap() = 92;
+        actor.send(ActorCommand::ForcePoll);
+        let s_panic = wait_snapshot(&snap_rx);
+        assert!(s_panic.guards.thermal_panic_active);
+        assert!(s_panic.is_fan_max);
+        assert_eq!(s_panic.active_fan_program, None);
+
+        // Advance clock past 15s program interval -> fan_runner MUST NOT overwrite Max Fan!
+        clock.advance(Duration::from_secs(20));
+        let level_calls_before = bios.set_level_calls.lock().unwrap().len();
+        actor.send(ActorCommand::ForcePoll);
+        let s_still_panic = wait_snapshot(&snap_rx);
+        assert!(s_still_panic.is_fan_max);
+        assert_eq!(
+            bios.set_level_calls.lock().unwrap().len(),
+            level_calls_before,
+            "Suspended fan program must not overwrite levels during Thermal Panic"
+        );
+
+        // Cool below hysteresis (84 C <= 85 C) -> Release restores Power program!
+        ec.regs.lock().unwrap()[0x57] = 84;
+        *bios.temp.lock().unwrap() = 84;
+        actor.send(ActorCommand::ForcePoll);
+        let s_released = wait_snapshot(&snap_rx);
+        assert!(!s_released.guards.thermal_panic_active);
+        assert!(!s_released.is_fan_max);
+        assert_eq!(s_released.active_fan_program.as_deref(), Some("Power"));
+        assert_eq!(bios.set_max_calls.lock().unwrap().as_slice(), &[true, false]);
+        actor.shutdown();
+
+        // 2. Freeze board (8C30): error on set_fan_levels surfaces warning without setting is_fan_max
+        let mut regs_f = [0u8; 256];
+        regs_f[0x57] = 55;
+        regs_f[0x63] = 10; // low XFCD
+        let ec_f = MockEc::new(regs_f);
+        let bios_f = MockBios::new("8C30");
+        bios_f.fail_set_levels.store(true, Ordering::SeqCst);
+        let clock_f = FakeClock::new();
+        let mut deps_f = make_test_deps("8C30", ec_f.clone(), bios_f.clone(), None);
+        deps_f.clock = clock_f.clone();
+        let (tx_f, rx_f) = mpsc::channel();
+        let actor_f = HardwareActor::spawn_with_deps(deps_f, move |s| {
+            let _ = tx_f.send(s);
+        });
+        let _ = wait_snapshot(&rx_f);
+
+        actor_f.send(ActorCommand::SetFanMax(true));
+        let s_err = wait_snapshot(&rx_f);
+        assert!(!s_err.is_fan_max);
+        assert!(s_err.last_warning.is_some());
+
+        // Clear injected failure -> Safe Max Fan engages (54, 54) and maintains XFCD countdown!
+        bios_f.fail_set_levels.store(false, Ordering::SeqCst);
+        actor_f.send(ActorCommand::SetFanMax(true));
+        let s_ok = wait_snapshot(&rx_f);
+        assert!(s_ok.is_fan_max);
+        assert_eq!(s_ok.fan_levels, (54, 54));
+
+        // Drop XFCD below threshold and advance clock 2s -> maintain_manual_countdown refreshes XFCD
+        ec_f.regs.lock().unwrap()[0x63] = 8;
+        clock_f.advance(Duration::from_secs(2));
+        actor_f.send(ActorCommand::ForcePoll);
+        let s_ext = wait_snapshot(&rx_f);
+        assert_eq!(ec_f.regs.lock().unwrap()[0x63], 120);
+        assert_eq!(s_ext.fan_countdown_secs, Some(120));
+        actor_f.shutdown();
+    }
+
+    #[test]
+    fn test_actor_independent_manual_percents_and_xfcd_maintenance() {
+        let mut regs = [0u8; 256];
+        regs[0x57] = 56;
+        regs[0x63] = 100;
+        let ec = MockEc::new(regs);
+        let bios = MockBios::new("8BCD");
+        let clock = FakeClock::new();
+        let mut deps = make_test_deps("8BCD", ec.clone(), bios.clone(), None);
+        deps.clock = clock.clone();
+
+        let (snap_tx, snap_rx) = mpsc::channel();
+        let actor = HardwareActor::spawn_with_deps(deps, move |s| {
+            let _ = snap_tx.send(s);
+        });
+        let _ = wait_snapshot(&snap_rx);
+
+        // Set independent CPU=40% (22/55) and GPU=80% (44/55)
+        actor.send(ActorCommand::SetManualFanPercents { cpu: 40, gpu: 80 });
+        let s_man = wait_snapshot(&snap_rx);
+        assert!(s_man.manual_override_active);
+        assert_eq!(s_man.manual_cpu_percent, 40);
+        assert_eq!(s_man.manual_gpu_percent, 80);
+        assert_eq!(s_man.manual_fan_percent, 80);
+        assert_eq!(s_man.fan_levels, (22, 44));
+        assert_eq!(ec.regs.lock().unwrap()[0x63], 120);
+
+        // Simulate XFCD draining to 0 -> maintain_manual_countdown re-applies (22, 44) & sets XFCD=120
+        ec.regs.lock().unwrap()[0x63] = 0;
+        bios.set_level_calls.lock().unwrap().clear();
+        clock.advance(Duration::from_secs(2));
+        actor.send(ActorCommand::ForcePoll);
+        let s_maint = wait_snapshot(&snap_rx);
+        assert_eq!(ec.regs.lock().unwrap()[0x63], 120);
+        assert_eq!(s_maint.fan_countdown_secs, Some(120));
+        assert_eq!(bios.set_level_calls.lock().unwrap().as_slice(), &[(22, 44)]);
+        actor.shutdown();
+    }
+
+    #[test]
+    fn test_actor_transcend_14_reads_safe_bios_startup_state_and_anim_table_gate() {
+        // 1. Transcend 14 (8E41): RGB disabled, yet backlight/gpu_mode/max_fan/pl4/adapter/throttling/XMP read!
+        let ec = MockEc::new([0u8; 256]);
+        let bios = MockBios::new("8E41");
+        *bios.backlight.lock().unwrap() = Backlight::Off;
+        *bios.gpu_mode.lock().unwrap() = GpuMode::Discrete;
+        *bios.max_fan.lock().unwrap() = true;
+        *bios.pl4_limit.lock().unwrap() = 140;
+        *bios.adapter_status.lock().unwrap() = AdapterStatus::BelowRequirement;
+        *bios.throttling.lock().unwrap() = Throttling::On;
+        bios.memory_xmp_supported.store(true, Ordering::SeqCst);
+
+        let (tx, rx) = mpsc::channel();
+        let actor = HardwareActor::spawn_with_deps(
+            make_test_deps("8E41", ec, bios, None),
+            move |s| {
+                let _ = tx.send(s);
+            },
+        );
+        let init = wait_snapshot(&rx);
+        assert!(init.is_transcend_14);
+        assert!(!init.kbd_color_supported);
+        assert!(!init.backlight_enabled);
+        assert_eq!(init.gpu_mode, "Discrete");
+        assert!(init.is_fan_max);
+        assert_eq!(init.pl4_limit, 140);
+        assert_eq!(init.adapter_status, AdapterStatus::BelowRequirement);
+        assert_eq!(init.throttling, Throttling::On);
+        assert!(init.memory_xmp_supported);
+        assert!(!init.kbd_anim_supported);
+        actor.shutdown();
+
+        // 2. AnimTable (0x07) gated when advanced_mode == false; warns on readback mismatch when true
+        let ec2 = MockEc::new([0u8; 256]);
+        let bios2 = MockBios::new("8BCD");
+        let (tx2, rx2) = mpsc::channel();
+        let actor2 = HardwareActor::spawn_with_deps(
+            make_test_deps("8BCD", ec2, bios2.clone(), None),
+            move |s| {
+                let _ = tx2.send(s);
+            },
+        );
+        let init2 = wait_snapshot(&rx2);
+        let rgb_seq0 = init2.rgb_sync_seq;
+
+        actor2.send(ActorCommand::SetKeyboardBrightness(50));
+        let s_gated = wait_snapshot(&rx2);
+        assert!(s_gated.last_warning.is_some());
+        assert!(s_gated.rgb_sync_seq > rgb_seq0);
+        assert_eq!(bios2.set_anim_calls.load(Ordering::SeqCst), 0);
+
+        actor2.send(ActorCommand::SetAdvancedMode(true));
+        let _ = wait_snapshot(&rx2);
+        actor2.send(ActorCommand::SetKeyboardAnimation { mode: 2, speed: 75 });
+        let s_noop = wait_snapshot(&rx2);
+        assert_eq!(bios2.set_anim_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            s_noop
+                .last_warning
+                .as_deref()
+                .is_some_and(|w| w.contains("readback did not match"))
+        );
+        actor2.shutdown();
+    }
+
+    #[test]
+    fn test_medium_bios_poll_throttle_and_ec_read_pause_battery_care_and_history() {
+        // 1. Medium WMI BIOS poll throttle helper holds strictly >= 1000ms in live_mode
+        let t0 = Instant::now();
+        assert!(is_medium_bios_poll_due(true, None, t0));
+        assert!(!is_medium_bios_poll_due(
+            true,
+            Some(t0),
+            t0 + Duration::from_millis(250)
+        ));
+        assert!(is_medium_bios_poll_due(
+            true,
+            Some(t0),
+            t0 + Duration::from_millis(1000)
+        ));
+        assert!(is_medium_bios_poll_due(
+            false,
+            Some(t0),
+            t0 + Duration::from_millis(10)
+        ));
+
+        // 2. Empty BatteryCare client sets battery_care_available = false
+        struct EmptyBatteryCare;
+        impl BatteryCareClient for EmptyBatteryCare {
+            fn list_battery_settings(&self) -> CoreResult<Vec<BiosBatterySetting>> {
+                Ok(Vec::new())
+            }
+            fn get_battery_care_limit(&self) -> CoreResult<Option<BatteryCareLimit>> {
+                Ok(None)
+            }
+            fn set_battery_care_limit(&self, _: BatteryCareLimit, _: Option<&str>) -> CoreResult<()> {
+                Ok(())
+            }
+            fn set_bios_setting(&self, _: &str, _: &str, _: Option<&str>) -> CoreResult<()> {
+                Ok(())
+            }
+        }
+
+        let mut regs = [0u8; 256];
+        regs[0x57] = 62;
+        regs[0xB7] = 48;
+        regs[0x63] = 77;
+        regs[0xB0] = (2800u16 & 0xFF) as u8;
+        regs[0xB1] = (2800u16 >> 8) as u8;
+        let ec = MockEc::new(regs);
+        let bios = MockBios::new("8BCD");
+        let clock = FakeClock::new();
+        let mut deps = make_test_deps("8BCD", ec.clone(), bios, None);
+        deps.clock = clock.clone();
+        deps.battery_care = Some(Arc::new(EmptyBatteryCare));
+
+        let (tx, rx) = mpsc::channel();
+        let actor = HardwareActor::spawn_with_deps(deps, move |s| {
+            let _ = tx.send(s);
+        });
+        let init = wait_snapshot(&rx);
+        assert!(!init.battery_care_available);
+        assert_eq!(init.fan_countdown_secs, Some(77));
+        assert_eq!(init.history_seq, 1);
+        assert_eq!(init.cpu_temp_history, vec![62]);
+        assert_eq!(init.gpu_temp_history, vec![48]);
+        assert_eq!(init.cpu_rpm_history, vec![2800]);
+
+        // Advance clock by 1s -> 2nd history sample appended
+        ec.regs.lock().unwrap()[0x57] = 66;
+        clock.advance(Duration::from_secs(1));
+        actor.send(ActorCommand::ForcePoll);
+        let s2 = wait_snapshot(&rx);
+        assert_eq!(s2.history_seq, 2);
+        assert_eq!(s2.cpu_temp_history, vec![62, 66]);
+
+        // Switch to EC tab, pause dump -> ForcePoll skips ec.dump(), EcReadByte bumps ec_dump_seq
+        actor.send(ActorCommand::SetUiVisibility {
+            visible: true,
+            active_tab: EC_REGISTERS_TAB_INDEX,
+        });
+        let s_ec = wait_snapshot(&rx);
+        let seq_before_pause = s_ec.ec_dump_seq;
+
+        actor.send(ActorCommand::SetEcDumpPaused(true));
+        let s_paused = wait_snapshot(&rx);
+        assert!(s_paused.ec_dump_paused);
+        let dumps_when_paused = ec.dump_calls.load(Ordering::SeqCst);
+
+        ec.regs.lock().unwrap()[0x40] = 0xAB;
+        actor.send(ActorCommand::ForcePoll);
+        let s_still_paused = wait_snapshot(&rx);
+        assert_eq!(ec.dump_calls.load(Ordering::SeqCst), dumps_when_paused);
+        assert_eq!(s_still_paused.ec_dump_seq, seq_before_pause);
+
+        actor.send(ActorCommand::EcReadByte(0x40));
+        let s_read = wait_snapshot(&rx);
+        assert_eq!(s_read.ec_dump[0x40], 0xAB);
+        assert!(s_read.ec_diff[0x40]);
+        assert!(s_read.ec_dump_seq > seq_before_pause);
+        actor.shutdown();
+    }
+
+    #[test]
+    fn test_actor_autodetect_reloads_preset_and_power_resume_reconnects_wmi() {
+        let dir = TempDir::new().unwrap();
+        let xml_path = dir.path().join("OmenMon.xml");
+        let autocal_path = dir.path().join("OmenMon-AutoCal.xml");
+
+        // Start with undecidable EC dump so startup falls back to default_2022
+        let mut regs = [0xFFu8; 256];
+        regs[0x57] = 0xAA;
+        regs[0xB0] = 0;
+        regs[0xB1] = 0;
+        regs[0xB2] = 0;
+        regs[0xB3] = 0;
+        let ec = MockEc::new(regs);
+        let bios = MockBios::new("9Y88");
+        let wmi_src = MockWmiEvents::with_events(Vec::new());
+
+        let mut deps = make_test_deps("9Y88", ec.clone(), bios, Some(xml_path));
+        deps.autocal_path = Some(autocal_path.clone());
+        let (tx, rx) = mpsc::channel();
+        let actor = HardwareActor::spawn_with_deps_and_wmi(
+            deps,
+            vec![wmi_src.clone()],
+            move |s| {
+                let _ = tx.send(s);
+            },
+        );
+        let init = wait_snapshot(&rx);
+        assert!(init.unknown_model);
+        assert_eq!(init.cpu_rpm, 0);
+
+        // Populate 2023+ layout + sidecar pointing CPU RPM at 0x70 (3600 RPM)
+        {
+            let mut g = ec.regs.lock().unwrap();
+            g[0x57] = 0xFF;
+            g[0x11] = 28; // plausible 2023+ fan level
+            g[0x12] = 30;
+            g[0x70] = (3600u16 & 0xFF) as u8;
+            g[0x71] = (3600u16 >> 8) as u8;
+        }
+        let mut store = AutoCalStore::new();
+        store.cpu = Some(omenmon_core::hw::autocal::FanOverride::new(
+            0x70,
+            omenmon_core::hw::preset::RpmEncoding::LittleEndian16,
+            0,
+        ));
+        store.save_to_path(&autocal_path, "9Y88").unwrap();
+
+        actor.send(ActorCommand::RunAutoDetectUnknownModel);
+        let after_detect = wait_snapshot(&rx);
+        assert!(!after_detect.unknown_model);
+        assert!(after_detect.preset_display_name.contains("2023+"));
+        assert_eq!(after_detect.cpu_rpm, 3600);
+
+        // PowerEvent::Resume triggers WMI event watcher reconnect via forward_wmi_events
+        actor.send(ActorCommand::PowerEvent(PowerEvent::Resume));
+        let _ = wait_snapshot(&rx);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while wmi_src.reconnect_calls.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            wmi_src.reconnect_calls.load(Ordering::Acquire) >= 1,
+            "PowerEvent::Resume must trigger WMI event multiplexer reconnect"
+        );
+        actor.shutdown();
+    }
+
+    #[test]
+    fn test_actor_set_direct_refresh_rate_and_gpu_mode_reboot_notification() {
+        let ec = MockEc::new([0u8; 256]);
+        let bios = MockBios::new("8A4C");
+        let deps = make_test_deps("8A4C", ec, bios, None);
+        let (tx, rx) = mpsc::channel();
+        let actor = HardwareActor::spawn_with_deps(deps, move |s| {
+            let _ = tx.send(s);
+        });
+
+        let init = wait_snapshot(&rx);
+        assert_eq!(init.notification_seq, 0);
+        assert_eq!(init.available_refresh_rates, vec![60, 165]);
+
+        // Direct refresh-rate quick-pick command updates display refresh rate cleanly
+        actor.send(ActorCommand::SetDisplayRefreshRate(165));
+        let after_hz = wait_snapshot(&rx);
+        assert_eq!(after_hz.display_refresh_rate_hz, 165);
+        assert!(after_hz.last_warning.is_none());
+
+        // Reject invalid 0 Hz without crashing or changing current rate
+        actor.send(ActorCommand::SetDisplayRefreshRate(0));
+        let after_zero = wait_snapshot(&rx);
+        assert_eq!(after_zero.display_refresh_rate_hz, 165);
+        assert!(after_zero.last_warning.is_some());
+
+        // Successful SetGpuMode emits a clear reboot notification for GUI & tray balloon
+        actor.send(ActorCommand::SetGpuMode("Discrete".into()));
+        let after_gpu = wait_snapshot(&rx);
+        assert_eq!(after_gpu.gpu_mode, "Discrete");
+        assert!(after_gpu.last_warning.is_none());
+        assert!(after_gpu.notification_seq > init.notification_seq);
+        assert!(after_gpu.notification_title.contains("Reboot"));
+        assert!(after_gpu.notification_body.contains("Discrete"));
+        assert!(!after_gpu.notification_is_warning);
+
+        actor.shutdown();
     }
 }

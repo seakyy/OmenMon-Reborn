@@ -732,7 +732,7 @@ fn t5_007_m5_iomon_ttf_badge_rasterization_and_extremes() {
     assert_eq!(celsius_to_fahrenheit(100), 212);
     assert_eq!(format_badge_text(0, false), "--");
     assert_eq!(format_badge_text(99, false), "99");
-    assert_eq!(format_badge_text(120, false), "99");
+    assert_eq!(format_badge_text(120, false), "120");
     assert_eq!(format_badge_text(99, true), "210");
 
     for &(temp, fahrenheit, has_bg) in &[

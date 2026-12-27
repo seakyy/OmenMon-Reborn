@@ -5,7 +5,7 @@ use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use windows::core::{w, BOOL, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
@@ -19,13 +19,18 @@ use windows::Win32::UI::Shell::{
     NIM_MODIFY, NOTIFYICONDATAW, NOTIFYICONDATAW_0,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, EnumThreadWindows, GetParent, GetWindowLongW,
-    IsWindow, LoadIconW, RegisterClassW, GWL_STYLE, HWND_MESSAGE, IDI_APPLICATION, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WNDCLASSW, WS_CAPTION,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, EnumThreadWindows, GetParent,
+    GetSystemMetrics, GetWindowLongW, GetWindowRect, IsIconic, IsWindow, LoadIconW, LoadImageW,
+    RegisterClassW, SetWindowPos, GWL_STYLE, HICON, HWND_MESSAGE, IDI_APPLICATION, IMAGE_ICON,
+    LR_DEFAULTSIZE, LR_SHARED, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW, WS_CAPTION,
 };
 
 const BALLOON_ICON_UID: u32 = 0x4F4D_0001;
 const MAX_LOG_FILE_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB rotation cap
+const MIN_RESTORE_WINDOW_WIDTH: i32 = 880;
+const MIN_RESTORE_WINDOW_HEIGHT: i32 = 600;
 
 /// Resolves the default rotating log file path (`%LOCALAPPDATA%\OmenMon\logs\omenmon-gui.log`,
 /// falling back to `<exe_dir>\omenmon-gui.log`).
@@ -196,8 +201,79 @@ pub fn is_valid_hwnd(hwnd: HWND) -> bool {
     !hwnd.0.is_null() && unsafe { IsWindow(Some(hwnd)).as_bool() }
 }
 
+/// Returns `true` when `hwnd` is a valid Win32 window that is currently minimized (`IsIconic`).
+pub fn is_window_minimized(hwnd: HWND) -> bool {
+    is_valid_hwnd(hwnd) && unsafe { IsIconic(hwnd).as_bool() }
+}
+
+/// Queries the current top-level window rectangle as `(x, y, width, height)` in screen pixels.
+/// Returns `None` if `hwnd` is invalid, minimized, or has non-positive dimensions.
+pub fn get_window_rect(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
+    if !is_valid_hwnd(hwnd) || is_window_minimized(hwnd) {
+        return None;
+    }
+    let mut rect = RECT::default();
+    unsafe {
+        GetWindowRect(hwnd, &mut rect).ok()?;
+    }
+    let width = rect.right.saturating_sub(rect.left);
+    let height = rect.bottom.saturating_sub(rect.top);
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    Some((rect.left, rect.top, width, height))
+}
+
+/// Clamps `(x, y, width, height)` against virtual screen bounds `(vx, vy, vw, vh)` so a
+/// restored window is never placed off-screen after monitor disconnects or DPI changes.
+pub fn clamp_window_rect_to_bounds(
+    rect: (i32, i32, i32, i32),
+    virtual_bounds: (i32, i32, i32, i32),
+) -> (i32, i32, i32, i32) {
+    let (x, y, w, h) = rect;
+    let (vx, vy, vw, vh) = virtual_bounds;
+    if vw <= 0 || vh <= 0 {
+        return (
+            x,
+            y,
+            w.max(MIN_RESTORE_WINDOW_WIDTH),
+            h.max(MIN_RESTORE_WINDOW_HEIGHT),
+        );
+    }
+    let min_w = MIN_RESTORE_WINDOW_WIDTH.min(vw);
+    let min_h = MIN_RESTORE_WINDOW_HEIGHT.min(vh);
+    let clamped_w = w.clamp(min_w, vw);
+    let clamped_h = h.clamp(min_h, vh);
+    let max_x = vx.saturating_add(vw.saturating_sub(clamped_w));
+    let max_y = vy.saturating_add(vh.saturating_sub(clamped_h));
+    let clamped_x = x.clamp(vx, max_x);
+    let clamped_y = y.clamp(vy, max_y);
+    (clamped_x, clamped_y, clamped_w, clamped_h)
+}
+
+/// Restores window position and size `(x, y, width, height)` clamped to the current Windows
+/// virtual desktop (`SM_XVIRTUALSCREEN..SM_CYVIRTUALSCREEN`).
+pub fn restore_window_rect(hwnd: HWND, rect: (i32, i32, i32, i32)) {
+    if !is_valid_hwnd(hwnd) {
+        return;
+    }
+    let virtual_bounds = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    let (x, y, w, h) = clamp_window_rect_to_bounds(rect, virtual_bounds);
+    unsafe {
+        let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
 /// Switches the native Windows 10/11 titlebar to dark mode via `DwmSetWindowAttribute`
-/// (tries Windows 11/22H2 attribute `20`, falling back to Windows 10 20H1 attribute `19`).
+/// (tries Windows 11/22H2 attribute `20`, falling back to Windows 10 20H1 attribute `19`)
+/// and forces a non-client frame repaint via `SetWindowPos(..., SWP_FRAMECHANGED)`.
 pub fn apply_dark_titlebar(hwnd: HWND) {
     if !is_valid_hwnd(hwnd) {
         return;
@@ -220,6 +296,39 @@ pub fn apply_dark_titlebar(hwnd: HWND) {
                 size,
             );
         }
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+/// Loads the embedded executable icon resource (ID 1 via `winresource`), falling back to
+/// `IDI_APPLICATION` when running inside headless test harnesses without embedded resources.
+#[allow(clippy::manual_dangling_ptr)]
+fn load_app_icon_handle() -> HICON {
+    // Win32 MAKEINTRESOURCEW(1): integer resource ID 1 encoded in the low 16 bits of a PCWSTR.
+    let icon_resource_id = PCWSTR(std::ptr::without_provenance(1));
+    unsafe {
+        if let Ok(hmod) = GetModuleHandleW(None)
+            && let Ok(handle) = LoadImageW(
+                Some(hmod.into()),
+                icon_resource_id,
+                IMAGE_ICON,
+                0,
+                0,
+                LR_DEFAULTSIZE | LR_SHARED,
+            )
+            && !handle.is_invalid()
+        {
+            return HICON(handle.0);
+        }
+        LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
     }
 }
 
@@ -403,7 +512,7 @@ impl TrayBalloonNotifier {
                 hWnd: self.hwnd,
                 uID: BALLOON_ICON_UID,
                 uFlags: NIF_ICON | NIF_TIP | NIF_INFO,
-                hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+                hIcon: load_app_icon_handle(),
                 dwInfoFlags: if is_warning { NIIF_WARNING } else { NIIF_INFO },
                 Anonymous: NOTIFYICONDATAW_0 {
                     uTimeout: timeout_ms.clamp(1000, 30_000),
@@ -508,6 +617,33 @@ mod tests {
         trim_working_set();
         apply_dark_titlebar(HWND::default());
         assert!(!is_valid_hwnd(HWND::default()));
+        assert!(!is_window_minimized(HWND::default()));
+        assert_eq!(get_window_rect(HWND::default()), None);
+        restore_window_rect(HWND::default(), (100, 100, 1100, 720));
+    }
+
+    #[test]
+    fn test_clamp_window_rect_to_bounds_handles_offscreen_and_multimonitor() {
+        // Primary 1920x1080: off-screen right/bottom gets clamped inside virtual bounds
+        assert_eq!(
+            clamp_window_rect_to_bounds((2500, 1200, 1100, 720), (0, 0, 1920, 1080)),
+            (820, 360, 1100, 720)
+        );
+        // Secondary left monitor (-1920..0): negative coordinates preserved when visible
+        assert_eq!(
+            clamp_window_rect_to_bounds((-1600, 120, 1100, 720), (-1920, 0, 3840, 1080)),
+            (-1600, 120, 1100, 720)
+        );
+        // Undersized geometry snaps up to minimum 880x600
+        assert_eq!(
+            clamp_window_rect_to_bounds((50, 50, 400, 300), (0, 0, 1920, 1080)),
+            (50, 50, 880, 600)
+        );
+        // Oversized geometry clamps to virtual screen size
+        assert_eq!(
+            clamp_window_rect_to_bounds((-500, -500, 4000, 2000), (0, 0, 1366, 768)),
+            (0, 0, 1366, 768)
+        );
     }
 
     #[test]
