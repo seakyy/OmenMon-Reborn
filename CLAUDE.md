@@ -41,20 +41,23 @@ Guidance for AI coding assistants and contributors working in this repository.
 ## Build, lint, test & visual verification (quick reference)
 
 ```powershell
-# 1. Always build debug CLI first so omenmon-e2e ProcessRunner executes a fresh omenmon.exe
+# 1. Verify workspace formatting (enforced by CI `checks` and Release `validate-and-build`)
+cargo fmt --all -- --check
+
+# 2. Always build debug CLI first so omenmon-e2e ProcessRunner executes a fresh omenmon.exe
 cargo build --locked -p omenmon-cli
 
-# 2. Strict zero-warning lint across all workspace targets
+# 3. Strict zero-warning lint across all workspace targets
 cargo clippy --workspace --all-targets --locked -- -D warnings
 
-# 3. Full workspace test suite (555 passed, 0 failed, 3 live-hardware #[ignore]d)
+# 4. Full workspace test suite (555 passed, 0 failed, 3 live-hardware #[ignore]d)
 cargo test --workspace --locked --no-fail-fast
 
-# 4. Optional: export all 21 software-rendered GUI PNGs (tab0..6, narrow_tab0..6, dialog0..6)
+# 5. Optional: export all 21 software-rendered GUI PNGs (tab0..6, narrow_tab0..6, dialog0..6)
 $env:OMENMON_SNAPSHOT_DIR = "$env:TEMP\omenmon-snapshots"
 cargo test --locked -p omenmon-gui --lib test_software_renderer_all_7_tabs_and_min_width_render_cleanly -- --nocapture
 
-# 5. Release build (thin LTO, opt-level="z", strip="symbols", overflow-checks=true, embeds OmenMon.manifest)
+# 6. Release build (thin LTO, opt-level="z", strip="symbols", overflow-checks=true, embeds OmenMon.manifest)
 cargo build --release --locked --workspace
 # Outputs: target\release\omenmon.exe (~2.34 MiB) & target\release\omenmon-gui.exe (~18.11 MiB)
 ```
@@ -63,8 +66,14 @@ cargo build --release --locked --workspace
 
 ## CI & release automation
 
-- **`.github/workflows/ci.yml`** (`windows-2022`): Verifies `Resources\LpcACPIEC.bin`, builds debug `omenmon-cli`, runs `cargo clippy --workspace --all-targets --locked -- -D warnings`, runs `cargo test --workspace --locked --no-fail-fast`, builds `--release --locked --workspace`, checks `omenmon.exe` / `omenmon-gui.exe` / `OmenMon.xml`, and uploads `OmenMon-CI-Binaries`.
-- **`.github/workflows/release.yml`** (`v*` tag push or `workflow_dispatch`): 3-stage pipeline (`test-and-lint` -> `build-release` with optional `CODE_SIGN_CERT` `signtool.exe` signing -> `package-and-release` extracting `CHANGELOG.md` notes, packaging `OmenMon-$TAG-Release.zip`, generating `SHA256SUMS.txt`, and publishing via `gh release`). Full runbook in `docs/RELEASING.md`.
+- **`.github/workflows/ci.yml`** (least-privilege `contents: read`, PR/branch concurrency cancellation):
+  - `checks` (`ubuntu-latest`): `cargo fmt --all -- --check`, embedded asset checks (`Resources/LpcACPIEC.bin`, `Resources/IoMon.ttf`, `Resources/Logo128.png`, valid `OmenMon.xml`), and `Cargo.toml` (`X.Y.Z`) <-> `OmenMon.manifest` (`X.Y.Z.0`) version alignment.
+  - `dependency-review` (`ubuntu-latest`, PRs only): `actions/dependency-review-action@v4` (`fail-on-severity: high`).
+  - `build-and-test` (`windows-2022`, `pwsh`, `Swatinem/rust-cache@v2` `shared-key: omenmon-win-x64`): debug `omenmon-cli` build, zero-warning `clippy`, full `cargo test --workspace --locked --no-fail-fast`, headless Aurora UI 21+ PNG snapshot check (`OmenMon-UI-Screenshots` artifact, 14d retention), `--release` workspace build, Windows Kits `mt.exe` embedded `#1` PE manifest gate (`requireAdministrator`, `PerMonitorV2`, `UTF-8`, workspace version), UTF-8 without BOM (LF) `SHA256SUMS.txt`, `$GITHUB_STEP_SUMMARY` table, and `OmenMon-CI-Binaries` upload (14d retention).
+- **`.github/workflows/release.yml`** (`v*` tag push or `workflow_dispatch` with `tag_name`, `draft`, `prerelease`; top-level `contents: read`):
+  - Stage 1 `validate-and-build` (`windows-2022`, `pwsh`): checks out exact tag (`ref: ${{ inputs.tag_name || github.ref }}`), enforces strict SemVer/manifest gate, runs warm Cargo `fmt`/debug CLI/`clippy`/`test`/`--release`, verifies embedded `#1` PE manifests via `mt.exe`, optionally Authenticode-signs & verifies (`signtool sign` + `verify /pa`) using `$env:RUNNER_TEMP` with `CODE_SIGN_CERT` + optional `CODE_SIGN_PASSWORD` and `if: always()` cleanup, and packages `OmenMon-<tag>-Release.zip` + UTF-8 no-BOM `SHA256SUMS.txt` into `release-bundle` (7d retention).
+  - Stage 2 `publish-release` (`ubuntu-latest`, `contents/id-token/attestations: write`): enforces zero-BOM/zero-CRLF `sha256sum -c --strict SHA256SUMS.txt`, extracts `CHANGELOG.md` notes + checksum/verification section, generates SLSA Build Provenance Attestations (`actions/attest-build-provenance@v2`), and publishes/updates the GitHub Release via `gh release` honoring `--draft` and `--prerelease`. Full runbook in `docs/RELEASING.md`.
+- **`.github/dependabot.yml`**: Weekly Monday updates for `cargo` (`chore(deps)`) and `github-actions` (`chore(ci)`), `open-pull-requests-limit: 5`, with grouped `minor`/`patch` PRs.
 
 ## What changes go where
 
@@ -81,4 +90,4 @@ cargo build --release --locked --workspace
 | Diagnostics & probe report formatting | `crates/omenmon-core/src/diag.rs`, `crates/omenmon-cli/src/commands/{diag,probe}.rs` |
 | Embedded user manual (`omenmon man` + GUI `F1`) | `docs/MANUAL.md` (parsed by `crates/omenmon-core/src/manual.rs`) |
 | E2E & adversarial tests | `crates/omenmon-e2e/tests/tier{1_features,2_boundaries,3_pairwise,4_scenarios,5_adversarial}.rs` |
-| CI & Release workflows | `.github/workflows/{ci,release}.yml` — see `docs/RELEASING.md` |
+| CI, Release & Dependabot automation | `.github/workflows/{ci,release}.yml`, `.github/dependabot.yml` — see `docs/RELEASING.md` |
