@@ -1,12 +1,12 @@
 use crate::args::CalArgs;
 use crate::commands::CliContext;
 use crate::error::{CliError, CliResult};
-use omenmon_core::hw::autocal::{AutoCalStore, AUTOCAL_FILENAME};
+use omenmon_core::hw::autocal::{AUTOCAL_FILENAME, AutoCalStore};
 use omenmon_core::hw::ec_diff_scanner::{
-    format_markdown_report, persist_to_autocal, EcDiffScanner, PersistOutcome, SweepConfig,
+    EcDiffScanner, PersistOutcome, SweepConfig, format_markdown_report, persist_to_autocal,
 };
 use omenmon_core::hw::fan_curve::LEVEL_MAX_DEFAULT;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -47,8 +47,8 @@ pub fn execute_cal_command(ctx: &mut CliContext, args: &CalArgs) -> CliResult<Va
         }
     }
 
-    let scanner = EcDiffScanner::new(ec, bios, ctx.clock.clone(), &platform.preset)
-        .with_config(sweep_cfg);
+    let scanner =
+        EcDiffScanner::new(ec, bios, ctx.clock.clone(), &platform.preset).with_config(sweep_cfg);
 
     // Wire Ctrl+C console handler -> AtomicBool cancel token so mid-sweep interrupts
     // cleanly run EcDiffScanner's RAII FanStateGuard teardown and restore fan state.
@@ -237,7 +237,10 @@ mod tests {
         assert_eq!(val["max_step_skipped_for_freeze"], true);
         assert_eq!(val["persist_status"], "saved");
         assert!(save_path.exists());
-        assert!(out.as_string().contains("# OmenMon Auto-Calibration Report"));
+        assert!(
+            out.as_string()
+                .contains("# OmenMon Auto-Calibration Report")
+        );
     }
 
     #[test]

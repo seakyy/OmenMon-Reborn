@@ -435,7 +435,10 @@ fn classify_legacy_verb(token: &str) -> Option<(&'static str, Option<String>)> {
 }
 
 fn is_legacy_standalone_alias(verb: &str) -> bool {
-    matches!(verb, "fanmode" | "fanmax" | "fanoff" | "fanlevel" | "gpupower")
+    matches!(
+        verb,
+        "fanmode" | "fanmax" | "fanoff" | "fanlevel" | "gpupower"
+    )
 }
 
 fn is_help_token(token: &str) -> bool {
@@ -500,7 +503,10 @@ fn normalize_subcommand_flag(verb: &str, token: &str) -> Option<String> {
 }
 
 fn make_clap_usage_error(msg: impl Into<String>) -> clap::Error {
-    clap::Error::raw(clap::error::ErrorKind::InvalidValue, format!("{}\n", msg.into()))
+    clap::Error::raw(
+        clap::error::ErrorKind::InvalidValue,
+        format!("{}\n", msg.into()),
+    )
 }
 
 fn parse_standalone_alias(
@@ -841,11 +847,17 @@ mod tests {
             "max",
         ]);
         assert_eq!(inv.commands.len(), 5);
-        assert!(matches!(&inv.commands[0], Commands::Bios(b) if b.fanmode.as_deref() == Some("Performance")));
+        assert!(
+            matches!(&inv.commands[0], Commands::Bios(b) if b.fanmode.as_deref() == Some("Performance"))
+        );
         assert!(matches!(&inv.commands[1], Commands::Bios(b) if b.fanmax == Some(true)));
         assert!(matches!(&inv.commands[2], Commands::Fan(f) if f.off == Some(false)));
-        assert!(matches!(&inv.commands[3], Commands::Fan(f) if f.level.as_deref() == Some("35,40")));
-        assert!(matches!(&inv.commands[4], Commands::Bios(b) if b.gpupower.as_deref() == Some("max")));
+        assert!(
+            matches!(&inv.commands[3], Commands::Fan(f) if f.level.as_deref() == Some("35,40"))
+        );
+        assert!(
+            matches!(&inv.commands[4], Commands::Bios(b) if b.gpupower.as_deref() == Some("max"))
+        );
     }
 
     #[test]
@@ -869,7 +881,9 @@ mod tests {
             &["omenmon", "fan", "--max", "notabool"][..],
         ] {
             match parse_invocation(bad.iter().copied()) {
-                ParseOutcome::ClapExit(e) => assert_ne!(e.exit_code(), 0, "Expected non-zero for {:?}", bad),
+                ParseOutcome::ClapExit(e) => {
+                    assert_ne!(e.exit_code(), 0, "Expected non-zero for {:?}", bad)
+                }
                 ParseOutcome::Run(inv) => panic!("Expected error for {:?}, got {:?}", bad, inv),
             }
         }
@@ -878,9 +892,9 @@ mod tests {
     #[test]
     fn test_parse_subcommand_help_legacy_dash() {
         for arg in [
-            "bios", "-bios", "ec", "-ec", "fan", "-fan", "probe", "-probe", "diag", "-diag",
-            "gui", "-gui", "prog", "-prog", "task", "-task", "run", "-run", "cal", "-cal",
-            "batcare", "-batcare",
+            "bios", "-bios", "ec", "-ec", "fan", "-fan", "probe", "-probe", "diag", "-diag", "gui",
+            "-gui", "prog", "-prog", "task", "-task", "run", "-run", "cal", "-cal", "batcare",
+            "-batcare",
         ] {
             match parse_invocation(["omenmon", arg, "--help"]) {
                 ParseOutcome::ClapExit(e) => {
@@ -925,7 +939,9 @@ mod tests {
 
     #[test]
     fn test_parse_legacy_help_and_usage_tokens() {
-        for tok in ["-?", "-h", "-H", "-Help", "-help", "-Usage", "-usage", "--usage"] {
+        for tok in [
+            "-?", "-h", "-H", "-Help", "-help", "-Usage", "-usage", "--usage",
+        ] {
             match parse_invocation(["omenmon", tok]) {
                 ParseOutcome::ClapExit(e) => {
                     assert_eq!(e.exit_code(), 0, "Expected exit 0 help for '{}'", tok);
@@ -944,7 +960,9 @@ mod tests {
                 ParseOutcome::ClapExit(e) => {
                     assert_eq!(e.exit_code(), 0, "Expected exit 0 help for {:?}", pair);
                 }
-                ParseOutcome::Run(inv) => panic!("Expected help exit for {:?}, got {:?}", pair, inv),
+                ParseOutcome::Run(inv) => {
+                    panic!("Expected help exit for {:?}, got {:?}", pair, inv)
+                }
             }
         }
     }
@@ -1045,7 +1063,11 @@ mod tests {
             ParseOutcome::ClapExit(e) => {
                 assert_eq!(e.exit_code(), 0);
                 let rendered = e.to_string();
-                assert!(rendered.contains("omenmon man <command>"), "help={}", rendered);
+                assert!(
+                    rendered.contains("omenmon man <command>"),
+                    "help={}",
+                    rendered
+                );
             }
             ParseOutcome::Run(_) => panic!("Expected --help exit"),
         }

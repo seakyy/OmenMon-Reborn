@@ -1,10 +1,10 @@
 use crate::error::{EcError, EcResult, Result};
-use crate::hw::ec_mutex::{is_ec_lock_quiet, EcMutex, EcMutexGuard};
+use crate::hw::ec_mutex::{EcMutex, EcMutexGuard, is_ec_lock_quiet};
 use crate::hw::ec_trace::{EcTrace, EcTraceEntry};
 use crate::hw::pawnio::PawnIoDriver;
 use crate::hw::traits::EcIo;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 #[repr(u32)]
@@ -322,9 +322,7 @@ impl EmbeddedController {
             }
         }
 
-        if !seen_ok
-            && let Some(err) = last_err
-        {
+        if !seen_ok && let Some(err) = last_err {
             return Err(err);
         }
 
@@ -640,7 +638,9 @@ mod tests {
         let port = MockEcPortIo::with_read_sequence(vec![0x01, 0x02, 0x03, 0x04, 0x05, 0x06]);
         let ec = EmbeddedController::with_backends(
             Box::new(port),
-            Box::new(MockLock { fail_timeout: false }),
+            Box::new(MockLock {
+                fail_timeout: false,
+            }),
         );
         let res = ec.read_word(0xB0);
         assert!(matches!(res, Err(EcError::TornRead(0xB0))));
@@ -652,7 +652,9 @@ mod tests {
         let port = MockEcPortIo::with_read_sequence(vec![0x00, 0x01, 0x34, 0x12, 0x34, 0x12]);
         let ec = EmbeddedController::with_backends(
             Box::new(port),
-            Box::new(MockLock { fail_timeout: false }),
+            Box::new(MockLock {
+                fail_timeout: false,
+            }),
         );
         let val = ec.read_word(0xB0).unwrap();
         assert_eq!(val, 0x1234);
@@ -666,7 +668,9 @@ mod tests {
         let port = MockEcPortIo::new(init);
         let ec = EmbeddedController::with_backends(
             Box::new(port),
-            Box::new(MockLock { fail_timeout: false }),
+            Box::new(MockLock {
+                fail_timeout: false,
+            }),
         );
 
         assert_eq!(ec.read_byte(0x57).unwrap(), 52);
@@ -739,7 +743,9 @@ mod tests {
     fn test_ec_io_trait_object_and_wait_read_fail_counter() {
         let ec = EmbeddedController::with_backends(
             Box::new(ObNeverReadyPort),
-            Box::new(MockLock { fail_timeout: false }),
+            Box::new(MockLock {
+                fail_timeout: false,
+            }),
         );
         // Use smaller wait limits? Default wait_limit=30 takes ~15ms per retry (3*15ms = 45ms) - fast!
         let err = ec.read_byte(0x57);
@@ -747,10 +753,13 @@ mod tests {
         // WaitRead failed 3 times (retry_limit = 3), counter > 0
         assert_eq!(ec.wait_read_fail_count(), 3);
 
-        let ec_dyn: std::sync::Arc<dyn EcIo> = std::sync::Arc::new(EmbeddedController::with_backends(
-            Box::new(MockEcPortIo::new([0x42; 256])),
-            Box::new(MockLock { fail_timeout: false }),
-        ));
+        let ec_dyn: std::sync::Arc<dyn EcIo> =
+            std::sync::Arc::new(EmbeddedController::with_backends(
+                Box::new(MockEcPortIo::new([0x42; 256])),
+                Box::new(MockLock {
+                    fail_timeout: false,
+                }),
+            ));
         assert_eq!(ec_dyn.read_byte(0x10).unwrap(), 0x42);
         ec_dyn.notify_resume(10);
         assert!(ec_dyn.is_in_resume_grace());
@@ -764,7 +773,10 @@ mod tests {
     impl EcPortIo for FailingPortIo {
         fn read_io_port(&self, port: u32) -> EcResult<u8> {
             if self.fail_reads {
-                return Err(EcError::ExecuteFailed(format!("read_io_port(0x{:X}) failed", port)));
+                return Err(EcError::ExecuteFailed(format!(
+                    "read_io_port(0x{:X}) failed",
+                    port
+                )));
             }
             if port == EcPort::Command as u32 {
                 return Ok(EcStatus::OutFull as u8);
@@ -827,7 +839,9 @@ mod tests {
                 fail_reads: true,
                 fail_writes: true,
             }),
-            Box::new(MockLock { fail_timeout: false }),
+            Box::new(MockLock {
+                fail_timeout: false,
+            }),
         );
         assert!(matches!(
             ec_read_fail.write_byte(0x2E, 0x55),
@@ -853,7 +867,9 @@ mod tests {
                 fail_reads: false,
                 fail_writes: true,
             }),
-            Box::new(MockLock { fail_timeout: false }),
+            Box::new(MockLock {
+                fail_timeout: false,
+            }),
         );
         assert!(matches!(
             ec_write_fail.write_byte(0x2E, 0x55),
@@ -921,7 +937,9 @@ mod tests {
         // All attempts time out -> WaitTimeout (NOT TornRead)
         let ec_timeout = EmbeddedController::with_backends(
             Box::new(ObNeverReadyPort),
-            Box::new(MockLock { fail_timeout: false }),
+            Box::new(MockLock {
+                fail_timeout: false,
+            }),
         );
         assert!(matches!(
             ec_timeout.read_word(0xB0),
@@ -964,7 +982,9 @@ mod tests {
                 reads_seen: std::sync::atomic::AtomicUsize::new(0),
                 cmd_writes: std::sync::atomic::AtomicUsize::new(0),
             }),
-            Box::new(MockLock { fail_timeout: false }),
+            Box::new(MockLock {
+                fail_timeout: false,
+            }),
         );
         ec_gap.wait_limit = 2;
         ec_gap.wait_spin_count = 1;
@@ -980,13 +1000,20 @@ mod tests {
                 fail_reads: true,
                 fail_writes: true,
             }),
-            Box::new(MockLock { fail_timeout: false }),
+            Box::new(MockLock {
+                fail_timeout: false,
+            }),
         );
-        assert!(matches!(ec_exec_fail.dump(), Err(EcError::ExecuteFailed(_))));
+        assert!(matches!(
+            ec_exec_fail.dump(),
+            Err(EcError::ExecuteFailed(_))
+        ));
 
         let mut ec_timeout = EmbeddedController::with_backends(
             Box::new(ObNeverReadyPort),
-            Box::new(MockLock { fail_timeout: false }),
+            Box::new(MockLock {
+                fail_timeout: false,
+            }),
         );
         ec_timeout.wait_limit = 2;
         ec_timeout.wait_spin_count = 1;
@@ -998,7 +1025,9 @@ mod tests {
     fn test_notify_resume_u64_max_does_not_panic_and_keeps_grace_active() {
         let ec = EmbeddedController::with_backends(
             Box::new(MockEcPortIo::new([0u8; 256])),
-            Box::new(MockLock { fail_timeout: false }),
+            Box::new(MockLock {
+                fail_timeout: false,
+            }),
         );
         ec.notify_resume(u64::MAX);
         assert!(ec.is_in_resume_grace());
@@ -1029,7 +1058,9 @@ mod tests {
 
         let ec_retry = EmbeddedController::with_backends_and_timing(
             Box::new(ObNeverReadyPort),
-            Box::new(MockLock { fail_timeout: false }),
+            Box::new(MockLock {
+                fail_timeout: false,
+            }),
             timing,
         );
         assert_eq!(ec_retry.timing_config(), timing);
@@ -1116,7 +1147,9 @@ mod tests {
         };
         let ec = EmbeddedController::with_backends_and_timing(
             Box::new(MockEcPortIo::new(init)),
-            Box::new(MockLock { fail_timeout: false }),
+            Box::new(MockLock {
+                fail_timeout: false,
+            }),
             timing,
         );
         assert_eq!(ec.read_word(0xB0).unwrap(), 0x1234);
@@ -1132,7 +1165,9 @@ mod tests {
         };
         let ec_obf = EmbeddedController::with_backends_and_timing(
             Box::new(ObNeverReadyPort),
-            Box::new(MockLock { fail_timeout: false }),
+            Box::new(MockLock {
+                fail_timeout: false,
+            }),
             timing_overflow,
         );
         assert!(matches!(
@@ -1171,7 +1206,11 @@ mod tests {
 
         // Slice length mismatch returns InvalidRegister without acquiring any lock
         let mut bad = [0u8; 2];
-        assert!(trait_obj.read_registers(&[0x57, 0xB7, 0x58], &mut bad).is_err());
+        assert!(
+            trait_obj
+                .read_registers(&[0x57, 0xB7, 0x58], &mut bad)
+                .is_err()
+        );
         assert_eq!(locks.load(Ordering::SeqCst), 0);
 
         // 6-register batch acquires Global\Access_EC mutex exactly ONCE and does not flood trace

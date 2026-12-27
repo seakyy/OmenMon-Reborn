@@ -4,7 +4,8 @@ mod ctrlc;
 mod error;
 mod format;
 
-use crate::args::{parse_invocation, Commands, FanArgs, ParseOutcome, ParsedInvocation};
+use crate::args::{Commands, FanArgs, ParseOutcome, ParsedInvocation, parse_invocation};
+use crate::commands::CliContext;
 use crate::commands::batcare::execute_batcare_command;
 use crate::commands::bios::execute_bios_command;
 use crate::commands::cal::execute_cal_command;
@@ -18,7 +19,6 @@ use crate::commands::probe::execute_probe_command;
 use crate::commands::prog::execute_prog_command;
 use crate::commands::run::execute_run_command;
 use crate::commands::task::execute_task_command;
-use crate::commands::CliContext;
 use crate::error::{CliResult, EXIT_OK};
 use serde_json::Value;
 use std::io::Write;
@@ -132,15 +132,12 @@ mod tests {
 
         let out = SharedBuffer::new();
         let err = SharedBuffer::new();
-        let mut ctx = CliContext::mock(
-            MockTaskBackend::new(),
-            Box::new(out.clone()),
-            Box::new(err),
-        )
-        .with_bios(Some(bios.clone()))
-        .with_ec(Some(ec))
-        .with_wmi(Some(wmi))
-        .with_clock(InstantClock::new());
+        let mut ctx =
+            CliContext::mock(MockTaskBackend::new(), Box::new(out.clone()), Box::new(err))
+                .with_bios(Some(bios.clone()))
+                .with_ec(Some(ec))
+                .with_wmi(Some(wmi))
+                .with_clock(InstantClock::new());
 
         let inv = match parse_invocation([
             "omenmon",
@@ -194,8 +191,8 @@ mod tests {
         use omenmon_core::error::EcResult;
         use omenmon_core::hw::ec_trace::EcTraceEntry;
         use omenmon_core::hw::traits::EcIo;
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
         // 1. `omenmon man fan --json` works cleanly without any hardware
         let out_man = SharedBuffer::new();

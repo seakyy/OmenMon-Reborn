@@ -8,7 +8,10 @@ fn main() {
 
     slint_build::compile("ui/main.slint").expect("Failed to compile Slint UI");
 
-    if std::env::var("TARGET").unwrap_or_default().contains("windows") {
+    if std::env::var("TARGET")
+        .unwrap_or_default()
+        .contains("windows")
+    {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("../../Resources/Icon.ico");
         res.set("CompanyName", "OmenMon Contributors");

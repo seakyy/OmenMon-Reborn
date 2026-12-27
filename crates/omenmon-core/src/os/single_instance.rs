@@ -1,17 +1,17 @@
 use crate::error::{OmenError, Result};
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
-use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, SetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
-    ERROR_SUCCESS, HANDLE,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, HANDLE,
+    SetLastError,
 };
-use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
+use windows::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_CREATED_NEW_KEY,
-    REG_CREATE_KEY_DISPOSITION, REG_OPTION_NON_VOLATILE, REG_OPTION_VOLATILE,
+    HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_CREATE_KEY_DISPOSITION, REG_CREATED_NEW_KEY,
+    REG_OPTION_NON_VOLATILE, REG_OPTION_VOLATILE, RegCloseKey, RegCreateKeyExW,
 };
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId, ReleaseMutex};
+use windows::core::PCWSTR;
 
 /// Named Win32 mutex matching C# `Config.LockPathGui`.
 pub const LOCK_NAME_GUI: &str = r"Global\OmenMonGui";
@@ -375,8 +375,8 @@ mod tests {
         assert_eq!(first.name(), name);
 
         // Second attempt while first is held must observe ERROR_ALREADY_EXISTS -> Ok(None)
-        let second = SingleInstanceLock::try_acquire(&name)
-            .expect("second acquire should not return Err");
+        let second =
+            SingleInstanceLock::try_acquire(&name).expect("second acquire should not return Err");
         assert!(
             second.is_none(),
             "second instance must detect existing mutex via ERROR_ALREADY_EXISTS"

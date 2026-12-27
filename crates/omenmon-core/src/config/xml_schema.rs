@@ -1,7 +1,6 @@
 use crate::config::{
-    default_temperature_sensors, AppConfig, CustomPresetConfig, FanProgramConfig,
-    FanProgramLevelConfig, KeyCustomActionConfig, SensorSource, TemperatureSensorConfig,
-    TEMPERATURE_SENSOR_MAX,
+    AppConfig, CustomPresetConfig, FanProgramConfig, FanProgramLevelConfig, KeyCustomActionConfig,
+    SensorSource, TEMPERATURE_SENSOR_MAX, TemperatureSensorConfig, default_temperature_sensors,
 };
 use crate::error::{ConfigError, Result};
 use crate::hw::bios_types::{FanMode, GpuPowerLevel};
@@ -160,7 +159,9 @@ impl ModelBuilder {
 
     fn build(self) -> Result<PlatformPreset> {
         if self.product_id.trim().is_empty() {
-            return Err(ConfigError::Parse("Model <Model> missing non-empty ProductId".into()).into());
+            return Err(
+                ConfigError::Parse("Model <Model> missing non-empty ProductId".into()).into(),
+            );
         }
         if self.display_name.trim().is_empty() {
             return Err(ConfigError::Parse(format!(
@@ -344,14 +345,14 @@ pub fn parse_omenmon_xml(xml: &str) -> Result<AppConfig> {
                     (ParseContext::Models, "Model") => {
                         let product_id = read_attr(&e, "ProductId")?.unwrap_or_default();
                         let display_name = read_attr(&e, "DisplayName")?.unwrap_or_default();
-                        let rpm_encoding = read_attr(&e, "RpmEncoding")?
-                            .and_then(|s| RpmEncoding::parse_str(&s));
-                        let max_fan_level_safe = read_attr(&e, "MaxFanLevelSafe")?
-                            .and_then(|s| parse_u8_conv(&s));
-                        let single_fan = read_attr(&e, "SingleFan")?
-                            .and_then(|s| parse_bool_conv(&s));
-                        let temp_policy = read_attr(&e, "TempPolicy")?
-                            .and_then(|s| TempPolicy::parse_str(&s));
+                        let rpm_encoding =
+                            read_attr(&e, "RpmEncoding")?.and_then(|s| RpmEncoding::parse_str(&s));
+                        let max_fan_level_safe =
+                            read_attr(&e, "MaxFanLevelSafe")?.and_then(|s| parse_u8_conv(&s));
+                        let single_fan =
+                            read_attr(&e, "SingleFan")?.and_then(|s| parse_bool_conv(&s));
+                        let temp_policy =
+                            read_attr(&e, "TempPolicy")?.and_then(|s| TempPolicy::parse_str(&s));
                         let capabilities = read_attr(&e, "Capabilities")?
                             .map(|s| {
                                 s.split(',')
@@ -543,11 +544,7 @@ pub fn parse_omenmon_xml(xml: &str) -> Result<AppConfig> {
     if !saw_omenmon {
         return Err(ConfigError::Parse("Missing <OmenMon> root element".into()).into());
     }
-    if cur_model.is_some()
-        || cur_program.is_some()
-        || cur_level.is_some()
-        || cur_sensor.is_some()
-    {
+    if cur_model.is_some() || cur_program.is_some() || cur_level.is_some() || cur_sensor.is_some() {
         return Err(ConfigError::Parse("Unexpected EOF: incomplete XML element".into()).into());
     }
 
@@ -572,7 +569,8 @@ pub fn parse_omenmon_xml(xml: &str) -> Result<AppConfig> {
     // Backward compatibility: existing OmenMon.xml files specifying only legacy
     // <UpdateMonitorInterval> (seconds) without <UpdateMonitorIntervalMs> derive ms from seconds.
     if !saw_update_monitor_interval_ms && saw_update_monitor_interval {
-        cfg.update_monitor_interval_ms = u32::from(cfg.update_monitor_interval).saturating_mul(1000);
+        cfg.update_monitor_interval_ms =
+            u32::from(cfg.update_monitor_interval).saturating_mul(1000);
     }
 
     cfg.sanitize_bounds();
@@ -580,7 +578,10 @@ pub fn parse_omenmon_xml(xml: &str) -> Result<AppConfig> {
 }
 
 fn parse_sensor_attrs(tag: &BytesStart<'_>) -> Result<Option<TemperatureSensorConfig>> {
-    let name = read_attr(tag, "Name")?.unwrap_or_default().trim().to_string();
+    let name = read_attr(tag, "Name")?
+        .unwrap_or_default()
+        .trim()
+        .to_string();
     let source_str = read_attr(tag, "Source")?.unwrap_or_default();
     let use_attr = read_attr(tag, "Use")?.and_then(|s| parse_bool_conv(&s));
 
@@ -1072,8 +1073,7 @@ pub fn parse_models_quick_xml(xml: &str) -> Result<HashMap<String, PlatformPrese
                         read_attr(&e, "RpmEncoding")?.and_then(|s| RpmEncoding::parse_str(&s));
                     let max_fan_level_safe =
                         read_attr(&e, "MaxFanLevelSafe")?.and_then(|s| parse_u8_conv(&s));
-                    let single_fan =
-                        read_attr(&e, "SingleFan")?.and_then(|s| parse_bool_conv(&s));
+                    let single_fan = read_attr(&e, "SingleFan")?.and_then(|s| parse_bool_conv(&s));
                     let temp_policy =
                         read_attr(&e, "TempPolicy")?.and_then(|s| TempPolicy::parse_str(&s));
                     let capabilities = read_attr(&e, "Capabilities")?
@@ -1191,7 +1191,11 @@ pub fn serialize_omenmon_xml(cfg: &AppConfig) -> Result<String> {
     )?;
 
     write_bool_elem(&mut writer, "AcFlickerGuard", cfg.ac_flicker_guard)?;
-    write_text_elem(&mut writer, "AcFlickerHoldMs", &cfg.ac_flicker_hold_ms.to_string())?;
+    write_text_elem(
+        &mut writer,
+        "AcFlickerHoldMs",
+        &cfg.ac_flicker_hold_ms.to_string(),
+    )?;
     write_text_elem(
         &mut writer,
         "AcFlickerConfirmSamples",
@@ -1207,7 +1211,11 @@ pub fn serialize_omenmon_xml(cfg: &AppConfig) -> Result<String> {
         "AcFlickerMaxDeferralMs",
         &cfg.ac_flicker_max_deferral_ms.to_string(),
     )?;
-    write_bool_elem(&mut writer, "AcFlickerPassivePoll", cfg.ac_flicker_passive_poll)?;
+    write_bool_elem(
+        &mut writer,
+        "AcFlickerPassivePoll",
+        cfg.ac_flicker_passive_poll,
+    )?;
 
     write_bool_elem(&mut writer, "BatteryGlitchGuard", cfg.battery_glitch_guard)?;
     write_text_elem(
@@ -1241,14 +1249,22 @@ pub fn serialize_omenmon_xml(cfg: &AppConfig) -> Result<String> {
         cfg.battery_glitch_guard_hold_always,
     )?;
 
-    write_bool_elem(&mut writer, "DisplayOffKeepAwake", cfg.display_off_keep_awake)?;
+    write_bool_elem(
+        &mut writer,
+        "DisplayOffKeepAwake",
+        cfg.display_off_keep_awake,
+    )?;
     write_bool_elem(&mut writer, "FanDataPipeServer", cfg.fan_data_pipe_server)?;
     write_bool_elem(
         &mut writer,
         "TemperatureUseFahrenheit",
         cfg.temperature_use_fahrenheit,
     )?;
-    write_bool_elem(&mut writer, "ThermalPanicEnabled", cfg.thermal_panic_enabled)?;
+    write_bool_elem(
+        &mut writer,
+        "ThermalPanicEnabled",
+        cfg.thermal_panic_enabled,
+    )?;
     write_text_elem(
         &mut writer,
         "ThermalPanicTemperature",
@@ -1280,12 +1296,28 @@ pub fn serialize_omenmon_xml(cfg: &AppConfig) -> Result<String> {
         .map_err(xml_io_err)?;
 
     write_text_elem(&mut writer, "EcFailLimit", &cfg.ec_fail_limit.to_string())?;
-    write_text_elem(&mut writer, "EcMonInterval", &cfg.ec_mon_interval.to_string())?;
-    write_text_elem(&mut writer, "EcMutexTimeout", &cfg.ec_mutex_timeout.to_string())?;
+    write_text_elem(
+        &mut writer,
+        "EcMonInterval",
+        &cfg.ec_mon_interval.to_string(),
+    )?;
+    write_text_elem(
+        &mut writer,
+        "EcMutexTimeout",
+        &cfg.ec_mutex_timeout.to_string(),
+    )?;
     write_text_elem(&mut writer, "EcRetryLimit", &cfg.ec_retry_limit.to_string())?;
     write_text_elem(&mut writer, "EcWaitLimit", &cfg.ec_wait_limit.to_string())?;
-    write_text_elem(&mut writer, "EcWaitSpinCount", &cfg.ec_wait_spin_count.to_string())?;
-    write_text_elem(&mut writer, "EcWaitYieldCount", &cfg.ec_wait_yield_count.to_string())?;
+    write_text_elem(
+        &mut writer,
+        "EcWaitSpinCount",
+        &cfg.ec_wait_spin_count.to_string(),
+    )?;
+    write_text_elem(
+        &mut writer,
+        "EcWaitYieldCount",
+        &cfg.ec_wait_yield_count.to_string(),
+    )?;
 
     write_bool_elem(
         &mut writer,
@@ -1307,7 +1339,11 @@ pub fn serialize_omenmon_xml(cfg: &AppConfig) -> Result<String> {
     write_bool_elem(&mut writer, "FanLevelNeedManual", cfg.fan_level_need_manual)?;
     write_bool_elem(&mut writer, "FanLevelUseEc", cfg.fan_level_use_ec)?;
     write_text_elem(&mut writer, "FanProgramDefault", &cfg.fan_program_default)?;
-    write_text_elem(&mut writer, "FanProgramDefaultAlt", &cfg.fan_program_default_alt)?;
+    write_text_elem(
+        &mut writer,
+        "FanProgramDefaultAlt",
+        &cfg.fan_program_default_alt,
+    )?;
     write_bool_elem(
         &mut writer,
         "FanProgramModeCheckFirst",
@@ -1352,7 +1388,11 @@ pub fn serialize_omenmon_xml(cfg: &AppConfig) -> Result<String> {
         "GuiSysInfoFontSize",
         &cfg.gui_sys_info_font_size.to_string(),
     )?;
-    write_text_elem(&mut writer, "GuiTipDuration", &cfg.gui_tip_duration.to_string())?;
+    write_text_elem(
+        &mut writer,
+        "GuiTipDuration",
+        &cfg.gui_tip_duration.to_string(),
+    )?;
 
     // <KeyCustomAction>
     writer
@@ -1366,13 +1406,21 @@ pub fn serialize_omenmon_xml(cfg: &AppConfig) -> Result<String> {
         .write_event(Event::End(BytesEnd::new("KeyCustomAction")))
         .map_err(xml_io_err)?;
 
-    write_bool_elem(&mut writer, "KeyToggleColorPreset", cfg.key_toggle_color_preset)?;
+    write_bool_elem(
+        &mut writer,
+        "KeyToggleColorPreset",
+        cfg.key_toggle_color_preset,
+    )?;
     write_bool_elem(
         &mut writer,
         "KeyToggleColorPresetSilent",
         cfg.key_toggle_color_preset_silent,
     )?;
-    write_bool_elem(&mut writer, "KeyToggleFanProgram", cfg.key_toggle_fan_program)?;
+    write_bool_elem(
+        &mut writer,
+        "KeyToggleFanProgram",
+        cfg.key_toggle_fan_program,
+    )?;
     write_bool_elem(
         &mut writer,
         "KeyToggleFanProgramCycleAll",
@@ -1457,8 +1505,16 @@ pub fn serialize_omenmon_xml(cfg: &AppConfig) -> Result<String> {
         }
         writer.write_event(Event::Start(el)).map_err(xml_io_err)?;
 
-        write_text_elem(&mut writer, "FanLevelReg0", &model.fan_level_reg0.to_string())?;
-        write_text_elem(&mut writer, "FanLevelReg1", &model.fan_level_reg1.to_string())?;
+        write_text_elem(
+            &mut writer,
+            "FanLevelReg0",
+            &model.fan_level_reg0.to_string(),
+        )?;
+        write_text_elem(
+            &mut writer,
+            "FanLevelReg1",
+            &model.fan_level_reg1.to_string(),
+        )?;
         write_text_elem(
             &mut writer,
             "FanRateReadReg0",
@@ -1479,14 +1535,30 @@ pub fn serialize_omenmon_xml(cfg: &AppConfig) -> Result<String> {
             "FanRateWriteReg1",
             &model.fan_rate_write_reg1.to_string(),
         )?;
-        write_text_elem(&mut writer, "FanSpeedReg0", &model.fan_speed_reg0.to_string())?;
-        write_text_elem(&mut writer, "FanSpeedReg1", &model.fan_speed_reg1.to_string())?;
-        write_text_elem(&mut writer, "CountdownReg", &model.countdown_reg.to_string())?;
+        write_text_elem(
+            &mut writer,
+            "FanSpeedReg0",
+            &model.fan_speed_reg0.to_string(),
+        )?;
+        write_text_elem(
+            &mut writer,
+            "FanSpeedReg1",
+            &model.fan_speed_reg1.to_string(),
+        )?;
+        write_text_elem(
+            &mut writer,
+            "CountdownReg",
+            &model.countdown_reg.to_string(),
+        )?;
         write_text_elem(&mut writer, "ManualReg", &model.manual_reg.to_string())?;
         write_text_elem(&mut writer, "ModeReg", &model.mode_reg.to_string())?;
         write_text_elem(&mut writer, "SwitchReg", &model.switch_reg.to_string())?;
         if model.manual_value_on != 0x06 || model.manual_value_off != 0x00 {
-            write_text_elem(&mut writer, "ManualValueOn", &model.manual_value_on.to_string())?;
+            write_text_elem(
+                &mut writer,
+                "ManualValueOn",
+                &model.manual_value_on.to_string(),
+            )?;
             write_text_elem(
                 &mut writer,
                 "ManualValueOff",
@@ -1537,7 +1609,11 @@ pub fn serialize_omenmon_xml(cfg: &AppConfig) -> Result<String> {
     writer
         .write_event(Event::Start(BytesStart::new("CustomPreset")))
         .map_err(xml_io_err)?;
-    write_text_elem(&mut writer, "Mode", &format!("{:?}", cfg.custom_preset.mode))?;
+    write_text_elem(
+        &mut writer,
+        "Mode",
+        &format!("{:?}", cfg.custom_preset.mode),
+    )?;
     write_text_elem(
         &mut writer,
         "GpuPower",
@@ -1653,7 +1729,8 @@ pub fn parse_fan_profile_xml(xml: &str) -> Result<FanProgramConfig> {
                             .and_then(|s| parse_u8_conv(&s))
                             .ok_or_else(|| {
                                 ConfigError::Parse(
-                                    "Fan profile <Level> missing valid Temperature attribute".into(),
+                                    "Fan profile <Level> missing valid Temperature attribute"
+                                        .into(),
                                 )
                             })?;
                         cur_level = Some(FanProgramLevelConfig {

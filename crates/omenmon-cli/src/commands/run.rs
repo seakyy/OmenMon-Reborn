@@ -1,15 +1,15 @@
 use crate::args::{GuiArgs, RunArgs};
 use crate::commands::bios::parse_color_table;
 use crate::commands::gui::{self, IpcSendStatus};
-use crate::commands::{prog, CliContext};
+use crate::commands::{CliContext, prog};
 use crate::error::{CliError, CliResult};
 use omenmon_core::config::{AppConfig, KeyCustomActionConfig};
 use omenmon_core::hw::bios_types::ColorTable;
 use omenmon_core::hw::traits::Clock;
-use omenmon_core::os::display::{reload_color_settings, DisplayController, Win32DisplayController};
-use omenmon_core::os::single_instance::{RebootOnceLock, LOCK_NAME_MUX};
-use omenmon_core::os::wmi_event::{read_nv_mux_state, NvMuxState};
-use serde_json::{json, Value};
+use omenmon_core::os::display::{DisplayController, Win32DisplayController, reload_color_settings};
+use omenmon_core::os::single_instance::{LOCK_NAME_MUX, RebootOnceLock};
+use omenmon_core::os::wmi_event::{NvMuxState, read_nv_mux_state};
+use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::io::Write;
 use std::os::windows::ffi::OsStringExt;
@@ -18,15 +18,15 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::System::Services::{
     CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
-    StartServiceW, SC_MANAGER_CONNECT, SERVICE_CONTROL_STOP, SERVICE_QUERY_STATUS, SERVICE_START,
-    SERVICE_STATUS, SERVICE_STOP, SERVICE_STOPPED,
+    SC_MANAGER_CONNECT, SERVICE_CONTROL_STOP, SERVICE_QUERY_STATUS, SERVICE_START, SERVICE_STATUS,
+    SERVICE_STOP, SERVICE_STOPPED, StartServiceW,
 };
 use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_USER};
+use windows::core::{PCWSTR, w};
 
 /// Win32 Explorer graceful shell restart message matching C# `Os.WM_SHELL_RESTART`.
 const WM_SHELL_RESTART: u32 = WM_USER + 0x01B4;
@@ -267,7 +267,10 @@ fn run_omen_key_action(ctx: &mut CliContext) -> CliResult<Value> {
             Ok(IpcSendStatus::AckOk)
         ) {
             if !ctx.json {
-                writeln!(ctx.out, "Delegated Omen Key color preset cycle to running GUI.")?;
+                writeln!(
+                    ctx.out,
+                    "Delegated Omen Key color preset cycle to running GUI."
+                )?;
             }
             return Ok(json!({
                 "task": "Key",
@@ -297,11 +300,10 @@ fn run_omen_key_action(ctx: &mut CliContext) -> CliResult<Value> {
             ));
         }
 
-        let current_idx = bios.get_color_table().ok().and_then(|cur| {
-            presets
-                .iter()
-                .position(|(_, tbl)| tbl.zones == cur.zones)
-        });
+        let current_idx = bios
+            .get_color_table()
+            .ok()
+            .and_then(|cur| presets.iter().position(|(_, tbl)| tbl.zones == cur.zones));
         let next_idx = match current_idx {
             Some(idx) => (idx + 1) % presets.len(),
             None => 0,
@@ -328,7 +330,10 @@ fn run_omen_key_action(ctx: &mut CliContext) -> CliResult<Value> {
             Ok(IpcSendStatus::AckOk)
         ) {
             if !ctx.json {
-                writeln!(ctx.out, "Delegated Omen Key fan program toggle to running GUI.")?;
+                writeln!(
+                    ctx.out,
+                    "Delegated Omen Key fan program toggle to running GUI."
+                )?;
             }
             return Ok(json!({
                 "task": "Key",
@@ -406,10 +411,7 @@ pub(crate) fn prepare_custom_key_action(
 }
 
 fn run_mux_refresh_action(ctx: &mut CliContext) -> CliResult<Value> {
-    let ops: Arc<dyn MuxOps> = ctx
-        .mux_ops
-        .clone()
-        .unwrap_or_else(|| Arc::new(Win32MuxOps));
+    let ops: Arc<dyn MuxOps> = ctx.mux_ops.clone().unwrap_or_else(|| Arc::new(Win32MuxOps));
 
     let mux_state = ops.read_mux_state();
     let applied_hz = mux_state.and_then(|s| ops.apply_refresh_rate(&ctx.config, s));
@@ -478,12 +480,12 @@ mod tests {
     use omenmon_core::hw::bios_types::RgbColor;
     use std::collections::BTreeMap;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use tempfile::TempDir;
     use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows::Win32::Storage::FileSystem::{
-        FlushFileBuffers, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES,
+        FILE_FLAGS_AND_ATTRIBUTES, FlushFileBuffers, ReadFile, WriteFile,
     };
     use windows::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_MESSAGE,
@@ -609,20 +611,54 @@ mod tests {
         .with_gui_pipe_name(r"\\.\pipe\OmenMon_Nonexistent_Test_Pipe_XYZ")
         .with_json(true);
 
-        let r1 = execute_run_command(&mut ctx, &RunArgs { task: "Key".into(), args: Vec::new() }).unwrap();
+        let r1 = execute_run_command(
+            &mut ctx,
+            &RunArgs {
+                task: "Key".into(),
+                args: Vec::new(),
+            },
+        )
+        .unwrap();
         assert_eq!(r1["action"], "color_preset");
         assert_eq!(r1["preset"], "Alpha");
-        assert_eq!(bios.color_table.lock().unwrap().zones[0], RgbColor::new(255, 0, 0));
+        assert_eq!(
+            bios.color_table.lock().unwrap().zones[0],
+            RgbColor::new(255, 0, 0)
+        );
 
-        let r2 = execute_run_command(&mut ctx, &RunArgs { task: "Key".into(), args: Vec::new() }).unwrap();
+        let r2 = execute_run_command(
+            &mut ctx,
+            &RunArgs {
+                task: "Key".into(),
+                args: Vec::new(),
+            },
+        )
+        .unwrap();
         assert_eq!(r2["preset"], "Beta");
-        assert_eq!(bios.color_table.lock().unwrap().zones[0], RgbColor::new(0, 255, 0));
+        assert_eq!(
+            bios.color_table.lock().unwrap().zones[0],
+            RgbColor::new(0, 255, 0)
+        );
 
-        let r3 = execute_run_command(&mut ctx, &RunArgs { task: "Key".into(), args: Vec::new() }).unwrap();
+        let r3 = execute_run_command(
+            &mut ctx,
+            &RunArgs {
+                task: "Key".into(),
+                args: Vec::new(),
+            },
+        )
+        .unwrap();
         assert_eq!(r3["preset"], "Gamma");
 
         // Wraps back around to Alpha
-        let r4 = execute_run_command(&mut ctx, &RunArgs { task: "Key".into(), args: Vec::new() }).unwrap();
+        let r4 = execute_run_command(
+            &mut ctx,
+            &RunArgs {
+                task: "Key".into(),
+                args: Vec::new(),
+            },
+        )
+        .unwrap();
         assert_eq!(r4["preset"], "Alpha");
 
         // When color toggle is disabled, KeyToggleFanProgram takes priority over KeyCustomAction
@@ -649,7 +685,14 @@ mod tests {
         .with_clock(InstantClock::new())
         .with_json(true);
 
-        let r_fan = execute_run_command(&mut ctx2, &RunArgs { task: "Key".into(), args: Vec::new() }).unwrap();
+        let r_fan = execute_run_command(
+            &mut ctx2,
+            &RunArgs {
+                task: "Key".into(),
+                args: Vec::new(),
+            },
+        )
+        .unwrap();
         assert_eq!(r_fan["program"], "Power");
     }
 
@@ -685,10 +728,11 @@ mod tests {
                 let mut read = 0u32;
                 let ok = unsafe { ReadFile(handle, Some(&mut buf), Some(&mut read), None).is_ok() };
                 if ok && read > 0 {
-                    rx_clone
-                        .lock()
-                        .unwrap()
-                        .push(String::from_utf8_lossy(&buf[..read as usize]).trim().to_string());
+                    rx_clone.lock().unwrap().push(
+                        String::from_utf8_lossy(&buf[..read as usize])
+                            .trim()
+                            .to_string(),
+                    );
                     let mut written = 0u32;
                     let _ = unsafe { WriteFile(handle, Some(b"OK\n"), Some(&mut written), None) };
                     let _ = unsafe { FlushFileBuffers(handle) };
@@ -713,10 +757,24 @@ mod tests {
         .with_gui_pipe_name(&pipe_name)
         .with_json(true);
 
-        let v_gui = execute_run_command(&mut ctx, &RunArgs { task: "Gui".into(), args: Vec::new() }).unwrap();
+        let v_gui = execute_run_command(
+            &mut ctx,
+            &RunArgs {
+                task: "Gui".into(),
+                args: Vec::new(),
+            },
+        )
+        .unwrap();
         assert_eq!(v_gui["command"], "minimize");
 
-        let v_key = execute_run_command(&mut ctx, &RunArgs { task: "Key".into(), args: Vec::new() }).unwrap();
+        let v_key = execute_run_command(
+            &mut ctx,
+            &RunArgs {
+                task: "Key".into(),
+                args: Vec::new(),
+            },
+        )
+        .unwrap();
         assert_eq!(v_key["delegated_to_gui"], true);
 
         server.join().unwrap();
@@ -746,7 +804,14 @@ mod tests {
         .with_json(true);
 
         // First run in Discrete executes color reload + Explorer close & relaunch + NVDisplay restart
-        let first = execute_run_command(&mut ctx, &RunArgs { task: "Mux".into(), args: Vec::new() }).unwrap();
+        let first = execute_run_command(
+            &mut ctx,
+            &RunArgs {
+                task: "Mux".into(),
+                args: Vec::new(),
+            },
+        )
+        .unwrap();
         assert_eq!(first["first_run_this_boot"], true);
         assert_eq!(first["color_reloaded"], true);
         assert_eq!(first["shell_restarted"], true);
@@ -758,7 +823,14 @@ mod tests {
         assert_eq!(ops.service_calls.load(Ordering::SeqCst), 1);
 
         // Second run in the same boot skips the once-per-boot fix
-        let second = execute_run_command(&mut ctx, &RunArgs { task: "Mux".into(), args: Vec::new() }).unwrap();
+        let second = execute_run_command(
+            &mut ctx,
+            &RunArgs {
+                task: "Mux".into(),
+                args: Vec::new(),
+            },
+        )
+        .unwrap();
         assert_eq!(second["first_run_this_boot"], false);
         assert_eq!(second["color_reloaded"], false);
         assert_eq!(ops.color_calls.load(Ordering::SeqCst), 1);
@@ -772,7 +844,10 @@ mod tests {
         let explorer = resolve_windows_explorer_path().unwrap();
         assert!(explorer.is_absolute(), "path={:?}", explorer);
         assert_eq!(
-            explorer.file_name().and_then(|n| n.to_str()).map(|s| s.to_ascii_lowercase()),
+            explorer
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_ascii_lowercase()),
             Some("explorer.exe".to_string())
         );
     }
@@ -802,7 +877,11 @@ mod tests {
         assert_eq!(q_cmd, r"C:\Program Files\My App\tool.exe");
         assert_eq!(
             q_args,
-            vec!["--config", r"C:\Program Files\OmenMon\my profile.xml", "--flag"]
+            vec![
+                "--config",
+                r"C:\Program Files\OmenMon\my profile.xml",
+                "--flag"
+            ]
         );
         assert!(!q_min);
     }

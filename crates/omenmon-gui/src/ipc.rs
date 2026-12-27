@@ -6,24 +6,24 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
-use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE,
     INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_OVERLAPPED,
-    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
-    SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT,
+    CreateFileW, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ,
+    FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile,
+    SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT, WriteFile,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW, PIPE_READMODE_MESSAGE,
-    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_MESSAGE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT, WaitNamedPipeW,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
+    CreateEventW, INFINITE, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
 };
+use windows::core::PCWSTR;
 
 /// Default Win32 named pipe path for GUI IPC commands.
 pub const IPC_PIPE_NAME: &str = r"\\.\pipe\OmenMon_GUI_IPC";
@@ -86,10 +86,7 @@ impl IpcCommand {
 /// Sanitizes untrusted client strings echoed in `ERR:` replies to prevent CRLF response splitting
 /// or unbounded log/reply expansion.
 fn sanitize_ipc_echo(raw: &str) -> String {
-    raw.chars()
-        .filter(|c| !c.is_control())
-        .take(64)
-        .collect()
+    raw.chars().filter(|c| !c.is_control()).take(64).collect()
 }
 
 struct OwnedHandle(HANDLE);
@@ -676,11 +673,20 @@ mod tests {
 
         assert_eq!(IpcCommand::parse("fanmax=on"), IpcCommand::SetFanMax(true));
         assert_eq!(IpcCommand::parse("fanmax=1"), IpcCommand::SetFanMax(true));
-        assert_eq!(IpcCommand::parse("fanmax=true"), IpcCommand::SetFanMax(true));
+        assert_eq!(
+            IpcCommand::parse("fanmax=true"),
+            IpcCommand::SetFanMax(true)
+        );
 
-        assert_eq!(IpcCommand::parse("fanmax=off"), IpcCommand::SetFanMax(false));
+        assert_eq!(
+            IpcCommand::parse("fanmax=off"),
+            IpcCommand::SetFanMax(false)
+        );
         assert_eq!(IpcCommand::parse("fanmax=0"), IpcCommand::SetFanMax(false));
-        assert_eq!(IpcCommand::parse("fanmax=false"), IpcCommand::SetFanMax(false));
+        assert_eq!(
+            IpcCommand::parse("fanmax=false"),
+            IpcCommand::SetFanMax(false)
+        );
 
         assert_eq!(
             IpcCommand::parse("fanmax=maybe"),
@@ -727,7 +733,8 @@ mod tests {
 
         let err_resp = send_ipc_command_with_retry(&pipe, "bogus\r\nOK", 10).unwrap();
         assert!(
-            err_resp.starts_with("ERR:unknown command: ") && !err_resp[..err_resp.len() - 1].contains('\n'),
+            err_resp.starts_with("ERR:unknown command: ")
+                && !err_resp[..err_resp.len() - 1].contains('\n'),
             "Expected sanitized single-line ERR response, got {:?}",
             err_resp
         );

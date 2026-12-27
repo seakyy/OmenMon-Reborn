@@ -2,7 +2,7 @@ use crate::args::EcArgs;
 use crate::commands::CliContext;
 use crate::error::{CliError, CliResult};
 use crate::format::format_ec_grid;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::Write;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,7 +117,10 @@ pub fn execute_ec_command(ctx: &mut CliContext, args: &EcArgs) -> CliResult<Valu
     if parsed_ops.is_empty() {
         let dump = ec.dump()?;
         if !ctx.json {
-            writeln!(ctx.out, "\n=== Embedded Controller Register Dump (256 Bytes) ===\n")?;
+            writeln!(
+                ctx.out,
+                "\n=== Embedded Controller Register Dump (256 Bytes) ===\n"
+            )?;
             writeln!(ctx.out, "{}", format_ec_grid(&dump, None))?;
         }
         let hex: Vec<String> = dump.iter().map(|b| format!("{:02X}", b)).collect();

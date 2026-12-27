@@ -1,4 +1,6 @@
-use crate::config::{default_temperature_sensors, AppConfig, SensorSource, TemperatureSensorConfig};
+use crate::config::{
+    AppConfig, SensorSource, TemperatureSensorConfig, default_temperature_sensors,
+};
 use crate::error::{OmenError, Result};
 use crate::hw::autocal::AutoCalStore;
 use crate::hw::autodetector::AutoDetector;
@@ -6,7 +8,7 @@ use crate::hw::bios::BiosSession;
 use crate::hw::bios_types::FanMode;
 use crate::hw::ec::{EcTimingConfig, EmbeddedController};
 use crate::hw::preset::{
-    has_max_fan_freeze, is_transcend_14, FanRpmSource, PlatformPreset, RpmEncoding, TempPolicy,
+    FanRpmSource, PlatformPreset, RpmEncoding, TempPolicy, has_max_fan_freeze, is_transcend_14,
 };
 use crate::hw::traits::{BiosClient, EcIo};
 use crate::hw::wmi_info::WmiInfo;
@@ -57,13 +59,8 @@ impl Platform {
         };
 
         let autocal_path = AutoCalStore::default_sidecar_path();
-        let mut platform = Self::from_config_and_interfaces(
-            product_id,
-            &cfg,
-            bios,
-            ec,
-            autocal_path.as_deref(),
-        );
+        let mut platform =
+            Self::from_config_and_interfaces(product_id, &cfg, bios, ec, autocal_path.as_deref());
         platform.bios_init_error = bios_init_error;
         platform.ec_init_error = ec_init_error;
         Ok(platform)
@@ -279,7 +276,10 @@ impl Platform {
                 .unwrap_or(0x57)
         };
 
-        let policy = self.preset.temp_policy.unwrap_or(TempPolicy::MaxOfCputAndWmi);
+        let policy = self
+            .preset
+            .temp_policy
+            .unwrap_or(TempPolicy::MaxOfCputAndWmi);
 
         let ec_temp = if matches!(policy, TempPolicy::BiosOnly) {
             0
@@ -365,13 +365,15 @@ impl Platform {
                 .read_byte(src.reg)
                 .ok()
                 .map(|b| (b as u16).saturating_mul(src.effective_multiplier())),
-            RpmEncoding::PeriodEncoded8 => self.ec.as_ref()?.read_byte(src.reg).ok().and_then(|p| {
-                if p == 0 {
-                    None
-                } else {
-                    Some((60_000_000u32 / ((p as u32) * 256)).min(u16::MAX as u32) as u16)
-                }
-            }),
+            RpmEncoding::PeriodEncoded8 => {
+                self.ec.as_ref()?.read_byte(src.reg).ok().and_then(|p| {
+                    if p == 0 {
+                        None
+                    } else {
+                        Some((60_000_000u32 / ((p as u32) * 256)).min(u16::MAX as u32) as u16)
+                    }
+                })
+            }
             RpmEncoding::BiosLevelMirror => {
                 self.bios.as_ref()?.get_fan_level().ok().map(|(l0, l1)| {
                     let lvl = if fan_idx == 0 { l0 } else { l1 } as u16;
@@ -393,8 +395,10 @@ impl Platform {
                 .as_ref()
                 .and_then(|b| b.get_fan_level().ok())
                 .map(|(l0, l1)| {
-                    let r0 = (l0 as u16).saturating_mul(self.fan_rpm_sources[0].effective_multiplier());
-                    let r1 = (l1 as u16).saturating_mul(self.fan_rpm_sources[1].effective_multiplier());
+                    let r0 =
+                        (l0 as u16).saturating_mul(self.fan_rpm_sources[0].effective_multiplier());
+                    let r1 =
+                        (l1 as u16).saturating_mul(self.fan_rpm_sources[1].effective_multiplier());
                     (
                         if r0 <= self.max_believable_rpm { r0 } else { 0 },
                         if r1 <= self.max_believable_rpm { r1 } else { 0 },
@@ -414,12 +418,8 @@ impl Platform {
         let Some(ref ec) = self.ec else {
             return (0, 0);
         };
-        let clamp_pct = |reg: u8| -> u8 {
-            ec.read_byte(reg)
-                .ok()
-                .filter(|&v| v <= 100)
-                .unwrap_or(0)
-        };
+        let clamp_pct =
+            |reg: u8| -> u8 { ec.read_byte(reg).ok().filter(|&v| v <= 100).unwrap_or(0) };
         (
             clamp_pct(self.preset.fan_rate_read_reg0),
             clamp_pct(self.preset.fan_rate_read_reg1),
@@ -428,9 +428,10 @@ impl Platform {
 
     /// Writes the EC fan duty-cycle rate percentages (`XSS1`/`XSS2`), clamped to `0..=100`.
     pub fn set_fan_rates(&self, fan0_pct: u8, fan1_pct: u8) -> Result<()> {
-        let ec = self.ec.as_ref().ok_or_else(|| {
-            OmenError::Platform("EC interface required to set fan rates".into())
-        })?;
+        let ec = self
+            .ec
+            .as_ref()
+            .ok_or_else(|| OmenError::Platform("EC interface required to set fan rates".into()))?;
         ec.write_byte(self.preset.fan_rate_write_reg0, fan0_pct.min(100))?;
         ec.write_byte(self.preset.fan_rate_write_reg1, fan1_pct.min(100))?;
         Ok(())
@@ -552,9 +553,10 @@ impl Platform {
     }
 
     pub fn get_fan_mode(&self) -> Result<FanMode> {
-        let ec = self.ec.as_ref().ok_or_else(|| {
-            OmenError::Platform("EC interface required to read fan mode".into())
-        })?;
+        let ec = self
+            .ec
+            .as_ref()
+            .ok_or_else(|| OmenError::Platform("EC interface required to read fan mode".into()))?;
         let val = ec.read_byte(self.preset.mode_reg)?;
         Ok(FanMode::from_u8(val))
     }
@@ -599,9 +601,7 @@ impl Platform {
         })?;
         let val = if off { 0x02 } else { 0x00 };
         ec.write_byte(self.preset.switch_reg, val)?;
-        if !off
-            && let Some(ref bios) = self.bios
-        {
+        if !off && let Some(ref bios) = self.bios {
             // Best-effort BIOS auto restore even if FanLevelUseEc was toggled on after Fan Off.
             let _ = bios.set_fan_level(u8::MAX, u8::MAX);
         }
@@ -721,7 +721,13 @@ mod tests {
         fn board_id(&self) -> &str {
             &self.board_id
         }
-        fn send_raw(&self, _cmd: u32, _cmd_type: u32, _input: &[u8], _out_size: usize) -> BiosResult<Vec<u8>> {
+        fn send_raw(
+            &self,
+            _cmd: u32,
+            _cmd_type: u32,
+            _input: &[u8],
+            _out_size: usize,
+        ) -> BiosResult<Vec<u8>> {
             Ok(vec![])
         }
         fn get_temperature(&self) -> BiosResult<u8> {
@@ -831,7 +837,7 @@ mod tests {
     fn test_issue_97_max_of_cput_and_wmi_and_issue_66_strict_gptm_latch() {
         let mut regs = [0u8; 256];
         regs[0x57] = 52; // Stuck CPUT (ASCII '4' on 8D87)
-        regs[0xB7] = 0;  // Parked dGPU GPTM == 0
+        regs[0xB7] = 0; // Parked dGPU GPTM == 0
         let ec = MockEc::new(regs);
         let bios = MockBios::new("8D87", 79, (30, 0));
         let cfg = AppConfig::default();
@@ -1084,7 +1090,10 @@ mod tests {
             );
             assert_eq!(plat.read_fan_rpm(0), exp0);
             assert_eq!(plat.read_fan_rpm(1), exp1);
-            assert_eq!(plat.get_fan_speeds(), (exp0.unwrap_or(0), exp1.unwrap_or(0)));
+            assert_eq!(
+                plat.get_fan_speeds(),
+                (exp0.unwrap_or(0), exp1.unwrap_or(0))
+            );
         }
 
         // When max_believable_rpm is relaxed to u16::MAX, p=1..=3 saturate cleanly to u16::MAX.
@@ -1108,7 +1117,7 @@ mod tests {
         // DirectMultiplier8 and BiosLevelMirror also honor max_believable_rpm (8000).
         let mut dm_regs = [0u8; 256];
         dm_regs[0x11] = 250; // 250 * 100 = 25000 > 8000 -> None
-        dm_regs[0x14] = 45;  // 45 * 100 = 4500 <= 8000 -> Some(4500)
+        dm_regs[0x14] = 45; // 45 * 100 = 4500 <= 8000 -> Some(4500)
         let plat_dm = Platform::from_config_and_interfaces(
             "8BD4",
             &AppConfig::default(),
@@ -1347,7 +1356,9 @@ mod tests {
 
         let ec_writes = ec.writes.lock().unwrap().clone();
         assert!(
-            !ec_writes.iter().any(|&(r, v)| (r == 0x34 || r == 0x35) && v == u8::MAX),
+            !ec_writes
+                .iter()
+                .any(|&(r, v)| (r == 0x34 || r == 0x35) && v == u8::MAX),
             "EC mode must never write raw 0xFF to SRP1/SRP2: {:?}",
             ec_writes
         );
@@ -1409,9 +1420,15 @@ mod tests {
 
         assert_eq!(plat.preset.display_name, "Detected Custom 2024");
         assert_eq!(plat.fan_rpm_sources[0].reg, 0x11);
-        assert_eq!(plat.fan_rpm_sources[0].encoding, RpmEncoding::DirectMultiplier8);
+        assert_eq!(
+            plat.fan_rpm_sources[0].encoding,
+            RpmEncoding::DirectMultiplier8
+        );
         assert_eq!(plat.fan_rpm_sources[1].reg, 0x14);
-        assert_eq!(plat.fan_rpm_sources[1].encoding, RpmEncoding::DirectMultiplier8);
+        assert_eq!(
+            plat.fan_rpm_sources[1].encoding,
+            RpmEncoding::DirectMultiplier8
+        );
 
         let cput = plat.sensors.iter().find(|s| s.name == "CPUT").unwrap();
         let gptm = plat.sensors.iter().find(|s| s.name == "GPTM").unwrap();

@@ -272,7 +272,9 @@ impl EcPortIo for MockEcPortIo {
         }
         if port == EcPort::Command as u32 {
             if self.forbid_writes.load(Ordering::SeqCst) && value == EcCommand::Write as u8 {
-                panic!("Safety violation: EC Write command (0x81) issued on write-forbidden MockEcPortIo");
+                panic!(
+                    "Safety violation: EC Write command (0x81) issued on write-forbidden MockEcPortIo"
+                );
             }
             *self.pending_cmd.lock().unwrap() = Some(value);
             *self.pending_reg.lock().unwrap() = None;
@@ -283,7 +285,9 @@ impl EcPortIo for MockEcPortIo {
                 *preg = Some(value);
             } else if cmd == Some(EcCommand::Write as u8) {
                 if self.forbid_writes.load(Ordering::SeqCst) {
-                    panic!("Safety violation: EC Data write issued on write-forbidden MockEcPortIo");
+                    panic!(
+                        "Safety violation: EC Data write issued on write-forbidden MockEcPortIo"
+                    );
                 }
                 let r = preg.unwrap();
                 self.regs.lock().unwrap()[r as usize] = value;
@@ -442,7 +446,8 @@ pub struct BiosCallRecord {
 }
 
 type BiosResponseMap = HashMap<(u32, u32), VecDeque<BiosResult<(i32, Vec<u8>)>>>;
-type BiosHandler = Box<dyn Fn(u32, u32, Option<&[u8]>, usize) -> BiosResult<(i32, Vec<u8>)> + Send + Sync>;
+type BiosHandler =
+    Box<dyn Fn(u32, u32, Option<&[u8]>, usize) -> BiosResult<(i32, Vec<u8>)> + Send + Sync>;
 
 /// Deterministic mock for `BiosTransport` with call recording, scripted replies, and overlap check.
 pub struct MockBiosTransport {
@@ -484,12 +489,7 @@ impl MockBiosTransport {
         self
     }
 
-    pub fn push_response(
-        &self,
-        cmd: BiosCmd,
-        cmd_type: u32,
-        res: BiosResult<(i32, Vec<u8>)>,
-    ) {
+    pub fn push_response(&self, cmd: BiosCmd, cmd_type: u32, res: BiosResult<(i32, Vec<u8>)>) {
         self.responses
             .lock()
             .unwrap()
@@ -644,7 +644,13 @@ impl BiosClient for MockBiosClient {
         &self.board
     }
 
-    fn send_raw(&self, cmd: u32, cmd_type: u32, _input: &[u8], out_size: usize) -> BiosResult<Vec<u8>> {
+    fn send_raw(
+        &self,
+        cmd: u32,
+        cmd_type: u32,
+        _input: &[u8],
+        out_size: usize,
+    ) -> BiosResult<Vec<u8>> {
         self.op_log
             .lock()
             .unwrap()

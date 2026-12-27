@@ -1,27 +1,25 @@
 use crate::error::{BiosError, OmenError, Result};
 use crate::hw::traits::TaskKind;
 use crate::os::com::{
-    create_bstr_variant, ensure_thread_com_mta, set_wmi_proxy_blanket, ComInitGuard,
+    ComInitGuard, create_bstr_variant, ensure_thread_com_mta, set_wmi_proxy_blanket,
 };
 use crate::os::task_scheduler::task_name;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use windows::core::{BSTR, PCWSTR};
-use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
 };
-use windows::Win32::System::Variant::{
-    VariantClear, VariantInit, VARIANT, VT_BSTR, VT_I4, VT_UI4,
-};
+use windows::Win32::System::Variant::{VARIANT, VT_BSTR, VT_I4, VT_UI4, VariantClear, VariantInit};
 use windows::Win32::System::Wmi::{
-    IEnumWbemClassObject, IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator,
-    WBEM_E_NOT_FOUND, WBEM_FLAG_CREATE_OR_UPDATE, WBEM_FLAG_FORWARD_ONLY,
-    WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_GENERIC_FLAG_TYPE, WBEM_INFINITE, WBEM_S_TIMEDOUT,
+    IEnumWbemClassObject, IWbemClassObject, IWbemLocator, IWbemServices, WBEM_E_NOT_FOUND,
+    WBEM_FLAG_CREATE_OR_UPDATE, WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY,
+    WBEM_GENERIC_FLAG_TYPE, WBEM_INFINITE, WBEM_S_TIMEDOUT, WbemLocator,
 };
+use windows::core::{BSTR, PCWSTR};
 
 /// Recommended WMI event `IEnumWbemClassObject::Next` / multiplexer poll interval (500 ms),
 /// reducing idle wakeups & cross-process WMI RPCs by >4x compared to 120 ms while keeping
@@ -220,9 +218,8 @@ impl Win32WmiSubscriptionBackend {
 
     fn connect_subscription_services() -> Result<IWbemServices> {
         unsafe {
-            let locator: IWbemLocator =
-                CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)
-                    .map_err(BiosError::ComInit)?;
+            let locator: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)
+                .map_err(BiosError::ComInit)?;
 
             let ns = BSTR::from(WMI_NS_SUBSCRIPTION);
             let empty = BSTR::new();
@@ -459,8 +456,8 @@ unsafe fn spawn_wmi_instance(
                 None,
             )
             .map_err(|e| OmenError::Wmi(format!("GetObject({}) failed: {}", class_name, e)))?;
-        let class_obj =
-            class_obj.ok_or_else(|| OmenError::Wmi(format!("WMI class {} not found", class_name)))?;
+        let class_obj = class_obj
+            .ok_or_else(|| OmenError::Wmi(format!("WMI class {} not found", class_name)))?;
         class_obj
             .SpawnInstance(0)
             .map_err(|e| OmenError::Wmi(format!("SpawnInstance({}) failed: {}", class_name, e)))
@@ -618,9 +615,8 @@ impl Win32WmiEventWatcher {
     fn connect_conn(namespace: &str, wql: &str) -> Result<WmiWatcherConn> {
         ensure_thread_com_mta();
         unsafe {
-            let locator: IWbemLocator =
-                CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)
-                    .map_err(BiosError::ComInit)?;
+            let locator: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)
+                .map_err(BiosError::ComInit)?;
 
             let ns = BSTR::from(namespace);
             let empty = BSTR::new();
@@ -695,10 +691,10 @@ impl WmiEventSource for Win32WmiEventWatcher {
 
         match self.mode {
             WatcherMode::OmenKey => {
-                let event_id = unsafe { get_u32_property(obj, "eventId") }
-                    .unwrap_or(OMEN_KEY_EVENT_ID);
-                let event_data = unsafe { get_u32_property(obj, "eventData") }
-                    .unwrap_or(OMEN_KEY_EVENT_DATA);
+                let event_id =
+                    unsafe { get_u32_property(obj, "eventId") }.unwrap_or(OMEN_KEY_EVENT_ID);
+                let event_data =
+                    unsafe { get_u32_property(obj, "eventData") }.unwrap_or(OMEN_KEY_EVENT_DATA);
                 Ok(Some(WmiEventKind::OmenKey {
                     event_id,
                     event_data,
@@ -770,7 +766,9 @@ fn sleep_interruptible(
         if now >= deadline {
             return false;
         }
-        let step = deadline.saturating_duration_since(now).min(WMI_RECONNECT_SLICE);
+        let step = deadline
+            .saturating_duration_since(now)
+            .min(WMI_RECONNECT_SLICE);
         std::thread::sleep(step);
     }
     true
@@ -986,17 +984,15 @@ mod tests {
 
     #[test]
     fn test_wmi_event_multiplexer_receives_omen_key_and_mux_events() {
-        let key_src: Arc<dyn WmiEventSource> = MockWmiEventSource::with_events(vec![
-            WmiEventKind::OmenKey {
+        let key_src: Arc<dyn WmiEventSource> =
+            MockWmiEventSource::with_events(vec![WmiEventKind::OmenKey {
                 event_id: OMEN_KEY_EVENT_ID,
                 event_data: OMEN_KEY_EVENT_DATA,
-            },
-        ]);
-        let mux_src: Arc<dyn WmiEventSource> = MockWmiEventSource::with_events(vec![
-            WmiEventKind::InternalMuxStateChanged {
+            }]);
+        let mux_src: Arc<dyn WmiEventSource> =
+            MockWmiEventSource::with_events(vec![WmiEventKind::InternalMuxStateChanged {
                 state: Some(NvMuxState::Discrete),
-            },
-        ]);
+            }]);
 
         let mux = WmiEventMultiplexer::start(vec![key_src, mux_src], Duration::from_millis(5));
         let mut received = Vec::new();
@@ -1030,22 +1026,18 @@ mod tests {
 
         assert!(PermanentSubscriptionSpec::for_task(TaskKind::Gui, "schtasks.exe").is_none());
 
-        let key_spec = PermanentSubscriptionSpec::for_task(
-            TaskKind::Key,
-            r"C:\Windows\System32\schtasks.exe",
-        )
-        .expect("Key spec");
+        let key_spec =
+            PermanentSubscriptionSpec::for_task(TaskKind::Key, r"C:\Windows\System32\schtasks.exe")
+                .expect("Key spec");
         assert_eq!(key_spec.filter_name, "OmenMonKeyFilter");
         assert_eq!(key_spec.consumer_name, "OmenMonKeyConsumer");
         assert_eq!(key_spec.event_namespace, r"root\wmi");
         assert!(key_spec.query.contains("hpqBEvnt"));
         assert!(key_spec.command_line_template.contains("\"OmenMon Key\""));
 
-        let mux_spec = PermanentSubscriptionSpec::for_task(
-            TaskKind::Mux,
-            r"C:\Windows\System32\schtasks.exe",
-        )
-        .expect("Mux spec");
+        let mux_spec =
+            PermanentSubscriptionSpec::for_task(TaskKind::Mux, r"C:\Windows\System32\schtasks.exe")
+                .expect("Mux spec");
         assert_eq!(mux_spec.filter_name, "OmenMonMuxFilter");
         assert_eq!(mux_spec.consumer_name, "OmenMonMuxConsumer");
         assert_eq!(mux_spec.event_namespace, r"root\default");
@@ -1072,9 +1064,11 @@ mod tests {
             format_binding_references_query("OmenMonKeyFilter"),
             "REFERENCES OF {__EventFilter.Name='OmenMonKeyFilter'} WHERE ResultClass = __FilterToConsumerBinding"
         );
-        assert!(key_spec
-            .command_line_template
-            .starts_with(r#""C:\Windows\System32\schtasks.exe" /run /tn "#));
+        assert!(
+            key_spec
+                .command_line_template
+                .starts_with(r#""C:\Windows\System32\schtasks.exe" /run /tn "#)
+        );
         assert!(binding_consumer_matches(
             r#"CommandLineEventConsumer.Name="OmenMonKeyConsumer""#,
             "OmenMonKeyConsumer"

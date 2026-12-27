@@ -4,13 +4,13 @@ use crate::hw::traits::BiosClient;
 use crate::os::com::{create_bstr_variant, ensure_thread_com_mta, set_wmi_proxy_blanket};
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use windows::core::BSTR;
-use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
-use windows::Win32::System::Variant::{VariantClear, VariantInit, VT_BSTR, VT_I4, VT_UI1, VT_UI4};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::System::Variant::{VT_BSTR, VT_I4, VT_UI1, VT_UI4, VariantClear, VariantInit};
 use windows::Win32::System::Wmi::{
-    IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator, WBEM_FLAG_FORWARD_ONLY,
-    WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_GENERIC_FLAG_TYPE, WBEM_INFINITE,
+    IWbemClassObject, IWbemLocator, IWbemServices, WBEM_FLAG_FORWARD_ONLY,
+    WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_GENERIC_FLAG_TYPE, WBEM_INFINITE, WbemLocator,
 };
+use windows::core::BSTR;
 
 /// HP Instrumented BIOS WMI namespace (matching root `BatteryManager.cs`).
 pub const HP_INSTRUMENTED_BIOS_NAMESPACE: &str = r"root\HP\InstrumentedBIOS";
@@ -133,9 +133,10 @@ pub fn extract_battery_care_status(settings: &[BiosBatterySetting]) -> BatteryCa
                 .find(|s| s.name.to_ascii_lowercase().contains("battery care"))
         });
 
-    let abe_row = settings
-        .iter()
-        .find(|s| s.name.eq_ignore_ascii_case(ADAPTIVE_BATTERY_EXTENDER_SETTING_NAME));
+    let abe_row = settings.iter().find(|s| {
+        s.name
+            .eq_ignore_ascii_case(ADAPTIVE_BATTERY_EXTENDER_SETTING_NAME)
+    });
 
     let adaptive_battery_extender = abe_row.and_then(|s| parse_enable_disable(&s.raw_value));
 
@@ -205,9 +206,10 @@ pub trait BatteryCareClient: Send + Sync {
     /// `Some(false)` = Disabled, `None` = not exposed by BIOS).
     fn get_adaptive_battery_extender(&self) -> Result<Option<bool>> {
         let settings = self.list_battery_settings()?;
-        let found = settings
-            .iter()
-            .find(|s| s.name.eq_ignore_ascii_case(ADAPTIVE_BATTERY_EXTENDER_SETTING_NAME));
+        let found = settings.iter().find(|s| {
+            s.name
+                .eq_ignore_ascii_case(ADAPTIVE_BATTERY_EXTENDER_SETTING_NAME)
+        });
         Ok(found.and_then(|s| parse_enable_disable(&s.raw_value)))
     }
 
@@ -239,10 +241,10 @@ pub trait BatteryCareClient: Send + Sync {
         {
             return Ok(Some(s.name.clone()));
         }
-        if let Some(s) = settings
-            .iter()
-            .find(|s| s.name.eq_ignore_ascii_case(ADAPTIVE_BATTERY_EXTENDER_SETTING_NAME))
-        {
+        if let Some(s) = settings.iter().find(|s| {
+            s.name
+                .eq_ignore_ascii_case(ADAPTIVE_BATTERY_EXTENDER_SETTING_NAME)
+        }) {
             return Ok(Some(s.name.clone()));
         }
         Ok(None)
@@ -312,9 +314,8 @@ impl WmiBatteryCareTransport {
     pub fn connect() -> Result<Self> {
         ensure_thread_com_mta();
         unsafe {
-            let locator: IWbemLocator =
-                CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)
-                    .map_err(BiosError::ComInit)?;
+            let locator: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)
+                .map_err(BiosError::ComInit)?;
 
             let namespace = BSTR::from(HP_INSTRUMENTED_BIOS_NAMESPACE);
             let empty = BSTR::new();
@@ -474,9 +475,7 @@ impl BatteryCareTransport for WmiBatteryCareTransport {
                     Some(&mut out_params),
                     None,
                 )
-                .map_err(|e| {
-                    OmenError::Wmi(format!("ExecMethod(SetBiosSetting) failed: {}", e))
-                })?;
+                .map_err(|e| OmenError::Wmi(format!("ExecMethod(SetBiosSetting) failed: {}", e)))?;
 
             let out_params = out_params
                 .ok_or_else(|| OmenError::Wmi("SetBiosSetting returned no output object".into()))?;
@@ -530,10 +529,10 @@ impl BatteryCareClient for WmiBatteryCareClient {
             return Ok(BatteryCareLimit::parse_str(&found.raw_value));
         }
 
-        if let Some(abe) = settings
-            .iter()
-            .find(|s| s.name.eq_ignore_ascii_case(ADAPTIVE_BATTERY_EXTENDER_SETTING_NAME))
-        {
+        if let Some(abe) = settings.iter().find(|s| {
+            s.name
+                .eq_ignore_ascii_case(ADAPTIVE_BATTERY_EXTENDER_SETTING_NAME)
+        }) {
             return Ok(parse_enable_disable(&abe.raw_value).map(|enabled| {
                 if enabled {
                     BatteryCareLimit::Percent80
@@ -564,10 +563,10 @@ impl BatteryCareClient for WmiBatteryCareClient {
                 return self.set_bios_setting(&bcf.name, limit.as_bios_value(), bios_password);
             }
 
-            if settings
-                .iter()
-                .any(|s| s.name.eq_ignore_ascii_case(ADAPTIVE_BATTERY_EXTENDER_SETTING_NAME))
-            {
+            if settings.iter().any(|s| {
+                s.name
+                    .eq_ignore_ascii_case(ADAPTIVE_BATTERY_EXTENDER_SETTING_NAME)
+            }) {
                 return match limit {
                     BatteryCareLimit::Percent80 => {
                         self.set_adaptive_battery_extender(true, bios_password)
@@ -605,7 +604,9 @@ impl BatteryCareClient for WmiBatteryCareClient {
         }
 
         let password = bios_password.unwrap_or("");
-        let code = self.transport.invoke_set_bios_setting(name, val, password)?;
+        let code = self
+            .transport
+            .invoke_set_bios_setting(name, val, password)?;
         if code == 0 {
             Ok(())
         } else {
@@ -790,10 +791,9 @@ mod tests {
             ("Battery Care Function", "50%,*80%,100%"),
             ("Adaptive Battery Optimizer", "*Enabled,Disabled"),
         ]);
-        let client: Arc<dyn BatteryCareClient> =
-            Arc::new(WmiBatteryCareClient::with_transport(Box::new(SharedTransport(
-                transport.clone(),
-            ))));
+        let client: Arc<dyn BatteryCareClient> = Arc::new(WmiBatteryCareClient::with_transport(
+            Box::new(SharedTransport(transport.clone())),
+        ));
 
         // Only battery-related entries are returned
         let list = client.list_battery_settings().unwrap();
@@ -888,39 +888,105 @@ mod tests {
                 Ok(vec![*self.state.lock().unwrap(), 0, 0, 0])
             }
         }
-        fn get_temperature(&self) -> BiosResult<u8> { Ok(50) }
-        fn get_fan_count(&self) -> BiosResult<u8> { Ok(2) }
-        fn get_fan_level(&self) -> BiosResult<(u8, u8)> { Ok((20, 20)) }
-        fn set_fan_level(&self, _fan1: u8, _fan2: u8) -> BiosResult<()> { Ok(()) }
-        fn set_fan_mode(&self, _mode: FanMode) -> BiosResult<()> { Ok(()) }
-        fn get_max_fan(&self) -> BiosResult<bool> { Ok(false) }
-        fn set_max_fan(&self, _enable: bool) -> BiosResult<()> { Ok(()) }
-        fn get_fan_table(&self) -> BiosResult<FanTable> { Ok(FanTable::default()) }
-        fn set_fan_table(&self, _table: &FanTable) -> BiosResult<()> { Ok(()) }
-        fn get_fan_type(&self) -> BiosResult<u8> { Ok(0) }
-        fn get_gpu_power(&self) -> BiosResult<GpuPowerData> { Ok(GpuPowerData::default()) }
-        fn set_gpu_power(&self, _power: &GpuPowerData) -> BiosResult<()> { Ok(()) }
-        fn get_gpu_mode(&self) -> BiosResult<GpuMode> { Ok(GpuMode::Hybrid) }
-        fn set_gpu_mode(&self, _mode: GpuMode) -> BiosResult<()> { Ok(()) }
-        fn get_system_data(&self) -> BiosResult<SystemData> { Ok(SystemData::default()) }
-        fn get_adapter(&self) -> BiosResult<AdapterStatus> { Ok(AdapterStatus::MeetsRequirement) }
-        fn get_born_date(&self) -> BiosResult<String> { Ok("20250101".into()) }
-        fn get_kbd_type(&self) -> BiosResult<KbdType> { Ok(KbdType::Standard) }
-        fn has_backlight(&self) -> BiosResult<bool> { Ok(true) }
-        fn get_backlight(&self) -> BiosResult<Backlight> { Ok(Backlight::On) }
-        fn set_backlight(&self, _val: Backlight) -> BiosResult<()> { Ok(()) }
-        fn has_kbd_color_support(&self) -> BiosResult<bool> { Ok(true) }
-        fn get_color_table(&self) -> BiosResult<ColorTable> { Ok(ColorTable::default()) }
-        fn set_color_table(&self, _table: &ColorTable) -> BiosResult<()> { Ok(()) }
-        fn get_anim_table(&self) -> BiosResult<AnimTable> { Ok(AnimTable::default()) }
-        fn set_anim_table(&self, _table: &AnimTable) -> BiosResult<()> { Ok(()) }
-        fn set_cpu_power(&self, _power: &CpuPowerData) -> BiosResult<()> { Ok(()) }
-        fn has_overclock(&self) -> BiosResult<u8> { Ok(0) }
-        fn has_memory_overclock(&self) -> BiosResult<u8> { Ok(0) }
-        fn set_memory_xmp(&self, _enable: bool) -> BiosResult<()> { Ok(()) }
-        fn has_undervolt_bios(&self) -> BiosResult<u8> { Ok(0) }
-        fn get_throttling(&self) -> BiosResult<Throttling> { Ok(Throttling::Default) }
-        fn set_idle(&self, _on: bool) -> BiosResult<()> { Ok(()) }
+        fn get_temperature(&self) -> BiosResult<u8> {
+            Ok(50)
+        }
+        fn get_fan_count(&self) -> BiosResult<u8> {
+            Ok(2)
+        }
+        fn get_fan_level(&self) -> BiosResult<(u8, u8)> {
+            Ok((20, 20))
+        }
+        fn set_fan_level(&self, _fan1: u8, _fan2: u8) -> BiosResult<()> {
+            Ok(())
+        }
+        fn set_fan_mode(&self, _mode: FanMode) -> BiosResult<()> {
+            Ok(())
+        }
+        fn get_max_fan(&self) -> BiosResult<bool> {
+            Ok(false)
+        }
+        fn set_max_fan(&self, _enable: bool) -> BiosResult<()> {
+            Ok(())
+        }
+        fn get_fan_table(&self) -> BiosResult<FanTable> {
+            Ok(FanTable::default())
+        }
+        fn set_fan_table(&self, _table: &FanTable) -> BiosResult<()> {
+            Ok(())
+        }
+        fn get_fan_type(&self) -> BiosResult<u8> {
+            Ok(0)
+        }
+        fn get_gpu_power(&self) -> BiosResult<GpuPowerData> {
+            Ok(GpuPowerData::default())
+        }
+        fn set_gpu_power(&self, _power: &GpuPowerData) -> BiosResult<()> {
+            Ok(())
+        }
+        fn get_gpu_mode(&self) -> BiosResult<GpuMode> {
+            Ok(GpuMode::Hybrid)
+        }
+        fn set_gpu_mode(&self, _mode: GpuMode) -> BiosResult<()> {
+            Ok(())
+        }
+        fn get_system_data(&self) -> BiosResult<SystemData> {
+            Ok(SystemData::default())
+        }
+        fn get_adapter(&self) -> BiosResult<AdapterStatus> {
+            Ok(AdapterStatus::MeetsRequirement)
+        }
+        fn get_born_date(&self) -> BiosResult<String> {
+            Ok("20250101".into())
+        }
+        fn get_kbd_type(&self) -> BiosResult<KbdType> {
+            Ok(KbdType::Standard)
+        }
+        fn has_backlight(&self) -> BiosResult<bool> {
+            Ok(true)
+        }
+        fn get_backlight(&self) -> BiosResult<Backlight> {
+            Ok(Backlight::On)
+        }
+        fn set_backlight(&self, _val: Backlight) -> BiosResult<()> {
+            Ok(())
+        }
+        fn has_kbd_color_support(&self) -> BiosResult<bool> {
+            Ok(true)
+        }
+        fn get_color_table(&self) -> BiosResult<ColorTable> {
+            Ok(ColorTable::default())
+        }
+        fn set_color_table(&self, _table: &ColorTable) -> BiosResult<()> {
+            Ok(())
+        }
+        fn get_anim_table(&self) -> BiosResult<AnimTable> {
+            Ok(AnimTable::default())
+        }
+        fn set_anim_table(&self, _table: &AnimTable) -> BiosResult<()> {
+            Ok(())
+        }
+        fn set_cpu_power(&self, _power: &CpuPowerData) -> BiosResult<()> {
+            Ok(())
+        }
+        fn has_overclock(&self) -> BiosResult<u8> {
+            Ok(0)
+        }
+        fn has_memory_overclock(&self) -> BiosResult<u8> {
+            Ok(0)
+        }
+        fn set_memory_xmp(&self, _enable: bool) -> BiosResult<()> {
+            Ok(())
+        }
+        fn has_undervolt_bios(&self) -> BiosResult<u8> {
+            Ok(0)
+        }
+        fn get_throttling(&self) -> BiosResult<Throttling> {
+            Ok(Throttling::Default)
+        }
+        fn set_idle(&self, _on: bool) -> BiosResult<()> {
+            Ok(())
+        }
     }
 
     #[test]
@@ -933,8 +999,14 @@ mod tests {
         assert!(!legacy_get_battery_care(&bios).unwrap());
 
         let calls = bios.raw_calls.lock().unwrap();
-        assert_eq!(calls[1], (BiosCmd::Default as u32, 0x24, vec![1, 0, 0, 0], 0));
-        assert_eq!(calls[3], (BiosCmd::Default as u32, 0x24, vec![0, 0, 0, 0], 0));
+        assert_eq!(
+            calls[1],
+            (BiosCmd::Default as u32, 0x24, vec![1, 0, 0, 0], 0)
+        );
+        assert_eq!(
+            calls[3],
+            (BiosCmd::Default as u32, 0x24, vec![0, 0, 0, 0], 0)
+        );
     }
 
     #[test]
@@ -960,10 +1032,9 @@ mod tests {
             ("Adaptive Battery Extender", "Disable"),
             ("Fan Always on while on AC Power", "*Disable,Enable"),
         ]);
-        let client: Arc<dyn BatteryCareClient> =
-            Arc::new(WmiBatteryCareClient::with_transport(Box::new(SharedTransport(
-                transport.clone(),
-            ))));
+        let client: Arc<dyn BatteryCareClient> = Arc::new(WmiBatteryCareClient::with_transport(
+            Box::new(SharedTransport(transport.clone())),
+        ));
 
         assert_eq!(
             client.detected_setting_name().unwrap().as_deref(),
@@ -1022,7 +1093,9 @@ mod tests {
             accept_call_idx: usize,
         }
         impl BiosClient for VariantFallbackBios {
-            fn board_id(&self) -> &str { "8BCD" }
+            fn board_id(&self) -> &str {
+                "8BCD"
+            }
             fn send_raw(
                 &self,
                 cmd: u32,
@@ -1039,39 +1112,105 @@ mod tests {
                     Err(BiosError::CommandUnavailable)
                 }
             }
-            fn get_temperature(&self) -> BiosResult<u8> { Ok(50) }
-            fn get_fan_count(&self) -> BiosResult<u8> { Ok(2) }
-            fn get_fan_level(&self) -> BiosResult<(u8, u8)> { Ok((20, 20)) }
-            fn set_fan_level(&self, _fan1: u8, _fan2: u8) -> BiosResult<()> { Ok(()) }
-            fn set_fan_mode(&self, _mode: FanMode) -> BiosResult<()> { Ok(()) }
-            fn get_max_fan(&self) -> BiosResult<bool> { Ok(false) }
-            fn set_max_fan(&self, _enable: bool) -> BiosResult<()> { Ok(()) }
-            fn get_fan_table(&self) -> BiosResult<FanTable> { Ok(FanTable::default()) }
-            fn set_fan_table(&self, _table: &FanTable) -> BiosResult<()> { Ok(()) }
-            fn get_fan_type(&self) -> BiosResult<u8> { Ok(0) }
-            fn get_gpu_power(&self) -> BiosResult<GpuPowerData> { Ok(GpuPowerData::default()) }
-            fn set_gpu_power(&self, _power: &GpuPowerData) -> BiosResult<()> { Ok(()) }
-            fn get_gpu_mode(&self) -> BiosResult<GpuMode> { Ok(GpuMode::Hybrid) }
-            fn set_gpu_mode(&self, _mode: GpuMode) -> BiosResult<()> { Ok(()) }
-            fn get_system_data(&self) -> BiosResult<SystemData> { Ok(SystemData::default()) }
-            fn get_adapter(&self) -> BiosResult<AdapterStatus> { Ok(AdapterStatus::MeetsRequirement) }
-            fn get_born_date(&self) -> BiosResult<String> { Ok("20250101".into()) }
-            fn get_kbd_type(&self) -> BiosResult<KbdType> { Ok(KbdType::Standard) }
-            fn has_backlight(&self) -> BiosResult<bool> { Ok(true) }
-            fn get_backlight(&self) -> BiosResult<Backlight> { Ok(Backlight::On) }
-            fn set_backlight(&self, _val: Backlight) -> BiosResult<()> { Ok(()) }
-            fn has_kbd_color_support(&self) -> BiosResult<bool> { Ok(true) }
-            fn get_color_table(&self) -> BiosResult<ColorTable> { Ok(ColorTable::default()) }
-            fn set_color_table(&self, _table: &ColorTable) -> BiosResult<()> { Ok(()) }
-            fn get_anim_table(&self) -> BiosResult<AnimTable> { Ok(AnimTable::default()) }
-            fn set_anim_table(&self, _table: &AnimTable) -> BiosResult<()> { Ok(()) }
-            fn set_cpu_power(&self, _power: &CpuPowerData) -> BiosResult<()> { Ok(()) }
-            fn has_overclock(&self) -> BiosResult<u8> { Ok(0) }
-            fn has_memory_overclock(&self) -> BiosResult<u8> { Ok(0) }
-            fn set_memory_xmp(&self, _enable: bool) -> BiosResult<()> { Ok(()) }
-            fn has_undervolt_bios(&self) -> BiosResult<u8> { Ok(0) }
-            fn get_throttling(&self) -> BiosResult<Throttling> { Ok(Throttling::Default) }
-            fn set_idle(&self, _on: bool) -> BiosResult<()> { Ok(()) }
+            fn get_temperature(&self) -> BiosResult<u8> {
+                Ok(50)
+            }
+            fn get_fan_count(&self) -> BiosResult<u8> {
+                Ok(2)
+            }
+            fn get_fan_level(&self) -> BiosResult<(u8, u8)> {
+                Ok((20, 20))
+            }
+            fn set_fan_level(&self, _fan1: u8, _fan2: u8) -> BiosResult<()> {
+                Ok(())
+            }
+            fn set_fan_mode(&self, _mode: FanMode) -> BiosResult<()> {
+                Ok(())
+            }
+            fn get_max_fan(&self) -> BiosResult<bool> {
+                Ok(false)
+            }
+            fn set_max_fan(&self, _enable: bool) -> BiosResult<()> {
+                Ok(())
+            }
+            fn get_fan_table(&self) -> BiosResult<FanTable> {
+                Ok(FanTable::default())
+            }
+            fn set_fan_table(&self, _table: &FanTable) -> BiosResult<()> {
+                Ok(())
+            }
+            fn get_fan_type(&self) -> BiosResult<u8> {
+                Ok(0)
+            }
+            fn get_gpu_power(&self) -> BiosResult<GpuPowerData> {
+                Ok(GpuPowerData::default())
+            }
+            fn set_gpu_power(&self, _power: &GpuPowerData) -> BiosResult<()> {
+                Ok(())
+            }
+            fn get_gpu_mode(&self) -> BiosResult<GpuMode> {
+                Ok(GpuMode::Hybrid)
+            }
+            fn set_gpu_mode(&self, _mode: GpuMode) -> BiosResult<()> {
+                Ok(())
+            }
+            fn get_system_data(&self) -> BiosResult<SystemData> {
+                Ok(SystemData::default())
+            }
+            fn get_adapter(&self) -> BiosResult<AdapterStatus> {
+                Ok(AdapterStatus::MeetsRequirement)
+            }
+            fn get_born_date(&self) -> BiosResult<String> {
+                Ok("20250101".into())
+            }
+            fn get_kbd_type(&self) -> BiosResult<KbdType> {
+                Ok(KbdType::Standard)
+            }
+            fn has_backlight(&self) -> BiosResult<bool> {
+                Ok(true)
+            }
+            fn get_backlight(&self) -> BiosResult<Backlight> {
+                Ok(Backlight::On)
+            }
+            fn set_backlight(&self, _val: Backlight) -> BiosResult<()> {
+                Ok(())
+            }
+            fn has_kbd_color_support(&self) -> BiosResult<bool> {
+                Ok(true)
+            }
+            fn get_color_table(&self) -> BiosResult<ColorTable> {
+                Ok(ColorTable::default())
+            }
+            fn set_color_table(&self, _table: &ColorTable) -> BiosResult<()> {
+                Ok(())
+            }
+            fn get_anim_table(&self) -> BiosResult<AnimTable> {
+                Ok(AnimTable::default())
+            }
+            fn set_anim_table(&self, _table: &AnimTable) -> BiosResult<()> {
+                Ok(())
+            }
+            fn set_cpu_power(&self, _power: &CpuPowerData) -> BiosResult<()> {
+                Ok(())
+            }
+            fn has_overclock(&self) -> BiosResult<u8> {
+                Ok(0)
+            }
+            fn has_memory_overclock(&self) -> BiosResult<u8> {
+                Ok(0)
+            }
+            fn set_memory_xmp(&self, _enable: bool) -> BiosResult<()> {
+                Ok(())
+            }
+            fn has_undervolt_bios(&self) -> BiosResult<u8> {
+                Ok(0)
+            }
+            fn get_throttling(&self) -> BiosResult<Throttling> {
+                Ok(Throttling::Default)
+            }
+            fn set_idle(&self, _on: bool) -> BiosResult<()> {
+                Ok(())
+            }
         }
 
         // Succeeds on Variant C (index 2: [1, 1, 0, 0], out_size=0)
@@ -1082,9 +1221,18 @@ mod tests {
         legacy_set_battery_care(&bios, true).unwrap();
         let calls = bios.calls.lock().unwrap();
         assert_eq!(calls.len(), 3);
-        assert_eq!(calls[0], (BiosCmd::Default as u32, 0x24, vec![1, 0, 0, 0], 0));
-        assert_eq!(calls[1], (BiosCmd::Default as u32, 0x24, vec![1, 0, 0, 0], 4));
-        assert_eq!(calls[2], (BiosCmd::Default as u32, 0x24, vec![1, 1, 0, 0], 0));
+        assert_eq!(
+            calls[0],
+            (BiosCmd::Default as u32, 0x24, vec![1, 0, 0, 0], 0)
+        );
+        assert_eq!(
+            calls[1],
+            (BiosCmd::Default as u32, 0x24, vec![1, 0, 0, 0], 4)
+        );
+        assert_eq!(
+            calls[2],
+            (BiosCmd::Default as u32, 0x24, vec![1, 1, 0, 0], 0)
+        );
     }
 
     #[test]
@@ -1107,7 +1255,10 @@ mod tests {
                 let raw = &*non_empty.Anonymous.Anonymous;
                 assert_eq!(raw.vt, VT_BSTR);
                 let raw_ptr: *const u16 = std::mem::transmute_copy(&raw.Anonymous.bstrVal);
-                assert!(!raw_ptr.is_null(), "non-empty BSTR pointer must be non-null");
+                assert!(
+                    !raw_ptr.is_null(),
+                    "non-empty BSTR pointer must be non-null"
+                );
                 assert_eq!(SysStringLen(&raw.Anonymous.bstrVal), 7);
                 assert_eq!(raw.Anonymous.bstrVal.to_string(), "test123");
             }

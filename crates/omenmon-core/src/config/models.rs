@@ -3,7 +3,8 @@ use crate::error::Result;
 use crate::hw::preset::PlatformPreset;
 use std::collections::HashMap;
 
-pub const EMBEDDED_XML: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../OmenMon.xml"));
+pub const EMBEDDED_XML: &str =
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../OmenMon.xml"));
 
 pub fn load_builtin_models() -> HashMap<String, PlatformPreset> {
     parse_models_from_xml(EMBEDDED_XML)

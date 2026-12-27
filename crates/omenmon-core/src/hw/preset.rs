@@ -206,18 +206,18 @@ impl PlatformPreset {
         Self {
             product_id: "?".into(),
             display_name: "Default (Omen 16 2022)".into(),
-            fan_level_reg0: 0x34,     // SRP1 (52)
-            fan_level_reg1: 0x35,     // SRP2 (53)
-            fan_rate_read_reg0: 0x2E, // XGS1 (46)
-            fan_rate_read_reg1: 0x2F, // XGS2 (47)
-            fan_rate_write_reg0: 0x2C,// XSS1 (44)
-            fan_rate_write_reg1: 0x2D,// XSS2 (45)
-            fan_speed_reg0: 0xB0,     // RPM1 (176)
-            fan_speed_reg1: 0xB2,     // RPM3 (178)
-            countdown_reg: 0x63,      // XFCD (99)
-            manual_reg: 0x62,         // OMCC (98)
-            mode_reg: 0x95,           // HPCM (149)
-            switch_reg: 0xF4,         // SFAN (244)
+            fan_level_reg0: 0x34,      // SRP1 (52)
+            fan_level_reg1: 0x35,      // SRP2 (53)
+            fan_rate_read_reg0: 0x2E,  // XGS1 (46)
+            fan_rate_read_reg1: 0x2F,  // XGS2 (47)
+            fan_rate_write_reg0: 0x2C, // XSS1 (44)
+            fan_rate_write_reg1: 0x2D, // XSS2 (45)
+            fan_speed_reg0: 0xB0,      // RPM1 (176)
+            fan_speed_reg1: 0xB2,      // RPM3 (178)
+            countdown_reg: 0x63,       // XFCD (99)
+            manual_reg: 0x62,          // OMCC (98)
+            mode_reg: 0x95,            // HPCM (149)
+            switch_reg: 0xF4,          // SFAN (244)
             manual_value_on: 0x06,
             manual_value_off: 0x00,
             temp_cpu_reg: 0,
@@ -312,9 +312,9 @@ mod tests {
     fn test_all_23_has_max_fan_freeze_boards() {
         assert_eq!(MAX_FAN_FREEZE_BOARDS.len(), 23);
         let expected = [
-            "8C30", "8D07", "8BAD", "8E35", "8C77", "88F4", "8748", "8A50", "8A4F", "8C9C",
-            "8BAB", "8BD4", "8D3F", "8600", "8BC2", "8E41", "8D24", "8902", "88FD", "878A",
-            "8A3D", "8C3F", "8E5C",
+            "8C30", "8D07", "8BAD", "8E35", "8C77", "88F4", "8748", "8A50", "8A4F", "8C9C", "8BAB",
+            "8BD4", "8D3F", "8600", "8BC2", "8E41", "8D24", "8902", "88FD", "878A", "8A3D", "8C3F",
+            "8E5C",
         ];
         for board in expected {
             assert!(has_max_fan_freeze(board), "Missing freeze board {}", board);

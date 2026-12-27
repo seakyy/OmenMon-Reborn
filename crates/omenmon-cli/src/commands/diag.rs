@@ -2,7 +2,7 @@ use crate::args::DiagArgs;
 use crate::commands::CliContext;
 use crate::error::CliResult;
 use omenmon_core::diag::{
-    default_diag_filename, DiagEnvOptions, DiagReport, ProbeOptions, REDACTED_SERIAL,
+    DiagEnvOptions, DiagReport, ProbeOptions, REDACTED_SERIAL, default_diag_filename,
 };
 use serde_json::Value;
 use std::io::Write;
@@ -115,12 +115,14 @@ mod tests {
     fn test_diag_markdown_contains_bundle_and_probe_headings_and_saves_file() {
         let dir = TempDir::new().unwrap();
         let save_path = dir.path().join(default_diag_filename());
-        assert!(save_path
-            .file_name()
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .starts_with("OmenMon-Diag-"));
+        assert!(
+            save_path
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("OmenMon-Diag-")
+        );
 
         let out = SharedBuffer::new();
         let mut ctx = CliContext::mock(

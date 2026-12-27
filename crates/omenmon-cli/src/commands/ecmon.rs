@@ -3,7 +3,7 @@ use crate::commands::CliContext;
 use crate::error::{CliError, CliResult};
 use crate::format::format_ec_grid;
 use omenmon_core::hw::traits::Clock;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::io::Write;
@@ -82,7 +82,11 @@ fn execute_ecmon_with_cap(
         ));
     }
     if let Some(secs) = args.timeout
-        && ctx.clock.now().checked_add(Duration::from_secs(secs)).is_none()
+        && ctx
+            .clock
+            .now()
+            .checked_add(Duration::from_secs(secs))
+            .is_none()
     {
         return Err(CliError::Usage(format!(
             "EC monitor timeout {} seconds overflows system clock",
@@ -112,12 +116,16 @@ fn execute_ecmon_with_cap(
     let (cancel, _ctrlc_guard) = ctx.install_cancel_handler();
     let start = ctx.clock.now();
     let deadline = match args.timeout {
-        Some(secs) => Some(start.checked_add(Duration::from_secs(secs)).ok_or_else(|| {
-            CliError::Usage(format!(
-                "EC monitor timeout {} seconds overflows system clock",
-                secs
-            ))
-        })?),
+        Some(secs) => Some(
+            start
+                .checked_add(Duration::from_secs(secs))
+                .ok_or_else(|| {
+                    CliError::Usage(format!(
+                        "EC monitor timeout {} seconds overflows system clock",
+                        secs
+                    ))
+                })?,
+        ),
         None => None,
     };
 

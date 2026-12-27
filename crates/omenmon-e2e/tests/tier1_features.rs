@@ -1,9 +1,9 @@
-use omenmon_core::config::models::{load_builtin_models, parse_models_from_xml};
 use omenmon_core::config::AppConfig;
+use omenmon_core::config::models::{load_builtin_models, parse_models_from_xml};
 use omenmon_core::guards::battery::BatteryGlitchGuard;
 use omenmon_core::guards::power::AcFlickerGuard;
 use omenmon_core::hw::autocal::{
-    find_known_board, parse_autocal_xml, read_rpm_from_ec, AutoCalStore, FanOverride, KNOWN_BOARDS,
+    AutoCalStore, FanOverride, KNOWN_BOARDS, find_known_board, parse_autocal_xml, read_rpm_from_ec,
 };
 use omenmon_core::hw::autodetector::AutoDetector;
 use omenmon_core::hw::bios::BiosSession;
@@ -13,30 +13,29 @@ use omenmon_core::hw::bios_types::{
     SysGpuModeSwitch, SystemData, Throttling,
 };
 use omenmon_core::hw::ec::{EcCommand, EcPort, EcStatus, EmbeddedController};
-use omenmon_core::hw::ec_mutex::{is_ec_lock_quiet, EcQuietGuard};
-use omenmon_core::hw::ec_trace::{EcTrace, EcTraceOp, EC_TRACE_CAPACITY};
+use omenmon_core::hw::ec_mutex::{EcQuietGuard, is_ec_lock_quiet};
+use omenmon_core::hw::ec_trace::{EC_TRACE_CAPACITY, EcTrace, EcTraceOp};
 use omenmon_core::hw::platform::Platform;
 use omenmon_core::hw::preset::{
-    is_transcend_14, FanRpmSource, PlatformPreset, RpmEncoding, TempPolicy, MAX_FAN_FREEZE_BOARDS,
+    FanRpmSource, MAX_FAN_FREEZE_BOARDS, PlatformPreset, RpmEncoding, TempPolicy, is_transcend_14,
 };
 use omenmon_core::hw::traits::{
     BiosClient, EcIo, PowerStatusSource, TaskKind, TaskSchedulerBackend, WmiSysInfo,
 };
 use omenmon_core::ipc::pipe::{FanDataPipeServer, FanTelemetry, PIPE_NAME};
 use omenmon_e2e::fixtures::{
-    ec_dump_2022_layout, ec_dump_2023_layout, read_shipped_manifest, read_shipped_omenmon_xml,
-    read_shipped_omenmon_xml_bytes, repo_root, sample_fan_profile_xml, sample_legacy_omenmon_toml,
-    TempWorkspace,
+    TempWorkspace, ec_dump_2022_layout, ec_dump_2023_layout, read_shipped_manifest,
+    read_shipped_omenmon_xml, read_shipped_omenmon_xml_bytes, repo_root, sample_fan_profile_xml,
+    sample_legacy_omenmon_toml,
 };
 use omenmon_e2e::mocks::{
     MockBiosClient, MockBiosTransport, MockClock, MockEcIo, MockEcLockBackend, MockEcPortIo,
     MockPowerStatusSource, MockTaskSchedulerBackend, MockWmiSysInfo,
 };
 use omenmon_e2e::pipe::{
-    send_gui_ipc_message, unique_fan_data_pipe_name, unique_gui_ipc_pipe_name,
-    wait_for_fandata_clients, FanDataFrame, FanDataTestClient,
+    FanDataFrame, FanDataTestClient, send_gui_ipc_message, unique_fan_data_pipe_name,
+    unique_gui_ipc_pipe_name, wait_for_fandata_clients,
 };
-use omenmon_gui::ipc::{IpcCommand, IpcServer};
 use omenmon_e2e::process::ProcessRunner;
 use omenmon_e2e::safety::{
     assert_max_fan_freeze_23_boards, assert_tnt_sensors_disabled, assert_zero_bios_calls,
@@ -46,6 +45,7 @@ use omenmon_e2e::validators::{
     roundtrip_app_config_json, validate_autocal_xml, validate_fan_profile_xml, validate_manifest,
     validate_omenmon_xml,
 };
+use omenmon_gui::ipc::{IpcCommand, IpcServer};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -95,10 +95,14 @@ fn t1_002_fa01_side_by_side_xml_model_parse() {
         </Model>
     </Models>
 </Config></OmenMon>"#;
-    let xml_path = ws.write_file("OmenMon.xml", xml).expect("Write side-by-side OmenMon.xml");
+    let xml_path = ws
+        .write_file("OmenMon.xml", xml)
+        .expect("Write side-by-side OmenMon.xml");
     let cfg = AppConfig::load_from_paths(Some(&xml_path), None);
     assert_eq!(cfg.fan_program_default, "CustomSidecar");
-    let m = cfg.find_model("8zz1").expect("8ZZ1 loaded from side-by-side XML");
+    let m = cfg
+        .find_model("8zz1")
+        .expect("8ZZ1 loaded from side-by-side XML");
     assert_eq!(m.display_name, "Custom E2E Board");
     assert_eq!(m.fan_level_reg0, 17);
     assert_eq!(m.manual_value_on, 8);
@@ -136,7 +140,10 @@ fn t1_003_fa01_shipped_omenmon_xml_full_sections() {
 #[test]
 fn t1_004_fa01_no_bom_and_app_config_roundtrip() {
     let bytes = read_shipped_omenmon_xml_bytes().expect("Read OmenMon.xml bytes");
-    assert!(!bytes.starts_with(&[0xEF, 0xBB, 0xBF]), "OmenMon.xml must not have UTF-8 BOM");
+    assert!(
+        !bytes.starts_with(&[0xEF, 0xBB, 0xBF]),
+        "OmenMon.xml must not have UTF-8 BOM"
+    );
 
     let ws = TempWorkspace::new().expect("TempWorkspace");
     let out_path = ws.file_path("OmenMon.xml");
@@ -149,7 +156,10 @@ fn t1_004_fa01_no_bom_and_app_config_roundtrip() {
     cfg.save_to_path(&out_path).expect("Save AppConfig XML");
 
     let saved_bytes = ws.read_bytes("OmenMon.xml").expect("Read saved XML bytes");
-    assert!(!saved_bytes.starts_with(&[0xEF, 0xBB, 0xBF]), "Saved OmenMon.xml must not have BOM");
+    assert!(
+        !saved_bytes.starts_with(&[0xEF, 0xBB, 0xBF]),
+        "Saved OmenMon.xml must not have BOM"
+    );
 
     let loaded = AppConfig::load_from_path(&out_path).expect("Reload AppConfig XML");
     assert_eq!(loaded.battery_glitch_drop_percent, 25);
@@ -211,7 +221,11 @@ fn t1_006_fa02_autocal_xml_roundtrip_hex_and_dec() {
     store.save_to_path(&path, "8BD4").expect("Save AutoCal XML");
 
     let mut loaded = AutoCalStore::new();
-    assert!(loaded.load_from_path(&path, "8bd4", &models).expect("Load AutoCal XML"));
+    assert!(
+        loaded
+            .load_from_path(&path, "8bd4", &models)
+            .expect("Load AutoCal XML")
+    );
     assert_eq!(loaded, store);
 
     // Also verify decimal offset parsing via parse_autocal_xml
@@ -230,13 +244,31 @@ fn t1_006_fa02_autocal_xml_roundtrip_hex_and_dec() {
 #[test]
 fn t1_007_fa02_rpm_encoding_all_4_canonical_names() {
     assert_eq!(KNOWN_BOARDS.len(), 60);
-    for pid in ["8600", "8C75", "8C9C", "8BD4", "8E9A", "8BB3", "8E41", "8CC0"] {
-        assert!(find_known_board(pid).is_some(), "Missing KNOWN_BOARDS entry '{}'", pid);
+    for pid in [
+        "8600", "8C75", "8C9C", "8BD4", "8E9A", "8BB3", "8E41", "8CC0",
+    ] {
+        assert!(
+            find_known_board(pid).is_some(),
+            "Missing KNOWN_BOARDS entry '{}'",
+            pid
+        );
     }
-    assert_eq!(RpmEncoding::parse_str("LittleEndian16"), Some(RpmEncoding::LittleEndian16));
-    assert_eq!(RpmEncoding::parse_str("directmultiplier8"), Some(RpmEncoding::DirectMultiplier8));
-    assert_eq!(RpmEncoding::parse_str("PeriodEncoded8"), Some(RpmEncoding::PeriodEncoded8));
-    assert_eq!(RpmEncoding::parse_str("bioslevelmirror"), Some(RpmEncoding::BiosLevelMirror));
+    assert_eq!(
+        RpmEncoding::parse_str("LittleEndian16"),
+        Some(RpmEncoding::LittleEndian16)
+    );
+    assert_eq!(
+        RpmEncoding::parse_str("directmultiplier8"),
+        Some(RpmEncoding::DirectMultiplier8)
+    );
+    assert_eq!(
+        RpmEncoding::parse_str("PeriodEncoded8"),
+        Some(RpmEncoding::PeriodEncoded8)
+    );
+    assert_eq!(
+        RpmEncoding::parse_str("bioslevelmirror"),
+        Some(RpmEncoding::BiosLevelMirror)
+    );
 }
 
 /// E2E-T1-008 [FA-02]: AutoCalStore::prime mirrors CPU mapping onto GPU for SingleFan boards (8BB3, 8BA9, 8A50).
@@ -246,7 +278,11 @@ fn t1_008_fa02_fan_rpm_source_multiplier() {
         let mut store = AutoCalStore::new();
         store.prime(pid);
         assert!(store.cpu.is_some());
-        assert_eq!(store.gpu, store.cpu, "SingleFan board {} must mirror CPU to GPU", pid);
+        assert_eq!(
+            store.gpu, store.cpu,
+            "SingleFan board {} must mirror CPU to GPU",
+            pid
+        );
     }
     let src_default = FanRpmSource::new(0xF1, RpmEncoding::DirectMultiplier8, 0);
     assert_eq!(src_default.effective_multiplier(), 100);
@@ -266,7 +302,10 @@ fn t1_009_fa02_curated_boards_present_in_model_db() {
         Some(2392)
     );
     assert_eq!(
-        read_rpm_from_ec(&ec, FanOverride::new(0xF1, RpmEncoding::DirectMultiplier8, 0)),
+        read_rpm_from_ec(
+            &ec,
+            FanOverride::new(0xF1, RpmEncoding::DirectMultiplier8, 0)
+        ),
         Some(4100)
     );
 }
@@ -352,13 +391,22 @@ fn t1_014_fa03_temp_policy_parsing() {
     let bios = Arc::new(MockBiosClient::new("8BCD"));
     *bios.temperature.lock().unwrap() = 78;
 
-    let mut plat = Platform::from_config_and_interfaces("8BCD", &cfg, Some(bios.clone()), Some(ec.clone()), None);
+    let mut plat = Platform::from_config_and_interfaces(
+        "8BCD",
+        &cfg,
+        Some(bios.clone()),
+        Some(ec.clone()),
+        None,
+    );
     assert_eq!(plat.get_cpu_temperature(), 78);
 
     ec.set_reg(0x57, 81);
     *bios.temperature.lock().unwrap() = 70;
     assert_eq!(plat.get_cpu_temperature(), 81);
-    assert_eq!(TempPolicy::parse_str("MaxOfCputAndWmi"), Some(TempPolicy::MaxOfCputAndWmi));
+    assert_eq!(
+        TempPolicy::parse_str("MaxOfCputAndWmi"),
+        Some(TempPolicy::MaxOfCputAndWmi)
+    );
 }
 
 /// E2E-T1-015 [FA-03]: Platform::get_max_temperature excludes TNT2-5 by default even when they spike to 97 C.
@@ -465,7 +513,10 @@ fn t1_021_fa05_shipped_fan_programs_power_and_silent() {
     assert_eq!(power.gpu_power, GpuPowerLevel::Maximum);
     assert!(power.levels.len() >= 15);
     for w in power.levels.windows(2) {
-        assert!(w[0].temperature < w[1].temperature, "Power curve temps must strictly increase");
+        assert!(
+            w[0].temperature < w[1].temperature,
+            "Power curve temps must strictly increase"
+        );
     }
 
     let silent = &summary.fan_programs[1];
@@ -485,16 +536,24 @@ fn t1_022_fa05_standalone_fan_profile_xml_roundtrip() {
     assert_eq!(progs[0].name, "TurboGaming");
 
     let mut cfg = AppConfig::default();
-    let imported = cfg.import_fan_program(&p_path).expect("AppConfig::import_fan_program");
+    let imported = cfg
+        .import_fan_program(&p_path)
+        .expect("AppConfig::import_fan_program");
     assert_eq!(imported, "TurboGaming");
-    let prog = cfg.fan_programs.get("TurboGaming").expect("Imported program");
+    let prog = cfg
+        .fan_programs
+        .get("TurboGaming")
+        .expect("Imported program");
     assert_eq!(prog.fan_mode, FanMode::Performance);
     assert_eq!(prog.gpu_power, GpuPowerLevel::Maximum);
     assert_eq!(prog.levels.len(), 3);
 
     let export_path = ws.file_path("exported_power.xml");
-    cfg.export_fan_program("Power", &export_path).expect("AppConfig::export_fan_program");
-    let exported = ws.read_file("exported_power.xml").expect("Read exported XML");
+    cfg.export_fan_program("Power", &export_path)
+        .expect("AppConfig::export_fan_program");
+    let exported = ws
+        .read_file("exported_power.xml")
+        .expect("Read exported XML");
     let exported_progs = validate_fan_profile_xml(&exported).expect("Validate exported profile");
     assert_eq!(exported_progs[0].name, "Power");
 }
@@ -518,9 +577,21 @@ fn t1_024_fa05_fan_table_serialization_and_equality() {
         fan_count: 2,
         level_count: 3,
         levels: vec![
-            FanLevel { fan1_level: 20, fan2_level: 20, temperature: 40 },
-            FanLevel { fan1_level: 35, fan2_level: 38, temperature: 65 },
-            FanLevel { fan1_level: 54, fan2_level: 54, temperature: 85 },
+            FanLevel {
+                fan1_level: 20,
+                fan2_level: 20,
+                temperature: 40,
+            },
+            FanLevel {
+                fan1_level: 35,
+                fan2_level: 38,
+                temperature: 65,
+            },
+            FanLevel {
+                fan1_level: 54,
+                fan2_level: 54,
+                temperature: 85,
+            },
         ],
     };
     let bytes = table.to_bytes();
@@ -534,10 +605,34 @@ fn t1_024_fa05_fan_table_serialization_and_equality() {
 fn t1_025_fa05_xfcd_countdown_config_defaults() {
     let xml = read_shipped_omenmon_xml().expect("Read OmenMon.xml");
     let summary = validate_omenmon_xml(&xml).expect("Validate OmenMon.xml");
-    assert_eq!(summary.config_scalars.get("FanCountdownExtendInterval").map(String::as_str), Some("120"));
-    assert_eq!(summary.config_scalars.get("FanCountdownExtendThreshold").map(String::as_str), Some("5"));
-    assert_eq!(summary.config_scalars.get("FanProgramDefault").map(String::as_str), Some("Power"));
-    assert_eq!(summary.config_scalars.get("FanProgramDefaultAlt").map(String::as_str), Some("Silent"));
+    assert_eq!(
+        summary
+            .config_scalars
+            .get("FanCountdownExtendInterval")
+            .map(String::as_str),
+        Some("120")
+    );
+    assert_eq!(
+        summary
+            .config_scalars
+            .get("FanCountdownExtendThreshold")
+            .map(String::as_str),
+        Some("5")
+    );
+    assert_eq!(
+        summary
+            .config_scalars
+            .get("FanProgramDefault")
+            .map(String::as_str),
+        Some("Power")
+    );
+    assert_eq!(
+        summary
+            .config_scalars
+            .get("FanProgramDefaultAlt")
+            .map(String::as_str),
+        Some("Silent")
+    );
 }
 
 // ============================================================================
@@ -556,7 +651,10 @@ fn t1_026_fa06_ec_sweep_dumps_le16_tach() {
     );
     let d0 = ec.dump().expect("Dump 0");
     assert_eq!(u16::from_le_bytes([d0[0xB0], d0[0xB1]]), 2080);
-    assert!(ec.trace_snapshot().is_empty(), "dump() must not flood EcTrace");
+    assert!(
+        ec.trace_snapshot().is_empty(),
+        "dump() must not flood EcTrace"
+    );
 }
 
 /// E2E-T1-027 [FA-06]: EC write_byte + read_word supports manual sweep step & tach readback verification.
@@ -590,7 +688,13 @@ fn t1_029_fa06_bios_sweep_restore_prior_mode_and_levels() {
     let transport = Arc::new(MockBiosTransport::new());
     struct RefTransport(Arc<MockBiosTransport>);
     impl omenmon_core::hw::bios::BiosTransport for RefTransport {
-        fn send_raw(&self, c: u32, t: u32, d: Option<&[u8]>, o: usize) -> omenmon_core::error::BiosResult<(i32, Vec<u8>)> {
+        fn send_raw(
+            &self,
+            c: u32,
+            t: u32,
+            d: Option<&[u8]>,
+            o: usize,
+        ) -> omenmon_core::error::BiosResult<(i32, Vec<u8>)> {
             self.0.send_raw(c, t, d, o)
         }
     }
@@ -600,7 +704,9 @@ fn t1_029_fa06_bios_sweep_restore_prior_mode_and_levels() {
         Arc::new(MockClock::new()),
     );
     session.set_fan_level(35, 35).expect("Step 70%");
-    session.set_fan_mode(FanMode::Default).expect("Restore Default");
+    session
+        .set_fan_mode(FanMode::Default)
+        .expect("Restore Default");
     let calls = transport.calls();
     assert_eq!(calls.len(), 3); // 0x10 ping + 0x2E set_fan_level + 0x1A set_fan_mode
     assert_eq!(calls[2].cmd_type, 0x1A);
@@ -610,7 +716,10 @@ fn t1_029_fa06_bios_sweep_restore_prior_mode_and_levels() {
 #[test]
 fn t1_030_fa06_calibration_error_formatting() {
     let err = omenmon_core::error::OmenError::Calibration("Plateau detected at 70%".into());
-    assert_eq!(err.to_string(), "Calibration error: Plateau detected at 70%");
+    assert_eq!(
+        err.to_string(),
+        "Calibration error: Plateau detected at 70%"
+    );
 }
 
 // ============================================================================
@@ -624,7 +733,10 @@ fn t1_031_fa07_battery_glitch_guard_triggers_on_ac_drop() {
     let t0 = Instant::now();
     assert!(!guard.evaluate_reading(true, 85, t0));
     assert!(guard.evaluate_reading(true, 40, t0 + Duration::from_secs(2)));
-    assert!(!guard.is_held(), "evaluate_reading is pure; release is safe");
+    assert!(
+        !guard.is_held(),
+        "evaluate_reading is pure; release is safe"
+    );
     guard.release();
 }
 
@@ -635,7 +747,10 @@ fn t1_032_fa07_ac_flicker_guard_confirms_sustained_transitions() {
     let t0 = Instant::now();
     let initial = guard.is_on_ac();
     assert_eq!(guard.update_state(!initial, t0), None);
-    assert_eq!(guard.update_state(!initial, t0 + Duration::from_millis(3100)), Some(!initial));
+    assert_eq!(
+        guard.update_state(!initial, t0 + Duration::from_millis(3100)),
+        Some(!initial)
+    );
     assert_eq!(guard.is_on_ac(), !initial);
 }
 
@@ -658,12 +773,48 @@ fn t1_033_fa07_power_status_source_transitions() {
 fn t1_034_fa07_shipped_xml_guard_defaults() {
     let xml = read_shipped_omenmon_xml().expect("Read OmenMon.xml");
     let summary = validate_omenmon_xml(&xml).expect("Validate OmenMon.xml");
-    assert_eq!(summary.config_scalars.get("ThermalPanicEnabled").map(String::as_str), Some("false"));
-    assert_eq!(summary.config_scalars.get("ThermalPanicTemperature").map(String::as_str), Some("90"));
-    assert_eq!(summary.config_scalars.get("ThermalPanicHysteresis").map(String::as_str), Some("5"));
-    assert_eq!(summary.config_scalars.get("DisplayOffKeepAwake").map(String::as_str), Some("true"));
-    assert_eq!(summary.config_scalars.get("AcFlickerConfirmSamples").map(String::as_str), Some("3"));
-    assert_eq!(summary.config_scalars.get("AcFlickerMaxDeferralMs").map(String::as_str), Some("60000"));
+    assert_eq!(
+        summary
+            .config_scalars
+            .get("ThermalPanicEnabled")
+            .map(String::as_str),
+        Some("false")
+    );
+    assert_eq!(
+        summary
+            .config_scalars
+            .get("ThermalPanicTemperature")
+            .map(String::as_str),
+        Some("90")
+    );
+    assert_eq!(
+        summary
+            .config_scalars
+            .get("ThermalPanicHysteresis")
+            .map(String::as_str),
+        Some("5")
+    );
+    assert_eq!(
+        summary
+            .config_scalars
+            .get("DisplayOffKeepAwake")
+            .map(String::as_str),
+        Some("true")
+    );
+    assert_eq!(
+        summary
+            .config_scalars
+            .get("AcFlickerConfirmSamples")
+            .map(String::as_str),
+        Some("3")
+    );
+    assert_eq!(
+        summary
+            .config_scalars
+            .get("AcFlickerMaxDeferralMs")
+            .map(String::as_str),
+        Some("60000")
+    );
 }
 
 /// E2E-T1-035 [FA-07]: EmbeddedController resume grace period suppresses lock alert for 15s and clears on 0.
@@ -755,7 +906,11 @@ fn t1_039_fa08_ec_dump_single_lock_and_no_trace_flood() {
 fn t1_040_fa08_ec_trace_1024_wrap_and_markdown() {
     let trace = EcTrace::new();
     for i in 0..1200u64 {
-        let op = if i % 2 == 0 { EcTraceOp::Read } else { EcTraceOp::Write };
+        let op = if i % 2 == 0 {
+            EcTraceOp::Read
+        } else {
+            EcTraceOp::Write
+        };
         trace.record_with_timestamp(op, (i % 256) as u8, (i & 0xFF) as u8, 1000 + i);
     }
     let snap = trace.snapshot();
@@ -780,7 +935,10 @@ fn t1_041_fa09_bios_types_parsing_and_variants() {
     assert_eq!(FanMode::parse_str("L7"), Some(FanMode::Performance));
     assert_eq!(FanMode::parse_str("0x31"), Some(FanMode::Performance));
     assert_eq!(GpuMode::parse_str("Discrete"), Some(GpuMode::Discrete));
-    assert_eq!(GpuPowerLevel::parse_str("Max"), Some(GpuPowerLevel::Maximum));
+    assert_eq!(
+        GpuPowerLevel::parse_str("Max"),
+        Some(GpuPowerLevel::Maximum)
+    );
     assert_eq!(AdapterStatus::from_u8(1), AdapterStatus::MeetsRequirement);
     assert_eq!(KbdType::from_u8(3), KbdType::PerKeyRgb);
     assert_eq!(Backlight::On as u8, 0xE4);
@@ -813,7 +971,12 @@ fn t1_043_fa09_system_data_cpu_power_and_anim_table() {
     assert!(sys.gpu_mode_switch_flags().is_supported());
     assert!(!SysGpuModeSwitch(0x01).is_supported());
 
-    let cpu = CpuPowerData { limit1: 55, limit2: 75, limit4: 110, limit_with_gpu: 40 };
+    let cpu = CpuPowerData {
+        limit1: 55,
+        limit2: 75,
+        limit4: 110,
+        limit_with_gpu: 40,
+    };
     assert_eq!(CpuPowerData::from_bytes(&cpu.to_bytes()), cpu);
 
     let anim = AnimTable::from_bytes(&[0xAA, 0x55]);
@@ -826,14 +989,22 @@ fn t1_044_fa09_set_gpu_power_87c_default_and_200ms_double_write() {
     let transport = Arc::new(MockBiosTransport::new());
     struct SharedT(Arc<MockBiosTransport>);
     impl omenmon_core::hw::bios::BiosTransport for SharedT {
-        fn send_raw(&self, c: u32, t: u32, d: Option<&[u8]>, o: usize) -> omenmon_core::error::BiosResult<(i32, Vec<u8>)> {
+        fn send_raw(
+            &self,
+            c: u32,
+            t: u32,
+            d: Option<&[u8]>,
+            o: usize,
+        ) -> omenmon_core::error::BiosResult<(i32, Vec<u8>)> {
             self.0.send_raw(c, t, d, o)
         }
     }
     let clock = Arc::new(MockClock::new());
-    let bios = BiosSession::with_transport(Box::new(SharedT(transport.clone())), "8BCD", clock.clone());
+    let bios =
+        BiosSession::with_transport(Box::new(SharedT(transport.clone())), "8BCD", clock.clone());
 
-    bios.set_gpu_power_level(GpuPowerLevel::Maximum).expect("Set GPU power max");
+    bios.set_gpu_power_level(GpuPowerLevel::Maximum)
+        .expect("Set GPU power max");
     assert_eq!(clock.sleep_log(), vec![Duration::from_millis(200)]);
 
     let writes: Vec<_> = transport
@@ -842,8 +1013,14 @@ fn t1_044_fa09_set_gpu_power_87c_default_and_200ms_double_write() {
         .filter(|c| c.cmd == BiosCmd::Default as u32 && c.cmd_type == 0x22)
         .collect();
     assert_eq!(writes.len(), 2);
-    assert_eq!(writes[0].in_data.as_deref(), Some([1, 1, 1, 0x57].as_slice()));
-    assert_eq!(writes[1].in_data.as_deref(), Some([1, 1, 1, 0x57].as_slice()));
+    assert_eq!(
+        writes[0].in_data.as_deref(),
+        Some([1, 1, 1, 0x57].as_slice())
+    );
+    assert_eq!(
+        writes[1].in_data.as_deref(),
+        Some([1, 1, 1, 0x57].as_slice())
+    );
 }
 
 /// E2E-T1-045 [FA-09]: BiosSession::set_fan_level sends 0x10 fan-count ping before 0x2E & WmiSysInfo returns metadata.
@@ -852,11 +1029,21 @@ fn t1_045_fa09_set_fan_level_ping_sequence_and_wmi_sys_info() {
     let transport = Arc::new(MockBiosTransport::new());
     struct SharedT(Arc<MockBiosTransport>);
     impl omenmon_core::hw::bios::BiosTransport for SharedT {
-        fn send_raw(&self, c: u32, t: u32, d: Option<&[u8]>, o: usize) -> omenmon_core::error::BiosResult<(i32, Vec<u8>)> {
+        fn send_raw(
+            &self,
+            c: u32,
+            t: u32,
+            d: Option<&[u8]>,
+            o: usize,
+        ) -> omenmon_core::error::BiosResult<(i32, Vec<u8>)> {
             self.0.send_raw(c, t, d, o)
         }
     }
-    let bios = BiosSession::with_transport(Box::new(SharedT(transport.clone())), "8BCD", Arc::new(MockClock::new()));
+    let bios = BiosSession::with_transport(
+        Box::new(SharedT(transport.clone())),
+        "8BCD",
+        Arc::new(MockClock::new()),
+    );
     bios.set_fan_level(35, 40).expect("Set fan level");
     let calls = transport.calls();
     assert_eq!(calls.len(), 2);
@@ -889,7 +1076,13 @@ fn t1_046_fa10_fandata_pipe_constant_and_wire_format() {
 
     server.publish(4022, 3623);
     let frame = client.read_line_json().expect("Read frame");
-    assert_eq!(frame, FanDataFrame { cpu: 4022, gpu: 3623 });
+    assert_eq!(
+        frame,
+        FanDataFrame {
+            cpu: 4022,
+            gpu: 3623
+        }
+    );
     server.stop();
 }
 
@@ -903,7 +1096,13 @@ fn t1_047_fa10_fandata_cached_snapshot_on_connect() {
 
     let mut client = FanDataTestClient::connect(&pipe_name).expect("Connect late client");
     let frame = client.read_line_json().expect("Read cached frame");
-    assert_eq!(frame, FanDataFrame { cpu: 3100, gpu: 2900 });
+    assert_eq!(
+        frame,
+        FanDataFrame {
+            cpu: 3100,
+            gpu: 2900
+        }
+    );
     server.stop();
 }
 
@@ -918,9 +1117,27 @@ fn t1_048_fa10_fandata_multi_client_fanout() {
     assert!(wait_for_fandata_clients(&server, 3, Duration::from_secs(2)));
 
     server.publish(2500, 2700);
-    assert_eq!(c1.read_line_json().unwrap(), FanDataFrame { cpu: 2500, gpu: 2700 });
-    assert_eq!(c2.read_line_json().unwrap(), FanDataFrame { cpu: 2500, gpu: 2700 });
-    assert_eq!(c3.read_line_json().unwrap(), FanDataFrame { cpu: 2500, gpu: 2700 });
+    assert_eq!(
+        c1.read_line_json().unwrap(),
+        FanDataFrame {
+            cpu: 2500,
+            gpu: 2700
+        }
+    );
+    assert_eq!(
+        c2.read_line_json().unwrap(),
+        FanDataFrame {
+            cpu: 2500,
+            gpu: 2700
+        }
+    );
+    assert_eq!(
+        c3.read_line_json().unwrap(),
+        FanDataFrame {
+            cpu: 2500,
+            gpu: 2700
+        }
+    );
     server.stop();
 }
 
@@ -946,7 +1163,10 @@ fn t1_049_fa10_fan_telemetry_struct_and_default_config() {
     server.publish_telemetry(&t);
     assert_eq!(
         client.read_line_json().expect("Read telemetry frame"),
-        FanDataFrame { cpu: 3200, gpu: 2800 }
+        FanDataFrame {
+            cpu: 3200,
+            gpu: 2800
+        }
     );
     server.stop();
 
@@ -1000,7 +1220,10 @@ fn t1_052_fa11_task_scheduler_enable_disable() {
     assert!(backend.query_status(TaskKind::Key).unwrap().enabled);
     backend.set_enabled(TaskKind::Key, false).unwrap();
     assert!(!backend.query_status(TaskKind::Key).unwrap().enabled);
-    assert_eq!(backend.history(), vec![(TaskKind::Key, true), (TaskKind::Key, false)]);
+    assert_eq!(
+        backend.history(),
+        vec![(TaskKind::Key, true), (TaskKind::Key, false)]
+    );
 }
 
 /// E2E-T1-053 [FA-11]: OmenMon.xml <KeyCustomAction> ships valid command and minimized flag.
@@ -1027,9 +1250,27 @@ fn t1_054_fa11_task_kind_serde_roundtrip() {
 fn t1_055_fa11_key_toggle_priority_defaults_in_xml() {
     let xml = read_shipped_omenmon_xml().expect("Read OmenMon.xml");
     let summary = validate_omenmon_xml(&xml).expect("Validate OmenMon.xml");
-    assert_eq!(summary.config_scalars.get("KeyToggleColorPreset").map(String::as_str), Some("true"));
-    assert_eq!(summary.config_scalars.get("KeyToggleFanProgram").map(String::as_str), Some("false"));
-    assert_eq!(summary.config_scalars.get("KeyToggleFanProgramCycleAll").map(String::as_str), Some("true"));
+    assert_eq!(
+        summary
+            .config_scalars
+            .get("KeyToggleColorPreset")
+            .map(String::as_str),
+        Some("true")
+    );
+    assert_eq!(
+        summary
+            .config_scalars
+            .get("KeyToggleFanProgram")
+            .map(String::as_str),
+        Some("false")
+    );
+    assert_eq!(
+        summary
+            .config_scalars
+            .get("KeyToggleFanProgramCycleAll")
+            .map(String::as_str),
+        Some("true")
+    );
 }
 
 // ============================================================================
@@ -1043,7 +1284,11 @@ fn t1_056_fa12_cli_help_and_version_subprocess() {
     let help = runner.run(&["--help"]).expect("Run --help");
     assert_eq!(help.exit_code, 0, "stderr: {}", help.stderr);
     for sub in ["bios", "ec", "ecmon", "fan", "probe", "diag", "gui"] {
-        assert!(help.stdout.contains(sub), "--help missing subcommand '{}'", sub);
+        assert!(
+            help.stdout.contains(sub),
+            "--help missing subcommand '{}'",
+            sub
+        );
     }
 
     let short_h = runner.run(&["-h"]).expect("Run -h");
@@ -1058,9 +1303,16 @@ fn t1_056_fa12_cli_help_and_version_subprocess() {
 #[test]
 fn t1_057_fa12_cli_subcommand_help_and_legacy_dash_normalization() {
     let runner = ProcessRunner::locate_omenmon_cli().expect("Locate omenmon.exe");
-    for arg in ["bios", "-bios", "ec", "-ec", "fan", "-fan", "probe", "-probe", "diag", "-diag", "gui", "-gui"] {
+    for arg in [
+        "bios", "-bios", "ec", "-ec", "fan", "-fan", "probe", "-probe", "diag", "-diag", "gui",
+        "-gui",
+    ] {
         let out = runner.run(&[arg, "--help"]).expect("Run subcommand --help");
-        assert_eq!(out.exit_code, 0, "Failed on '{} --help': {}", arg, out.stderr);
+        assert_eq!(
+            out.exit_code, 0,
+            "Failed on '{} --help': {}",
+            arg, out.stderr
+        );
     }
 }
 
@@ -1069,8 +1321,15 @@ fn t1_057_fa12_cli_subcommand_help_and_legacy_dash_normalization() {
 fn t1_058_fa12_cli_chainable_prog_list_m4_parity() {
     let runner = ProcessRunner::locate_omenmon_cli().expect("Locate omenmon.exe");
     let out = runner.run(&["-Prog"]).expect("Run -Prog");
-    assert_eq!(out.exit_code, 0, "M4 -Prog list parity expected exit 0; stderr={}", out.stderr);
-    assert!(out.stdout.contains("Power"), "Expected Power program in -Prog output");
+    assert_eq!(
+        out.exit_code, 0,
+        "M4 -Prog list parity expected exit 0; stderr={}",
+        out.stderr
+    );
+    assert!(
+        out.stdout.contains("Power"),
+        "Expected Power program in -Prog output"
+    );
 }
 
 /// E2E-T1-059 [FA-12]: omenmon.exe probe produces Markdown report safely without crashing.
@@ -1093,8 +1352,12 @@ fn t1_060_fa12_cli_probe_json_output_m4_parity() {
     let runner = ProcessRunner::locate_omenmon_cli().expect("Locate omenmon.exe");
     let out = runner.run(&["probe", "--json"]).expect("Run probe --json");
     assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
-    let parsed: serde_json::Value = serde_json::from_str(&out.stdout)
-        .unwrap_or_else(|e| panic!("Expected valid JSON from `probe --json`, got error {}: stdout={}", e, out.stdout));
+    let parsed: serde_json::Value = serde_json::from_str(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "Expected valid JSON from `probe --json`, got error {}: stdout={}",
+            e, out.stdout
+        )
+    });
     assert!(parsed.is_object());
 }
 
@@ -1202,7 +1465,10 @@ fn t1_064_fa13_dynamic_tray_font_and_icon_assets() {
         "IoMon.ttf does not start with valid SFNT font signature"
     );
     let ico = std::fs::read(root.join("Resources/IconTray.ico")).expect("Read IconTray.ico");
-    assert!(ico.starts_with(&[0x00, 0x00, 0x01, 0x00]), "Invalid ICO header");
+    assert!(
+        ico.starts_with(&[0x00, 0x00, 0x01, 0x00]),
+        "Invalid ICO header"
+    );
 }
 
 /// E2E-T1-065 [FA-13]: Suspend/resume grace cycle via EcIo trait coordinates cleanly with MockBiosClient.
@@ -1227,9 +1493,17 @@ fn t1_066_fa14_gui_9_sensor_and_fahrenheit_config() {
     let xml = read_shipped_omenmon_xml().expect("Read OmenMon.xml");
     let summary = validate_omenmon_xml(&xml).expect("Validate OmenMon.xml");
     let names: Vec<&str> = summary.sensors.iter().map(|s| s.name.as_str()).collect();
-    assert_eq!(names, ["CPUT", "GPTM", "BIOS", "RTMP", "TMP1", "TNT2", "TNT3", "TNT4", "TNT5"]);
     assert_eq!(
-        summary.config_scalars.get("TemperatureUseFahrenheit").map(String::as_str),
+        names,
+        [
+            "CPUT", "GPTM", "BIOS", "RTMP", "TMP1", "TNT2", "TNT3", "TNT4", "TNT5"
+        ]
+    );
+    assert_eq!(
+        summary
+            .config_scalars
+            .get("TemperatureUseFahrenheit")
+            .map(String::as_str),
         Some("false")
     );
 }
@@ -1254,9 +1528,19 @@ fn t1_068_fa14_color_presets_all_parse_4_zones() {
     assert_eq!(summary.color_presets.len(), 6);
     for (name, val) in &summary.color_presets {
         let parts: Vec<&str> = val.split(':').collect();
-        assert_eq!(parts.len(), 4, "Preset {} must have 4 colon-separated colors", name);
+        assert_eq!(
+            parts.len(),
+            4,
+            "Preset {} must have 4 colon-separated colors",
+            name
+        );
         for p in parts {
-            assert!(RgbColor::from_hex(p).is_some(), "Invalid hex '{}' in preset '{}'", p, name);
+            assert!(
+                RgbColor::from_hex(p).is_some(),
+                "Invalid hex '{}' in preset '{}'",
+                p,
+                name
+            );
         }
     }
 }
@@ -1274,7 +1558,11 @@ fn t1_069_fa14_gui_settings_keys_present_in_xml() {
         "GuiStayOnTop",
         "GuiTipDuration",
     ] {
-        assert!(summary.config_scalars.contains_key(key), "Missing GUI config key {}", key);
+        assert!(
+            summary.config_scalars.contains_key(key),
+            "Missing GUI config key {}",
+            key
+        );
     }
 }
 
@@ -1322,14 +1610,25 @@ fn t1_073_fa15_8e41_skips_all_12_freeze_prone_bios_ops() {
     let transport = Arc::new(MockBiosTransport::new().forbid_all());
     struct SharedT(Arc<MockBiosTransport>);
     impl omenmon_core::hw::bios::BiosTransport for SharedT {
-        fn send_raw(&self, c: u32, t: u32, d: Option<&[u8]>, o: usize) -> omenmon_core::error::BiosResult<(i32, Vec<u8>)> {
+        fn send_raw(
+            &self,
+            c: u32,
+            t: u32,
+            d: Option<&[u8]>,
+            o: usize,
+        ) -> omenmon_core::error::BiosResult<(i32, Vec<u8>)> {
             self.0.send_raw(c, t, d, o)
         }
     }
-    let bios = BiosSession::with_transport(Box::new(SharedT(transport.clone())), "8E41", Arc::new(MockClock::new()));
+    let bios = BiosSession::with_transport(
+        Box::new(SharedT(transport.clone())),
+        "8E41",
+        Arc::new(MockClock::new()),
+    );
 
     assert_eq!(bios.get_gpu_power().unwrap(), GpuPowerData::default());
-    bios.set_gpu_power(&GpuPowerData::from_level(GpuPowerLevel::Maximum)).unwrap();
+    bios.set_gpu_power(&GpuPowerData::from_level(GpuPowerLevel::Maximum))
+        .unwrap();
     assert_eq!(bios.get_fan_table().unwrap(), FanTable::default());
     bios.set_fan_table(&FanTable::default()).unwrap();
     assert_eq!(bios.get_throttling().unwrap(), Throttling::Unknown);
@@ -1349,7 +1648,11 @@ fn t1_073_fa15_8e41_skips_all_12_freeze_prone_bios_ops() {
 #[test]
 fn t1_074_fa15_zero_outbound_network_telemetry_audit() {
     let hits = scan_workspace_zero_network_telemetry(&repo_root()).expect("Scan workspace");
-    assert!(hits.is_empty(), "Found forbidden network telemetry references: {:?}", hits);
+    assert!(
+        hits.is_empty(),
+        "Found forbidden network telemetry references: {:?}",
+        hits
+    );
 }
 
 /// E2E-T1-075 [FA-15]: Shipped Resources/ assets and OmenMon.manifest satisfy integrity & DPI/admin contracts.

@@ -13,12 +13,20 @@ static PIPE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub fn unique_fan_data_pipe_name() -> String {
     let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!(r"\\.\pipe\OmenMon_FanData_E2E_{}_{}", std::process::id(), seq)
+    format!(
+        r"\\.\pipe\OmenMon_FanData_E2E_{}_{}",
+        std::process::id(),
+        seq
+    )
 }
 
 pub fn unique_gui_ipc_pipe_name() -> String {
     let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!(r"\\.\pipe\OmenMon_GUI_IPC_E2E_{}_{}", std::process::id(), seq)
+    format!(
+        r"\\.\pipe\OmenMon_GUI_IPC_E2E_{}_{}",
+        std::process::id(),
+        seq
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

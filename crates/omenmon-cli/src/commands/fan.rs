@@ -4,8 +4,8 @@ use crate::error::{CliError, CliResult};
 use crate::format::create_styled_table;
 use comfy_table::Cell;
 use omenmon_core::hw::bios_types::FanMode;
-use omenmon_core::hw::fan_curve::{resolve_writable_ceiling, LEVEL_MAX_DEFAULT};
-use serde_json::{json, Map, Value};
+use omenmon_core::hw::fan_curve::{LEVEL_MAX_DEFAULT, resolve_writable_ceiling};
+use serde_json::{Map, Value, json};
 use std::io::Write;
 
 fn celsius_to_fahrenheit(temp_c: u8) -> i32 {
@@ -80,7 +80,11 @@ pub fn execute_fan_command(ctx: &mut CliContext, args: &FanArgs) -> CliResult<Va
                 msg
             )));
         }
-        writeln!(ctx.err, "WARNING: {} Proceeding because --force was set.", msg)?;
+        writeln!(
+            ctx.err,
+            "WARNING: {} Proceeding because --force was set.",
+            msg
+        )?;
         freeze_warning = Some(msg);
     }
 
@@ -199,7 +203,11 @@ pub fn execute_fan_command(ctx: &mut CliContext, args: &FanArgs) -> CliResult<Va
         ]);
 
         writeln!(ctx.out, "\n=== Cooling & Fan Status ===\n")?;
-        writeln!(ctx.out, "Platform Model Preset: {}", platform.preset.display_name)?;
+        writeln!(
+            ctx.out,
+            "Platform Model Preset: {}",
+            platform.preset.display_name
+        )?;
         writeln!(ctx.out, "Motherboard ID: {}", platform.product_id)?;
         writeln!(
             ctx.out,
@@ -259,12 +267,14 @@ fn parse_level_pair_raw(level_str: &str) -> CliResult<(u16, u16)> {
                 level_str
             )));
         }
-        let f1 = a.trim().parse::<u16>().map_err(|_| {
-            CliError::Usage(format!("Invalid CPU fan level '{}'", a.trim()))
-        })?;
-        let f2 = b.trim().parse::<u16>().map_err(|_| {
-            CliError::Usage(format!("Invalid GPU fan level '{}'", b.trim()))
-        })?;
+        let f1 = a
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| CliError::Usage(format!("Invalid CPU fan level '{}'", a.trim())))?;
+        let f2 = b
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| CliError::Usage(format!("Invalid GPU fan level '{}'", b.trim())))?;
         Ok((f1, f2))
     } else {
         let single = trimmed.parse::<u16>().map_err(|_| {
@@ -286,14 +296,14 @@ mod tests {
     fn test_fan_fixes_10x_krpm_bug_and_displays_gpu_na_and_xfcd() {
         let mut regs = [0u8; 256];
         regs[0x57] = 61; // CPUT = 61 C
-        regs[0xB7] = 0;  // GPTM = 0 (unobserved/parked!)
+        regs[0xB7] = 0; // GPTM = 0 (unobserved/parked!)
         regs[0xB0] = 0xAC;
         regs[0xB1] = 0x0D; // 3500 RPM
         regs[0xB2] = 0xA0;
         regs[0xB3] = 0x0F; // 4000 RPM
         regs[0x62] = 0x06; // OMCC manual on
-        regs[0x63] = 95;   // XFCD countdown = 95 s
-        regs[0x95] = 49;   // FanMode::Performance
+        regs[0x63] = 95; // XFCD countdown = 95 s
+        regs[0x95] = 49; // FanMode::Performance
 
         let ec = MockEc::new(regs);
         let bios = MockBios::new("8BCD"); // fan_levels = (35, 40)
@@ -315,11 +325,23 @@ mod tests {
         // Must be 3.5 krpm & 4.0 krpm, NOT 35 krpm & 40 krpm!
         assert!(text.contains("3.5 krpm"), "stdout={}", text);
         assert!(text.contains("4.0 krpm"), "stdout={}", text);
-        assert!(!text.contains("35 krpm"), "10x krpm bug still present: {}", text);
+        assert!(
+            !text.contains("35 krpm"),
+            "10x krpm bug still present: {}",
+            text
+        );
         // Unobserved GPU temperature must show N/A!
-        assert!(text.contains("N/A"), "Expected N/A for unobserved GPU temp: {}", text);
+        assert!(
+            text.contains("N/A"),
+            "Expected N/A for unobserved GPU temp: {}",
+            text
+        );
         // XFCD countdown shown
-        assert!(text.contains("95 s"), "Expected XFCD countdown 95 s: {}", text);
+        assert!(
+            text.contains("95 s"),
+            "Expected XFCD countdown 95 s: {}",
+            text
+        );
 
         assert_eq!(val["gpu_temp_c"], Value::Null);
         assert_eq!(val["gpu_temp_observed"], false);
@@ -459,10 +481,7 @@ mod tests {
             Box::new(SharedBuffer::new()),
             Box::new(err_out.clone()),
         )
-        .with_init_errors(
-            Some("WMI access denied"),
-            Some("PawnIOLib.dll not found"),
-        );
+        .with_init_errors(Some("WMI access denied"), Some("PawnIOLib.dll not found"));
 
         let val_no_hw = execute_fan_command(&mut ctx_no_hw, &FanArgs::default()).unwrap();
         let stderr_str = err_out.as_string();

@@ -1,11 +1,9 @@
+use crate::Result;
 use crate::mocks::{BiosCallRecord, MockEcLockBackend, MockEcPortIo};
 use crate::validators::OmenMonXmlSummary;
-use crate::Result;
 use omenmon_core::hw::autodetector::AutoDetector;
 use omenmon_core::hw::ec::EmbeddedController;
-use omenmon_core::hw::preset::{
-    has_max_fan_freeze, PlatformPreset, MAX_FAN_FREEZE_BOARDS,
-};
+use omenmon_core::hw::preset::{MAX_FAN_FREEZE_BOARDS, PlatformPreset, has_max_fan_freeze};
 use std::path::Path;
 
 /// Runs `EmbeddedController::dump()` over a write-forbidding `MockEcPortIo` and feeds the
@@ -49,7 +47,10 @@ pub fn assert_max_fan_freeze_23_boards() -> Result<()> {
         let mut preset = PlatformPreset::default_2022();
         preset.product_id = board.to_string();
         if !preset.has_max_fan_freeze() {
-            return Err(format!("PlatformPreset::has_max_fan_freeze() false for {}", board));
+            return Err(format!(
+                "PlatformPreset::has_max_fan_freeze() false for {}",
+                board
+            ));
         }
         let ceiling = preset.effective_max_fan_level_safe(55);
         if ceiling != 54 {
@@ -84,7 +85,10 @@ pub fn assert_tnt_sensors_disabled(summary: &OmenMonXmlSummary) -> Result<()> {
         .find(|s| s.name == "BIOS")
         .ok_or_else(|| "Missing BIOS sensor in OmenMon.xml".to_string())?;
     if bios.use_flag != Some(true) {
-        return Err(format!("BIOS sensor expected Use=\"true\", found {:?}", bios.use_flag));
+        return Err(format!(
+            "BIOS sensor expected Use=\"true\", found {:?}",
+            bios.use_flag
+        ));
     }
     Ok(())
 }
@@ -129,7 +133,10 @@ pub fn scan_workspace_zero_network_telemetry(repo_root: &Path) -> Result<Vec<Str
             if lower.contains(&format!("\"{}\"", crate_name))
                 || lower.contains(&format!("{} =", crate_name))
             {
-                hits.push(format!("{}: forbidden crate '{}'", manifest_name, crate_name));
+                hits.push(format!(
+                    "{}: forbidden crate '{}'",
+                    manifest_name, crate_name
+                ));
             }
         }
     }
@@ -158,8 +165,8 @@ fn scan_dir_recursive(dir: &Path, symbols: &[&str], hits: &mut Vec<String>) -> R
     if !dir.is_dir() {
         return Ok(());
     }
-    let entries = std::fs::read_dir(dir)
-        .map_err(|e| format!("Reading dir {}: {}", dir.display(), e))?;
+    let entries =
+        std::fs::read_dir(dir).map_err(|e| format!("Reading dir {}: {}", dir.display(), e))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("Dir entry error: {}", e))?;
         let path = entry.path();
@@ -202,8 +209,8 @@ pub fn verify_shipped_resources(repo_root: &Path) -> Result<()> {
         if !path.is_file() {
             return Err(format!("Missing required asset: {}", path.display()));
         }
-        let meta = std::fs::metadata(&path)
-            .map_err(|e| format!("Stat {}: {}", path.display(), e))?;
+        let meta =
+            std::fs::metadata(&path).map_err(|e| format!("Stat {}: {}", path.display(), e))?;
         if meta.len() == 0 {
             return Err(format!("Asset {} is empty (0 bytes)", path.display()));
         }

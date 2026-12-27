@@ -4,8 +4,10 @@ use anyhow::{Context, Result};
 /// Default square RGBA icon resolution for Windows system tray badges.
 pub const DEFAULT_ICON_SIZE: u32 = 32;
 
-const IOMON_FONT_BYTES: &[u8] =
-    include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Resources/IoMon.ttf"));
+const IOMON_FONT_BYTES: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../Resources/IoMon.ttf"
+));
 const ICON_TRAY_ICO_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../Resources/IconTray.ico"
@@ -77,7 +79,12 @@ pub fn render_temperature_badge(
     let mut rgba = vec![0u8; (size * size * 4) as usize];
 
     if has_background {
-        draw_rounded_badge_bg(&mut rgba, size, [21, 24, 34, 245], [accent[0], accent[1], accent[2], 255]);
+        draw_rounded_badge_bg(
+            &mut rgba,
+            size,
+            [21, 24, 34, 245],
+            [accent[0], accent[1], accent[2], 255],
+        );
     }
 
     let fg = if has_background {
@@ -139,7 +146,14 @@ pub fn render_temperature_badge(
                     let base_y = gy0 + ry as i32;
                     let shadow_a = (cov * 170.0).min(255.0) as u8;
                     for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
-                        blend_pixel(&mut rgba, size, base_x + dx, base_y + dy, [10, 12, 18], shadow_a);
+                        blend_pixel(
+                            &mut rgba,
+                            size,
+                            base_x + dx,
+                            base_y + dy,
+                            [10, 12, 18],
+                            shadow_a,
+                        );
                     }
                 });
             }

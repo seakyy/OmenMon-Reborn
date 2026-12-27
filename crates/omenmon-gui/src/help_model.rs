@@ -1,5 +1,5 @@
 use crate::slint_ui::{HelpBlockItem, HelpExampleItem, HelpTopicItem, MainWindow};
-use omenmon_core::manual::{self, ManBlock, ManPage, FULL_MANUAL_MD};
+use omenmon_core::manual::{self, FULL_MANUAL_MD, ManBlock, ManPage};
 use slint::{ModelRc, SharedString, VecModel};
 
 /// Converts a parsed [`ManPage`] into formatted [`HelpBlockItem`] entries, skipping sections
@@ -174,12 +174,16 @@ mod tests {
         let blocks = build_help_blocks(fan_page);
         assert!(!blocks.is_empty());
         // Dedicated cards handle NAME / SYNOPSIS / EXAMPLES / SEE ALSO, so blocks start at DESCRIPTION
-        assert!(!blocks
-            .iter()
-            .any(|b| b.kind.as_str() == "heading" && b.text.as_str() == "SYNOPSIS"));
-        assert!(blocks
-            .iter()
-            .any(|b| b.kind.as_str() == "heading" && b.text.as_str() == "DESCRIPTION"));
+        assert!(
+            !blocks
+                .iter()
+                .any(|b| b.kind.as_str() == "heading" && b.text.as_str() == "SYNOPSIS")
+        );
+        assert!(
+            blocks
+                .iter()
+                .any(|b| b.kind.as_str() == "heading" && b.text.as_str() == "DESCRIPTION")
+        );
         assert!(blocks.iter().any(|b| b.kind.as_str() == "callout"));
     }
 

@@ -1,25 +1,25 @@
 use crate::args::GuiArgs;
 use crate::commands::CliContext;
 use crate::error::{CliError, CliResult};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_MORE_DATA,
     ERROR_PIPE_BUSY, ERROR_PIPE_NOT_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
     WIN32_ERROR,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_OVERLAPPED,
-    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING, SECURITY_ANONYMOUS,
-    SECURITY_SQOS_PRESENT,
+    CreateFileW, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ,
+    FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING, ReadFile, SECURITY_ANONYMOUS,
+    SECURITY_SQOS_PRESENT, WriteFile,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::WaitNamedPipeW;
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
+use windows::core::PCWSTR;
 
 pub const DEFAULT_GUI_IPC_PIPE: &str = r"\\.\pipe\OmenMon_GUI_IPC";
 const PIPE_WAIT_TIMEOUT_MS: u32 = 300;
@@ -58,7 +58,9 @@ fn create_manual_reset_event() -> CliResult<OwnedHandle> {
     let h = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
         .map_err(|e| CliError::Task(format!("Failed to create IPC overlapped event: {}", e)))?;
     if h.is_invalid() || h.0.is_null() {
-        return Err(CliError::Task("CreateEventW returned invalid handle".into()));
+        return Err(CliError::Task(
+            "CreateEventW returned invalid handle".into(),
+        ));
     }
     Ok(OwnedHandle(h))
 }
@@ -340,7 +342,9 @@ fn resolve_ipc_verbs(args: &GuiArgs) -> CliResult<Vec<String>> {
     if let Some(ref mode) = args.fanmode {
         let trimmed = mode.trim();
         if trimmed.is_empty() {
-            return Err(CliError::Usage("GUI --fanmode value must not be empty".into()));
+            return Err(CliError::Usage(
+                "GUI --fanmode value must not be empty".into(),
+            ));
         }
         cmds.push(format!("fanmode={}", trimmed));
     }
@@ -446,9 +450,7 @@ fn launch_gui(_ctx: &mut CliContext, minimize: bool) -> CliResult<PathBuf> {
     }
 
     let gui_path = find_gui_binary().ok_or_else(|| {
-        CliError::Task(
-            "Trusted sibling omenmon-gui.exe not found next to omenmon.exe.".into(),
-        )
+        CliError::Task("Trusted sibling omenmon-gui.exe not found next to omenmon.exe.".into())
     })?;
     spawn_gui_detached(&gui_path, minimize)?;
     Ok(gui_path)
@@ -644,11 +646,7 @@ mod tests {
     #[test]
     fn test_gui_ipc_all_seven_verbs_and_ok_ack() {
         let id = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let pipe_name = format!(
-            r"\\.\pipe\OmenMon_CLI_Test_{}_{}",
-            std::process::id(),
-            id
-        );
+        let pipe_name = format!(r"\\.\pipe\OmenMon_CLI_Test_{}_{}", std::process::id(), id);
         let received = Arc::new(Mutex::new(Vec::<String>::new()));
         let rx_clone = received.clone();
         let srv_pipe = pipe_name.clone();
@@ -726,20 +724,13 @@ mod tests {
 
         server.join().unwrap();
         let got = received.lock().unwrap().clone();
-        assert_eq!(
-            got,
-            verbs.iter().map(|s| s.to_string()).collect::<Vec<_>>()
-        );
+        assert_eq!(got, verbs.iter().map(|s| s.to_string()).collect::<Vec<_>>());
     }
 
     #[test]
     fn test_gui_ipc_handles_pipe_busy_with_wait_retry() {
         let id = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let pipe_name = format!(
-            r"\\.\pipe\OmenMon_CLI_Busy_{}_{}",
-            std::process::id(),
-            id
-        );
+        let pipe_name = format!(r"\\.\pipe\OmenMon_CLI_Busy_{}_{}", std::process::id(), id);
         let srv_pipe = pipe_name.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
 
@@ -868,9 +859,13 @@ mod tests {
         });
 
         ready2_rx.recv().unwrap();
-        let err_big = send_ipc_command_with_limits(&pipe2, "show", Duration::from_secs(1), 512)
-            .unwrap_err();
-        assert!(err_big.to_string().contains("maximum length"), "err={}", err_big);
+        let err_big =
+            send_ipc_command_with_limits(&pipe2, "show", Duration::from_secs(1), 512).unwrap_err();
+        assert!(
+            err_big.to_string().contains("maximum length"),
+            "err={}",
+            err_big
+        );
         let _ = stop2_tx.send(());
         srv2.join().unwrap();
     }

@@ -1,5 +1,5 @@
 use crate::config::models::find_model_case_insensitive;
-use crate::config::xml_schema::{parse_u16_conv, parse_u8_conv};
+use crate::config::xml_schema::{parse_u8_conv, parse_u16_conv};
 use crate::error::{OmenError, Result};
 use crate::hw::preset::{FanRpmSource, PlatformPreset, RpmEncoding};
 use crate::hw::traits::EcIo;
@@ -72,66 +72,606 @@ const fn kb(
 /// Note: C# AutoCal.cs:494 declared "8E9A" as (0xC5 LE16, SingleFan=true) and AutoCal.cs:805
 /// overwrote it with (0x70/0x7E LE16, SingleFan=false), matching OmenMon.xml:1513.
 pub const KNOWN_BOARDS: [KnownBoardEntry; 60] = [
-    kb("8600", 0x45, RpmEncoding::LittleEndian16, 0, 0x47, RpmEncoding::LittleEndian16, 0, false),
-    kb("8D87", 0x70, RpmEncoding::LittleEndian16, 0, 0x9F, RpmEncoding::LittleEndian16, 0, false),
-    kb("8BD4", 0x11, RpmEncoding::DirectMultiplier8, 0, 0x14, RpmEncoding::DirectMultiplier8, 0, false),
-    kb("8DD0", 0xB0, RpmEncoding::LittleEndian16, 0, 0xB2, RpmEncoding::LittleEndian16, 0, false),
-    kb("8C9C", 0x00, RpmEncoding::BiosLevelMirror, 100, 0x00, RpmEncoding::BiosLevelMirror, 100, false),
-    kb("8BB3", 0xF1, RpmEncoding::DirectMultiplier8, 0, 0x00, RpmEncoding::LittleEndian16, 0, true),
-    kb("8BA9", 0xF1, RpmEncoding::LittleEndian16, 0, 0x00, RpmEncoding::LittleEndian16, 0, true),
-    kb("8D41", 0x5C, RpmEncoding::LittleEndian16, 0, 0x70, RpmEncoding::LittleEndian16, 0, false),
-    kb("8A18", 0xB0, RpmEncoding::LittleEndian16, 0, 0xB2, RpmEncoding::LittleEndian16, 0, false),
-    kb("8A3E", 0xB0, RpmEncoding::LittleEndian16, 0, 0xB2, RpmEncoding::LittleEndian16, 0, false),
-    kb("8A50", 0xB0, RpmEncoding::LittleEndian16, 0, 0x00, RpmEncoding::LittleEndian16, 0, true),
-    kb("8C99", 0x11, RpmEncoding::DirectMultiplier8, 0, 0x14, RpmEncoding::DirectMultiplier8, 0, false),
-    kb("8BCA", 0x11, RpmEncoding::DirectMultiplier8, 0, 0x14, RpmEncoding::DirectMultiplier8, 0, false),
-    kb("8DD2", 0xB0, RpmEncoding::LittleEndian16, 0, 0xB2, RpmEncoding::LittleEndian16, 0, false),
-    kb("8BCD", 0xB0, RpmEncoding::LittleEndian16, 0, 0xB2, RpmEncoding::LittleEndian16, 0, false),
-    kb("8787", 0xB0, RpmEncoding::LittleEndian16, 0, 0xB2, RpmEncoding::LittleEndian16, 0, false),
-    kb("8788", 0xB0, RpmEncoding::LittleEndian16, 0, 0xB2, RpmEncoding::LittleEndian16, 0, false),
-    kb("8C2E", 0xB0, RpmEncoding::LittleEndian16, 0, 0xB2, RpmEncoding::LittleEndian16, 0, false),
-    kb("8D88", 0x60, RpmEncoding::LittleEndian16, 0, 0x70, RpmEncoding::LittleEndian16, 0, false),
-    kb("8BB1", 0xB0, RpmEncoding::LittleEndian16, 0, 0xB2, RpmEncoding::LittleEndian16, 0, false),
-    kb("88D2", 0xB0, RpmEncoding::LittleEndian16, 0, 0xB2, RpmEncoding::LittleEndian16, 0, false),
-    kb("8DCD", 0xB0, RpmEncoding::LittleEndian16, 0, 0xB2, RpmEncoding::LittleEndian16, 0, false),
-    kb("8E10", 0xB0, RpmEncoding::LittleEndian16, 0, 0xB2, RpmEncoding::LittleEndian16, 0, false),
-    kb("88EE", 0xB0, RpmEncoding::LittleEndian16, 0, 0xB2, RpmEncoding::LittleEndian16, 0, false),
-    kb("8A4F", 0xB0, RpmEncoding::LittleEndian16, 0, 0xB2, RpmEncoding::LittleEndian16, 0, false),
-    kb("8746", 0xB0, RpmEncoding::LittleEndian16, 0, 0xB2, RpmEncoding::LittleEndian16, 0, false),
-    kb("8D3F", 0xB0, RpmEncoding::LittleEndian16, 0, 0xB2, RpmEncoding::LittleEndian16, 0, false),
-    kb("8BC2", 0x11, RpmEncoding::DirectMultiplier8, 0, 0x14, RpmEncoding::DirectMultiplier8, 0, false),
-    kb("8C58", 0xB0, RpmEncoding::LittleEndian16, 0, 0xB2, RpmEncoding::LittleEndian16, 0, false),
-    kb("8E41", 0xB0, RpmEncoding::LittleEndian16, 0, 0xB2, RpmEncoding::LittleEndian16, 0, false),
-    kb("8BBE", 0xB0, RpmEncoding::LittleEndian16, 0, 0xB2, RpmEncoding::LittleEndian16, 0, false),
-    kb("8A44", 0xB0, RpmEncoding::LittleEndian16, 0, 0xB2, RpmEncoding::LittleEndian16, 0, false),
-    kb("8BC1", 0xB0, RpmEncoding::LittleEndian16, 0, 0xB2, RpmEncoding::LittleEndian16, 0, false),
-    kb("8572", 0xC3, RpmEncoding::LittleEndian16, 0, 0xB2, RpmEncoding::LittleEndian16, 0, false),
-    kb("8575", 0xC3, RpmEncoding::LittleEndian16, 0, 0xB2, RpmEncoding::LittleEndian16, 0, false),
-    kb("88F4", 0xB0, RpmEncoding::LittleEndian16, 0, 0xB2, RpmEncoding::LittleEndian16, 0, false),
-    kb("8BAB", 0x11, RpmEncoding::DirectMultiplier8, 0, 0x14, RpmEncoding::DirectMultiplier8, 0, false),
-    kb("8BAC", 0x00, RpmEncoding::BiosLevelMirror, 100, 0x00, RpmEncoding::BiosLevelMirror, 100, false),
-    kb("8C2F", 0xB0, RpmEncoding::LittleEndian16, 0, 0xB2, RpmEncoding::LittleEndian16, 0, false),
-    kb("8C75", 0xB0, RpmEncoding::LittleEndian16, 0, 0xB2, RpmEncoding::LittleEndian16, 0, false),
-    kb("8D2D", 0xB0, RpmEncoding::LittleEndian16, 0, 0xB2, RpmEncoding::LittleEndian16, 0, false),
-    kb("8EEC", 0x70, RpmEncoding::LittleEndian16, 0, 0x89, RpmEncoding::LittleEndian16, 0, false),
-    kb("8ED6", 0x5C, RpmEncoding::LittleEndian16, 0, 0x70, RpmEncoding::LittleEndian16, 0, false),
-    kb("8EDC", 0x5C, RpmEncoding::LittleEndian16, 0, 0x70, RpmEncoding::LittleEndian16, 0, false),
-    kb("8D24", 0xB0, RpmEncoding::LittleEndian16, 0, 0xB2, RpmEncoding::LittleEndian16, 0, false),
-    kb("8902", 0xB0, RpmEncoding::LittleEndian16, 0, 0xB2, RpmEncoding::LittleEndian16, 0, false),
-    kb("88FD", 0xB0, RpmEncoding::LittleEndian16, 0, 0xB2, RpmEncoding::LittleEndian16, 0, false),
-    kb("878A", 0xB0, RpmEncoding::LittleEndian16, 0, 0xB2, RpmEncoding::LittleEndian16, 0, false),
-    kb("8A3D", 0xB0, RpmEncoding::LittleEndian16, 0, 0xB2, RpmEncoding::LittleEndian16, 0, false),
-    kb("8C3F", 0xB0, RpmEncoding::LittleEndian16, 0, 0xB2, RpmEncoding::LittleEndian16, 0, false),
-    kb("8C9D", 0x11, RpmEncoding::DirectMultiplier8, 0, 0x14, RpmEncoding::DirectMultiplier8, 0, false),
-    kb("8BB0", 0xB0, RpmEncoding::LittleEndian16, 0, 0xB2, RpmEncoding::LittleEndian16, 0, false),
-    kb("88C8", 0xB0, RpmEncoding::LittleEndian16, 0, 0xB2, RpmEncoding::LittleEndian16, 0, false),
-    kb("8DD6", 0x58, RpmEncoding::LittleEndian16, 0, 0x70, RpmEncoding::LittleEndian16, 0, false),
-    kb("8E9A", 0x70, RpmEncoding::LittleEndian16, 0, 0x7E, RpmEncoding::LittleEndian16, 0, false),
-    kb("88EC", 0xB0, RpmEncoding::LittleEndian16, 0, 0xB2, RpmEncoding::LittleEndian16, 0, false),
-    kb("8E5C", 0xB0, RpmEncoding::LittleEndian16, 0, 0xB2, RpmEncoding::LittleEndian16, 0, false),
-    kb("8A3C", 0xB0, RpmEncoding::LittleEndian16, 0, 0xB2, RpmEncoding::LittleEndian16, 0, false),
-    kb("8C4D", 0x11, RpmEncoding::DirectMultiplier8, 0, 0x14, RpmEncoding::DirectMultiplier8, 0, false),
-    kb("8CC0", 0x11, RpmEncoding::DirectMultiplier8, 0, 0x14, RpmEncoding::DirectMultiplier8, 0, false),
+    kb(
+        "8600",
+        0x45,
+        RpmEncoding::LittleEndian16,
+        0,
+        0x47,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "8D87",
+        0x70,
+        RpmEncoding::LittleEndian16,
+        0,
+        0x9F,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "8BD4",
+        0x11,
+        RpmEncoding::DirectMultiplier8,
+        0,
+        0x14,
+        RpmEncoding::DirectMultiplier8,
+        0,
+        false,
+    ),
+    kb(
+        "8DD0",
+        0xB0,
+        RpmEncoding::LittleEndian16,
+        0,
+        0xB2,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "8C9C",
+        0x00,
+        RpmEncoding::BiosLevelMirror,
+        100,
+        0x00,
+        RpmEncoding::BiosLevelMirror,
+        100,
+        false,
+    ),
+    kb(
+        "8BB3",
+        0xF1,
+        RpmEncoding::DirectMultiplier8,
+        0,
+        0x00,
+        RpmEncoding::LittleEndian16,
+        0,
+        true,
+    ),
+    kb(
+        "8BA9",
+        0xF1,
+        RpmEncoding::LittleEndian16,
+        0,
+        0x00,
+        RpmEncoding::LittleEndian16,
+        0,
+        true,
+    ),
+    kb(
+        "8D41",
+        0x5C,
+        RpmEncoding::LittleEndian16,
+        0,
+        0x70,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "8A18",
+        0xB0,
+        RpmEncoding::LittleEndian16,
+        0,
+        0xB2,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "8A3E",
+        0xB0,
+        RpmEncoding::LittleEndian16,
+        0,
+        0xB2,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "8A50",
+        0xB0,
+        RpmEncoding::LittleEndian16,
+        0,
+        0x00,
+        RpmEncoding::LittleEndian16,
+        0,
+        true,
+    ),
+    kb(
+        "8C99",
+        0x11,
+        RpmEncoding::DirectMultiplier8,
+        0,
+        0x14,
+        RpmEncoding::DirectMultiplier8,
+        0,
+        false,
+    ),
+    kb(
+        "8BCA",
+        0x11,
+        RpmEncoding::DirectMultiplier8,
+        0,
+        0x14,
+        RpmEncoding::DirectMultiplier8,
+        0,
+        false,
+    ),
+    kb(
+        "8DD2",
+        0xB0,
+        RpmEncoding::LittleEndian16,
+        0,
+        0xB2,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "8BCD",
+        0xB0,
+        RpmEncoding::LittleEndian16,
+        0,
+        0xB2,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "8787",
+        0xB0,
+        RpmEncoding::LittleEndian16,
+        0,
+        0xB2,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "8788",
+        0xB0,
+        RpmEncoding::LittleEndian16,
+        0,
+        0xB2,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "8C2E",
+        0xB0,
+        RpmEncoding::LittleEndian16,
+        0,
+        0xB2,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "8D88",
+        0x60,
+        RpmEncoding::LittleEndian16,
+        0,
+        0x70,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "8BB1",
+        0xB0,
+        RpmEncoding::LittleEndian16,
+        0,
+        0xB2,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "88D2",
+        0xB0,
+        RpmEncoding::LittleEndian16,
+        0,
+        0xB2,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "8DCD",
+        0xB0,
+        RpmEncoding::LittleEndian16,
+        0,
+        0xB2,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "8E10",
+        0xB0,
+        RpmEncoding::LittleEndian16,
+        0,
+        0xB2,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "88EE",
+        0xB0,
+        RpmEncoding::LittleEndian16,
+        0,
+        0xB2,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "8A4F",
+        0xB0,
+        RpmEncoding::LittleEndian16,
+        0,
+        0xB2,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "8746",
+        0xB0,
+        RpmEncoding::LittleEndian16,
+        0,
+        0xB2,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "8D3F",
+        0xB0,
+        RpmEncoding::LittleEndian16,
+        0,
+        0xB2,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "8BC2",
+        0x11,
+        RpmEncoding::DirectMultiplier8,
+        0,
+        0x14,
+        RpmEncoding::DirectMultiplier8,
+        0,
+        false,
+    ),
+    kb(
+        "8C58",
+        0xB0,
+        RpmEncoding::LittleEndian16,
+        0,
+        0xB2,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "8E41",
+        0xB0,
+        RpmEncoding::LittleEndian16,
+        0,
+        0xB2,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "8BBE",
+        0xB0,
+        RpmEncoding::LittleEndian16,
+        0,
+        0xB2,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "8A44",
+        0xB0,
+        RpmEncoding::LittleEndian16,
+        0,
+        0xB2,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "8BC1",
+        0xB0,
+        RpmEncoding::LittleEndian16,
+        0,
+        0xB2,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "8572",
+        0xC3,
+        RpmEncoding::LittleEndian16,
+        0,
+        0xB2,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "8575",
+        0xC3,
+        RpmEncoding::LittleEndian16,
+        0,
+        0xB2,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "88F4",
+        0xB0,
+        RpmEncoding::LittleEndian16,
+        0,
+        0xB2,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "8BAB",
+        0x11,
+        RpmEncoding::DirectMultiplier8,
+        0,
+        0x14,
+        RpmEncoding::DirectMultiplier8,
+        0,
+        false,
+    ),
+    kb(
+        "8BAC",
+        0x00,
+        RpmEncoding::BiosLevelMirror,
+        100,
+        0x00,
+        RpmEncoding::BiosLevelMirror,
+        100,
+        false,
+    ),
+    kb(
+        "8C2F",
+        0xB0,
+        RpmEncoding::LittleEndian16,
+        0,
+        0xB2,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "8C75",
+        0xB0,
+        RpmEncoding::LittleEndian16,
+        0,
+        0xB2,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "8D2D",
+        0xB0,
+        RpmEncoding::LittleEndian16,
+        0,
+        0xB2,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "8EEC",
+        0x70,
+        RpmEncoding::LittleEndian16,
+        0,
+        0x89,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "8ED6",
+        0x5C,
+        RpmEncoding::LittleEndian16,
+        0,
+        0x70,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "8EDC",
+        0x5C,
+        RpmEncoding::LittleEndian16,
+        0,
+        0x70,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "8D24",
+        0xB0,
+        RpmEncoding::LittleEndian16,
+        0,
+        0xB2,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "8902",
+        0xB0,
+        RpmEncoding::LittleEndian16,
+        0,
+        0xB2,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "88FD",
+        0xB0,
+        RpmEncoding::LittleEndian16,
+        0,
+        0xB2,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "878A",
+        0xB0,
+        RpmEncoding::LittleEndian16,
+        0,
+        0xB2,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "8A3D",
+        0xB0,
+        RpmEncoding::LittleEndian16,
+        0,
+        0xB2,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "8C3F",
+        0xB0,
+        RpmEncoding::LittleEndian16,
+        0,
+        0xB2,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "8C9D",
+        0x11,
+        RpmEncoding::DirectMultiplier8,
+        0,
+        0x14,
+        RpmEncoding::DirectMultiplier8,
+        0,
+        false,
+    ),
+    kb(
+        "8BB0",
+        0xB0,
+        RpmEncoding::LittleEndian16,
+        0,
+        0xB2,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "88C8",
+        0xB0,
+        RpmEncoding::LittleEndian16,
+        0,
+        0xB2,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "8DD6",
+        0x58,
+        RpmEncoding::LittleEndian16,
+        0,
+        0x70,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "8E9A",
+        0x70,
+        RpmEncoding::LittleEndian16,
+        0,
+        0x7E,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "88EC",
+        0xB0,
+        RpmEncoding::LittleEndian16,
+        0,
+        0xB2,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "8E5C",
+        0xB0,
+        RpmEncoding::LittleEndian16,
+        0,
+        0xB2,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "8A3C",
+        0xB0,
+        RpmEncoding::LittleEndian16,
+        0,
+        0xB2,
+        RpmEncoding::LittleEndian16,
+        0,
+        false,
+    ),
+    kb(
+        "8C4D",
+        0x11,
+        RpmEncoding::DirectMultiplier8,
+        0,
+        0x14,
+        RpmEncoding::DirectMultiplier8,
+        0,
+        false,
+    ),
+    kb(
+        "8CC0",
+        0x11,
+        RpmEncoding::DirectMultiplier8,
+        0,
+        0x14,
+        RpmEncoding::DirectMultiplier8,
+        0,
+        false,
+    ),
 ];
 
 pub fn find_known_board(product_id: &str) -> Option<&'static KnownBoardEntry> {
@@ -173,7 +713,11 @@ impl AutoCalStore {
         Some(parent.join(AUTOCAL_FILENAME))
     }
 
-    pub fn load_default(&mut self, product_id: &str, models: &HashMap<String, PlatformPreset>) -> Result<bool> {
+    pub fn load_default(
+        &mut self,
+        product_id: &str,
+        models: &HashMap<String, PlatformPreset>,
+    ) -> Result<bool> {
         if let Some(path) = Self::default_sidecar_path() {
             self.load_from_path(&path, product_id, models)
         } else {
@@ -309,14 +853,18 @@ impl AutoCalStore {
         let Some(known) = find_known_board(product_id) else {
             return;
         };
-        if self.cpu.is_none() && (known.cpu_reg != 0 || known.cpu_mode == RpmEncoding::BiosLevelMirror) {
+        if self.cpu.is_none()
+            && (known.cpu_reg != 0 || known.cpu_mode == RpmEncoding::BiosLevelMirror)
+        {
             self.cpu = Some(FanOverride::new(
                 known.cpu_reg,
                 known.cpu_mode,
                 known.cpu_mul,
             ));
         }
-        if self.gpu.is_none() && (known.gpu_reg != 0 || known.gpu_mode == RpmEncoding::BiosLevelMirror) {
+        if self.gpu.is_none()
+            && (known.gpu_reg != 0 || known.gpu_mode == RpmEncoding::BiosLevelMirror)
+        {
             self.gpu = Some(FanOverride::new(
                 known.gpu_reg,
                 known.gpu_mode,
@@ -362,7 +910,11 @@ pub fn read_rpm_from_ec(ec: &dyn EcIo, ov: FanOverride) -> Option<u16> {
     match ov.mode {
         RpmEncoding::LittleEndian16 => ec.read_word(ov.reg).ok(),
         RpmEncoding::DirectMultiplier8 => ec.read_byte(ov.reg).ok().map(|b| {
-            let mul = if ov.multiplier > 0 { ov.multiplier } else { 100 };
+            let mul = if ov.multiplier > 0 {
+                ov.multiplier
+            } else {
+                100
+            };
             (b as u16).saturating_mul(mul)
         }),
         RpmEncoding::PeriodEncoded8 => ec.read_byte(ov.reg).ok().and_then(|p| {
@@ -378,8 +930,8 @@ pub fn read_rpm_from_ec(ec: &dyn EcIo, ov: FanOverride) -> Option<u16> {
 
 fn parse_autocal_root_attrs(e: &BytesStart<'_>, data: &mut AutoCalData) -> Result<()> {
     for attr in e.attributes() {
-        let attr = attr
-            .map_err(|err| OmenError::Calibration(format!("Invalid XML attribute: {}", err)))?;
+        let attr =
+            attr.map_err(|err| OmenError::Calibration(format!("Invalid XML attribute: {}", err)))?;
         if attr.key.as_ref() == b"ProductId" {
             data.product_id = attr
                 .unescape_value()
@@ -492,8 +1044,8 @@ fn parse_fan_entry(tag: &BytesStart<'_>) -> Result<Option<FanOverride>> {
     let mut mul_str: Option<String> = None;
 
     for attr in tag.attributes() {
-        let attr = attr
-            .map_err(|e| OmenError::Calibration(format!("Invalid AutoCal attribute: {}", e)))?;
+        let attr =
+            attr.map_err(|e| OmenError::Calibration(format!("Invalid AutoCal attribute: {}", e)))?;
         let val = attr
             .unescape_value()
             .map_err(|e| OmenError::Calibration(format!("Invalid AutoCal value: {}", e)))?
@@ -646,9 +1198,15 @@ mod tests {
 
         let mut loader = AutoCalStore::new();
         assert!(!loader.load_from_path(&path, "?", &models).unwrap());
-        assert!(path.exists(), "Transient '?' must NOT delete OmenMon-AutoCal.xml");
+        assert!(
+            path.exists(),
+            "Transient '?' must NOT delete OmenMon-AutoCal.xml"
+        );
         assert!(!loader.load_from_path(&path, "", &models).unwrap());
-        assert!(path.exists(), "Empty ProductId must NOT delete OmenMon-AutoCal.xml");
+        assert!(
+            path.exists(),
+            "Empty ProductId must NOT delete OmenMon-AutoCal.xml"
+        );
     }
 
     #[test]
@@ -672,7 +1230,10 @@ mod tests {
         // Use a native board NOT in KnownBoards (e.g. 8A14) so rule (b) triggers specifically
         s2.save_to_path(&p2, "8A14").unwrap();
         assert!(!s2.load_from_path(&p2, "8A14", &models).unwrap());
-        assert!(!p2.exists(), ">16B offset distance on native board must delete sidecar");
+        assert!(
+            !p2.exists(),
+            ">16B offset distance on native board must delete sidecar"
+        );
 
         // (c) KnownBoards disagreement -> deleted
         let p3 = dir.path().join("known_disagree.xml");
@@ -753,11 +1314,11 @@ mod tests {
     #[test]
     fn test_period_encoded8_saturates_and_zero_guard() {
         let mut regs = [0u8; 256];
-        regs[0x20] = 0;   // -> None
-        regs[0x21] = 1;   // 234_375 -> u16::MAX (65535)
-        regs[0x22] = 2;   // 117_187 -> u16::MAX (65535)
-        regs[0x23] = 3;   // 78_125  -> u16::MAX (65535)
-        regs[0x24] = 4;   // 58_593  -> 58593
+        regs[0x20] = 0; // -> None
+        regs[0x21] = 1; // 234_375 -> u16::MAX (65535)
+        regs[0x22] = 2; // 117_187 -> u16::MAX (65535)
+        regs[0x23] = 3; // 78_125  -> u16::MAX (65535)
+        regs[0x24] = 4; // 58_593  -> 58593
         regs[0x25] = 100; // 2_343   -> 2343
         let ec = StubEc(regs);
 
@@ -807,7 +1368,8 @@ mod tests {
             ok1.cpu,
             Some(FanOverride::new(0xB0, RpmEncoding::LittleEndian16, 0))
         );
-        let ok2 = parse_autocal_xml(r#"<?xml version="1.0"?><AutoCalibration ProductId="8BCD" />"#).unwrap();
+        let ok2 = parse_autocal_xml(r#"<?xml version="1.0"?><AutoCalibration ProductId="8BCD" />"#)
+            .unwrap();
         assert_eq!(ok2.product_id, "8BCD");
         assert_eq!(ok2.cpu, None);
     }
@@ -861,10 +1423,21 @@ mod tests {
 
         // Corrupt / truncated AutoCal XML self-heals by removing file and returning Ok(false)
         let corrupt_path = dir.path().join("corrupt.xml");
-        std::fs::write(&corrupt_path, "<AutoCalibration ProductId=\"8BCD\">TRUNCATED").unwrap();
+        std::fs::write(
+            &corrupt_path,
+            "<AutoCalibration ProductId=\"8BCD\">TRUNCATED",
+        )
+        .unwrap();
         let mut loader = AutoCalStore::new();
-        assert!(!loader.load_from_path(&corrupt_path, "8BCD", &models).unwrap());
-        assert!(!corrupt_path.exists(), "Corrupt AutoCal sidecar must be self-healed (deleted)");
+        assert!(
+            !loader
+                .load_from_path(&corrupt_path, "8BCD", &models)
+                .unwrap()
+        );
+        assert!(
+            !corrupt_path.exists(),
+            "Corrupt AutoCal sidecar must be self-healed (deleted)"
+        );
     }
 
     #[test]
@@ -873,7 +1446,9 @@ mod tests {
         let models = load_builtin_models();
 
         // All 8 known boards with >16B spacing between CPU and GPU RPM registers
-        for pid in ["8D87", "8EEC", "8DD6", "8D41", "8ED6", "8EDC", "8572", "8575"] {
+        for pid in [
+            "8D87", "8EEC", "8DD6", "8D41", "8ED6", "8EDC", "8572", "8575",
+        ] {
             let path = dir.path().join(format!("wide-{}.xml", pid));
             let mut store = AutoCalStore::new();
             store.prime(pid);
@@ -903,13 +1478,21 @@ mod tests {
         bogus_store.gpu = Some(FanOverride::new(0x90, RpmEncoding::LittleEndian16, 0));
         bogus_store.save_to_path(&bogus_known, "8BCD").unwrap();
         let mut loader = AutoCalStore::new();
-        assert!(!loader.load_from_path(&bogus_known, "8BCD", &models).unwrap());
+        assert!(
+            !loader
+                .load_from_path(&bogus_known, "8BCD", &models)
+                .unwrap()
+        );
         assert!(!bogus_known.exists());
 
         // Bogus >16B sidecar on a non-KnownBoards native board (8A14) still gets deleted
         let bogus_native = dir.path().join("bogus-8a14.xml");
         bogus_store.save_to_path(&bogus_native, "8A14").unwrap();
-        assert!(!loader.load_from_path(&bogus_native, "8A14", &models).unwrap());
+        assert!(
+            !loader
+                .load_from_path(&bogus_native, "8A14", &models)
+                .unwrap()
+        );
         assert!(!bogus_native.exists());
     }
 }

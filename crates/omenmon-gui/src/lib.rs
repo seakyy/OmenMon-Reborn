@@ -18,15 +18,17 @@ mod visual_tests {
     use slint::platform::software_renderer::{
         MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType,
     };
-    use slint::platform::{Platform, PlatformError, PointerEventButton, WindowAdapter, WindowEvent};
+    use slint::platform::{
+        Platform, PlatformError, PointerEventButton, WindowAdapter, WindowEvent,
+    };
     use slint::{
         Color, ComponentHandle, LogicalPosition, ModelRc, PhysicalSize, SharedString, VecModel,
     };
     use std::cell::RefCell;
     use std::path::PathBuf;
     use std::rc::Rc;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::time::Duration;
 
     thread_local! {
@@ -137,24 +139,121 @@ mod visual_tests {
         ])));
 
         let sensors = vec![
-            SensorItem { name: "CPUT".into(), friendly_name: "CPU".into(), source: "EC".into(), reg_hex: "0x57".into(), temp_str: "68°C".into(), use_flag: true, hot: false },
-            SensorItem { name: "GPTM".into(), friendly_name: "GPU".into(), source: "EC".into(), reg_hex: "0xB7".into(), temp_str: "61°C".into(), use_flag: true, hot: false },
-            SensorItem { name: "BIOS".into(), friendly_name: "Package".into(), source: "BIOS".into(), reg_hex: "WMI".into(), temp_str: "67°C".into(), use_flag: true, hot: false },
-            SensorItem { name: "RTMP".into(), friendly_name: "Board".into(), source: "EC".into(), reg_hex: "0x58".into(), temp_str: "52°C".into(), use_flag: true, hot: false },
-            SensorItem { name: "TMP1".into(), friendly_name: "Chassis".into(), source: "EC".into(), reg_hex: "0x59".into(), temp_str: "49°C".into(), use_flag: true, hot: false },
-            SensorItem { name: "TNT2".into(), friendly_name: "Aux 2".into(), source: "EC".into(), reg_hex: "0x47".into(), temp_str: "84°C".into(), use_flag: false, hot: false },
-            SensorItem { name: "TNT3".into(), friendly_name: "Aux 3".into(), source: "EC".into(), reg_hex: "0x48".into(), temp_str: "97°C".into(), use_flag: false, hot: true },
-            SensorItem { name: "TNT4".into(), friendly_name: "Aux 4".into(), source: "EC".into(), reg_hex: "0x49".into(), temp_str: "N/A".into(), use_flag: false, hot: false },
-            SensorItem { name: "TNT5".into(), friendly_name: "Aux 5".into(), source: "EC".into(), reg_hex: "0x4B".into(), temp_str: "N/A".into(), use_flag: false, hot: false },
+            SensorItem {
+                name: "CPUT".into(),
+                friendly_name: "CPU".into(),
+                source: "EC".into(),
+                reg_hex: "0x57".into(),
+                temp_str: "68°C".into(),
+                use_flag: true,
+                hot: false,
+            },
+            SensorItem {
+                name: "GPTM".into(),
+                friendly_name: "GPU".into(),
+                source: "EC".into(),
+                reg_hex: "0xB7".into(),
+                temp_str: "61°C".into(),
+                use_flag: true,
+                hot: false,
+            },
+            SensorItem {
+                name: "BIOS".into(),
+                friendly_name: "Package".into(),
+                source: "BIOS".into(),
+                reg_hex: "WMI".into(),
+                temp_str: "67°C".into(),
+                use_flag: true,
+                hot: false,
+            },
+            SensorItem {
+                name: "RTMP".into(),
+                friendly_name: "Board".into(),
+                source: "EC".into(),
+                reg_hex: "0x58".into(),
+                temp_str: "52°C".into(),
+                use_flag: true,
+                hot: false,
+            },
+            SensorItem {
+                name: "TMP1".into(),
+                friendly_name: "Chassis".into(),
+                source: "EC".into(),
+                reg_hex: "0x59".into(),
+                temp_str: "49°C".into(),
+                use_flag: true,
+                hot: false,
+            },
+            SensorItem {
+                name: "TNT2".into(),
+                friendly_name: "Aux 2".into(),
+                source: "EC".into(),
+                reg_hex: "0x47".into(),
+                temp_str: "84°C".into(),
+                use_flag: false,
+                hot: false,
+            },
+            SensorItem {
+                name: "TNT3".into(),
+                friendly_name: "Aux 3".into(),
+                source: "EC".into(),
+                reg_hex: "0x48".into(),
+                temp_str: "97°C".into(),
+                use_flag: false,
+                hot: true,
+            },
+            SensorItem {
+                name: "TNT4".into(),
+                friendly_name: "Aux 4".into(),
+                source: "EC".into(),
+                reg_hex: "0x49".into(),
+                temp_str: "N/A".into(),
+                use_flag: false,
+                hot: false,
+            },
+            SensorItem {
+                name: "TNT5".into(),
+                friendly_name: "Aux 5".into(),
+                source: "EC".into(),
+                reg_hex: "0x4B".into(),
+                temp_str: "N/A".into(),
+                use_flag: false,
+                hot: false,
+            },
         ];
         w.set_sensors(ModelRc::new(VecModel::from(sensors)));
 
         let curve = vec![
-            CurvePointItem { temp: 0, next_temp: 45, cpu: 14, gpu: 12 },
-            CurvePointItem { temp: 45, next_temp: 60, cpu: 24, gpu: 22 },
-            CurvePointItem { temp: 60, next_temp: 75, cpu: 36, gpu: 34 },
-            CurvePointItem { temp: 75, next_temp: 85, cpu: 46, gpu: 45 },
-            CurvePointItem { temp: 85, next_temp: 100, cpu: 55, gpu: 55 },
+            CurvePointItem {
+                temp: 0,
+                next_temp: 45,
+                cpu: 14,
+                gpu: 12,
+            },
+            CurvePointItem {
+                temp: 45,
+                next_temp: 60,
+                cpu: 24,
+                gpu: 22,
+            },
+            CurvePointItem {
+                temp: 60,
+                next_temp: 75,
+                cpu: 36,
+                gpu: 34,
+            },
+            CurvePointItem {
+                temp: 75,
+                next_temp: 85,
+                cpu: 46,
+                gpu: 45,
+            },
+            CurvePointItem {
+                temp: 85,
+                next_temp: 100,
+                cpu: 55,
+                gpu: 55,
+            },
         ];
         w.set_curve_points(ModelRc::new(VecModel::from(curve)));
         w.set_selected_program_name("Power".into());
@@ -218,9 +317,24 @@ mod visual_tests {
         w.set_ec_bytes(ModelRc::new(VecModel::from(ec_cells)));
         w.set_ec_last_read_str("0x57 = 0x44 (68)".into());
         w.set_ec_trace_rows(ModelRc::new(VecModel::from(vec![
-            EcTraceRow { delta: "0 ms".into(), op: "READ".into(), reg: "0x57".into(), val: "0x44".into() },
-            EcTraceRow { delta: "-12 ms".into(), op: "READ".into(), reg: "0xB0".into(), val: "0x48".into() },
-            EcTraceRow { delta: "-28 ms".into(), op: "WRITE".into(), reg: "0x34".into(), val: "0x22".into() },
+            EcTraceRow {
+                delta: "0 ms".into(),
+                op: "READ".into(),
+                reg: "0x57".into(),
+                val: "0x44".into(),
+            },
+            EcTraceRow {
+                delta: "-12 ms".into(),
+                op: "READ".into(),
+                reg: "0xB0".into(),
+                val: "0x48".into(),
+            },
+            EcTraceRow {
+                delta: "-28 ms".into(),
+                op: "WRITE".into(),
+                reg: "0x34".into(),
+                val: "0x22".into(),
+            },
         ])));
 
         // Populate Help & Manual directly from canonical embedded docs/MANUAL.md
@@ -306,8 +420,8 @@ mod visual_tests {
 
             if let Some(ref dir) = out_dir {
                 std::fs::create_dir_all(dir).expect("Create snapshot dir");
-                let img = image::RgbaImage::from_raw(W as u32, H as u32, rgba)
-                    .expect("Build RGBA image");
+                let img =
+                    image::RgbaImage::from_raw(W as u32, H as u32, rgba).expect("Build RGBA image");
                 img.save(dir.join(filename))
                     .expect("Save rendered tab PNG snapshot");
             }
@@ -504,10 +618,9 @@ mod visual_tests {
         w.set_rgb_slider_r(255);
         advance_headless_clock(500);
         let (rgb_init_cs, _) = render_and_check(&sw, W, H, &mut buf);
-        let dragged_r =
-            drag_slider_probe(&sw, (W, H), &mut buf, 230..=360, (880.0, 380.0), || {
-                w.get_rgb_slider_r() < 150
-            });
+        let dragged_r = drag_slider_probe(&sw, (W, H), &mut buf, 230..=360, (880.0, 380.0), || {
+            w.get_rgb_slider_r() < 150
+        });
         assert!(dragged_r, "Should drag rgb_slider_r slider thumb");
         assert!(!w.get_rgb_slider_dragging());
         blur_focus(&sw);
@@ -557,12 +670,8 @@ mod visual_tests {
             position: LogicalPosition::new(350.0, 88.0),
             button: PointerEventButton::Left,
         });
-        sw.dispatch_event(WindowEvent::KeyPressed {
-            text: "a".into(),
-        });
-        sw.dispatch_event(WindowEvent::KeyReleased {
-            text: "a".into(),
-        });
+        sw.dispatch_event(WindowEvent::KeyPressed { text: "a".into() });
+        sw.dispatch_event(WindowEvent::KeyReleased { text: "a".into() });
         assert_eq!(
             w.get_help_search_query().as_str(),
             "a",
@@ -749,7 +858,10 @@ mod visual_tests {
                 }
             }
         }
-        assert!(lower_diff > 500, "Floating Notice banner must render visibly at bottom-right");
+        assert!(
+            lower_diff > 500,
+            "Floating Notice banner must render visibly at bottom-right"
+        );
 
         // 2b. OSD Toast stacks cleanly above Floating Warning Notice when both are visible
         w.set_toast_visible(true);
@@ -850,7 +962,10 @@ mod visual_tests {
                 break;
             }
         }
-        assert!(clicked_500, "Clicking 500 ms preset chip must invoke set_ui_update_interval(500)");
+        assert!(
+            clicked_500,
+            "Clicking 500 ms preset chip must invoke set_ui_update_interval(500)"
+        );
         assert_eq!(w.get_ui_update_interval_ms(), 500);
         assert_eq!(w.get_ui_update_interval_text().as_str(), "500");
 
@@ -880,7 +995,10 @@ mod visual_tests {
                 break;
             }
         }
-        assert!(clicked_sensors, "Clicking 'Show All 9 Sensors' must toggle show_all_sensors");
+        assert!(
+            clicked_sensors,
+            "Clicking 'Show All 9 Sensors' must toggle show_all_sensors"
+        );
         assert_eq!(sensors_toggled.load(Ordering::SeqCst), 1);
 
         // 4. toggle-advanced-mode callback hooks cleanly on MainWindow
@@ -930,7 +1048,10 @@ mod visual_tests {
             });
             let _ = render_and_check(&sw, W, H, &mut buf);
             if w.get_manual_fan_cpu_percent() > 50 {
-                assert!(w.get_manual_fan_dragging(), "dragging must be true while pointer held");
+                assert!(
+                    w.get_manual_fan_dragging(),
+                    "dragging must be true while pointer held"
+                );
                 sw.dispatch_event(WindowEvent::PointerReleased {
                     position: LogicalPosition::new(780.0, yf),
                     button: PointerEventButton::Left,
@@ -945,26 +1066,52 @@ mod visual_tests {
             });
             let _ = render_and_check(&sw, W, H, &mut buf);
         }
-        assert!(cpu_slider_y.is_some(), "Should drag independent CPU AuroraSlider");
-        assert!(!w.get_manual_fan_dragging(), "dragging must clear on pointer release");
+        assert!(
+            cpu_slider_y.is_some(),
+            "Should drag independent CPU AuroraSlider"
+        );
+        assert!(
+            !w.get_manual_fan_dragging(),
+            "dragging must clear on pointer release"
+        );
         let cpu_after_drag = w.get_manual_fan_cpu_percent();
-        assert_eq!(w.get_manual_fan_gpu_percent(), 30, "Unlinked GPU slider must stay at 30%");
+        assert_eq!(
+            w.get_manual_fan_gpu_percent(),
+            30,
+            "Unlinked GPU slider must stay at 30%"
+        );
         assert_eq!(*last_pair.lock().unwrap(), (cpu_after_drag, 30));
 
         // Keyboard step on focused AuroraSlider: RightArrow +1, PageUp +5, dragging stays false
         let right_key: SharedString = slint::platform::Key::RightArrow.into();
-        sw.dispatch_event(WindowEvent::KeyPressed { text: right_key.clone() });
+        sw.dispatch_event(WindowEvent::KeyPressed {
+            text: right_key.clone(),
+        });
         sw.dispatch_event(WindowEvent::KeyReleased { text: right_key });
         let _ = render_and_check(&sw, W, H, &mut buf);
-        assert_eq!(w.get_manual_fan_cpu_percent(), (cpu_after_drag + 1).min(100));
-        assert!(!w.get_manual_fan_dragging(), "Keyboard step must never leave dragging stuck");
+        assert_eq!(
+            w.get_manual_fan_cpu_percent(),
+            (cpu_after_drag + 1).min(100)
+        );
+        assert!(
+            !w.get_manual_fan_dragging(),
+            "Keyboard step must never leave dragging stuck"
+        );
 
         let page_up: SharedString = slint::platform::Key::PageUp.into();
-        sw.dispatch_event(WindowEvent::KeyPressed { text: page_up.clone() });
+        sw.dispatch_event(WindowEvent::KeyPressed {
+            text: page_up.clone(),
+        });
         sw.dispatch_event(WindowEvent::KeyReleased { text: page_up });
         let _ = render_and_check(&sw, W, H, &mut buf);
-        assert_eq!(w.get_manual_fan_cpu_percent(), (cpu_after_drag + 6).min(100));
-        assert_eq!(*last_pair.lock().unwrap(), (w.get_manual_fan_cpu_percent(), 30));
+        assert_eq!(
+            w.get_manual_fan_cpu_percent(),
+            (cpu_after_drag + 6).min(100)
+        );
+        assert_eq!(
+            *last_pair.lock().unwrap(),
+            (w.get_manual_fan_cpu_percent(), 30)
+        );
     }
 
     #[test]
@@ -984,7 +1131,10 @@ mod visual_tests {
         w.set_gpu_temp_spark_line("".into());
         w.set_gpu_temp_spark_fill("".into());
         let (no_sparks, _) = render_and_check(&sw, W, H, &mut buf);
-        assert_ne!(with_sparks, no_sparks, "Sparkline SVG paths must visibly render on Dashboard");
+        assert_ne!(
+            with_sparks, no_sparks,
+            "Sparkline SVG paths must visibly render on Dashboard"
+        );
 
         // 2. Lighting 6-row vector keyboard selects canonical zones (Right=0 on right edge, WASD=3)
         w.set_active_tab(3);
@@ -1000,7 +1150,10 @@ mod visual_tests {
                 break;
             }
         }
-        assert!(selected_right, "Clicking right-side keycaps in 6-row matrix must select Zone 0");
+        assert!(
+            selected_right,
+            "Clicking right-side keycaps in 6-row matrix must select Zone 0"
+        );
 
         // 3. Collapsed Experimental AnimTable section toggles Show chip only in advanced_mode
         w.set_advanced_mode(false);
@@ -1078,7 +1231,10 @@ mod visual_tests {
                 break;
             }
         }
-        assert!(selected_chip, "Clicking DefaultApp preset chip must select it");
+        assert!(
+            selected_chip,
+            "Clicking DefaultApp preset chip must select it"
+        );
         assert_eq!(w.get_preset_name_input().as_str(), "DefaultApp");
         assert!(
             deleted_name.lock().unwrap().is_empty(),

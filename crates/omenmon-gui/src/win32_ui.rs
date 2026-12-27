@@ -4,9 +4,8 @@ use std::io::Write;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use windows::core::{w, BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
+use windows::Win32::Graphics::Dwm::{DWMWINDOWATTRIBUTE, DwmSetWindowAttribute};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
 use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId};
@@ -15,17 +14,18 @@ use windows::Win32::UI::Controls::Dialogs::{
     OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NOTIFYICONDATAW, NOTIFYICONDATAW_0,
+    NIF_ICON, NIF_INFO, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW, NOTIFYICONDATAW_0, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, EnumThreadWindows, GetParent,
-    GetSystemMetrics, GetWindowLongW, GetWindowRect, IsIconic, IsWindow, LoadIconW, LoadImageW,
-    RegisterClassW, SetWindowPos, GWL_STYLE, HICON, HWND_MESSAGE, IDI_APPLICATION, IMAGE_ICON,
-    LR_DEFAULTSIZE, LR_SHARED, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, EnumThreadWindows, GWL_STYLE, GetParent,
+    GetSystemMetrics, GetWindowLongW, GetWindowRect, HICON, HWND_MESSAGE, IDI_APPLICATION,
+    IMAGE_ICON, IsIconic, IsWindow, LR_DEFAULTSIZE, LR_SHARED, LoadIconW, LoadImageW,
+    RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
     WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW, WS_CAPTION,
 };
+use windows::core::{BOOL, PCWSTR, PWSTR, w};
 
 const BALLOON_ICON_UID: u32 = 0x4F4D_0001;
 const MAX_LOG_FILE_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB rotation cap
@@ -62,7 +62,11 @@ impl RotatingFileInner {
             let _ = std::fs::create_dir_all(parent);
         }
         let existing_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        let file = OpenOptions::new().create(true).append(true).open(&path).ok();
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .ok();
         Self {
             path,
             max_bytes: max_bytes.max(1024),
@@ -389,7 +393,10 @@ pub fn pick_open_file(
         return None;
     }
 
-    let len = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+    let len = file_buf
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(file_buf.len());
     if len == 0 {
         None
     } else {
@@ -432,7 +439,10 @@ pub fn pick_save_file(
         return None;
     }
 
-    let len = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+    let len = file_buf
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(file_buf.len());
     if len == 0 {
         None
     } else {

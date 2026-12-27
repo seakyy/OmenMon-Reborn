@@ -1,15 +1,15 @@
-use crate::args::{parse_cli_bool, BiosArgs};
-use crate::commands::ec::parse_u64_literal;
+use crate::args::{BiosArgs, parse_cli_bool};
 use crate::commands::CliContext;
+use crate::commands::ec::parse_u64_literal;
 use crate::error::{CliError, CliResult};
 use crate::format::create_styled_table;
 use comfy_table::Cell;
 use omenmon_core::diag::REDACTED_SERIAL;
 use omenmon_core::hw::bios_types::*;
-use omenmon_core::hw::fan_curve::{resolve_writable_ceiling, LEVEL_MAX_DEFAULT};
+use omenmon_core::hw::fan_curve::{LEVEL_MAX_DEFAULT, resolve_writable_ceiling};
 use omenmon_core::hw::preset::PlatformPreset;
 use omenmon_core::hw::traits::{BiosClient, WmiSysInfo};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::time::Duration;
@@ -37,10 +37,18 @@ pub struct BiosParams {
 }
 
 fn parse_u8_cli_value(raw: &str, label: &str) -> CliResult<u8> {
-    let parsed = parse_u64_literal(raw)
-        .map_err(|_| CliError::Usage(format!("Invalid {} value '{}' (expected 0..=255)", label, raw)))?;
-    u8::try_from(parsed)
-        .map_err(|_| CliError::Usage(format!("Invalid {} value '{}' (expected 0..=255)", label, raw)))
+    let parsed = parse_u64_literal(raw).map_err(|_| {
+        CliError::Usage(format!(
+            "Invalid {} value '{}' (expected 0..=255)",
+            label, raw
+        ))
+    })?;
+    u8::try_from(parsed).map_err(|_| {
+        CliError::Usage(format!(
+            "Invalid {} value '{}' (expected 0..=255)",
+            label, raw
+        ))
+    })
 }
 
 impl BiosParams {
@@ -275,7 +283,11 @@ pub fn execute_bios_command(ctx: &mut CliContext, args: &BiosArgs) -> CliResult<
                 msg
             )));
         }
-        writeln!(ctx.err, "WARNING: {} Proceeding because --force was set.", msg)?;
+        writeln!(
+            ctx.err,
+            "WARNING: {} Proceeding because --force was set.",
+            msg
+        )?;
         freeze_warning = Some(msg);
     }
 
@@ -340,7 +352,11 @@ pub fn execute_bios_command(ctx: &mut CliContext, args: &BiosArgs) -> CliResult<
     }
 
     if let Some(enable) = params.backlight {
-        let b = if enable { Backlight::On } else { Backlight::Off };
+        let b = if enable {
+            Backlight::On
+        } else {
+            Backlight::Off
+        };
         bios.set_backlight(b)?;
         applied.insert("backlight".into(), json!(format!("{:?}", b)));
         if !ctx.json {
@@ -350,7 +366,11 @@ pub fn execute_bios_command(ctx: &mut CliContext, args: &BiosArgs) -> CliResult<
 
     if let Some(ref table) = parsed_color_table {
         bios.set_color_table(table)?;
-        let hexes: Vec<String> = table.zones.iter().map(|z| format!("#{}", z.to_hex())).collect();
+        let hexes: Vec<String> = table
+            .zones
+            .iter()
+            .map(|z| format!("#{}", z.to_hex()))
+            .collect();
         applied.insert("color_table".into(), json!(hexes));
         if !ctx.json {
             writeln!(ctx.out, "Keyboard RGB zones set to {}.", hexes.join(" | "))?;
@@ -361,7 +381,11 @@ pub fn execute_bios_command(ctx: &mut CliContext, args: &BiosArgs) -> CliResult<
         bios.set_anim_table(anim)?;
         applied.insert("anim_bytes".into(), json!(anim.raw.len()));
         if !ctx.json {
-            writeln!(ctx.out, "Keyboard animation table updated ({} bytes).", anim.raw.len())?;
+            writeln!(
+                ctx.out,
+                "Keyboard animation table updated ({} bytes).",
+                anim.raw.len()
+            )?;
         }
     }
 
@@ -625,9 +649,8 @@ fn parse_fan_table(raw: &str) -> CliResult<FanTable> {
     }
     let mut bytes = Vec::with_capacity(stripped.len() / 2);
     for i in (0..stripped.len()).step_by(2) {
-        let b = u8::from_str_radix(&stripped[i..i + 2], 16).map_err(|_| {
-            CliError::Usage(format!("Invalid hex byte in fantable '{}'", raw))
-        })?;
+        let b = u8::from_str_radix(&stripped[i..i + 2], 16)
+            .map_err(|_| CliError::Usage(format!("Invalid hex byte in fantable '{}'", raw)))?;
         bytes.push(b);
     }
     Ok(FanTable::from_bytes(&bytes))
@@ -635,40 +658,12 @@ fn parse_fan_table(raw: &str) -> CliResult<FanTable> {
 
 fn validate_query_field(field: &str) -> CliResult<()> {
     match field.trim().to_ascii_lowercase().as_str() {
-        "adapter"
-        | "anim"
-        | "animtable"
-        | "backlight"
-        | "hasbacklight"
-        | "board"
-        | "baseboard"
-        | "borndate"
-        | "bod"
-        | "color"
-        | "colortable"
-        | "fancount"
-        | "fanlevel"
-        | "fanmax"
-        | "maxfan"
-        | "fantable"
-        | "fantype"
-        | "gpumode"
-        | "gpu"
-        | "gpupower"
-        | "hasoverclock"
-        | "overclock"
-        | "hasmemoryoverclock"
-        | "memoryoverclock"
-        | "xmp"
-        | "hasundervolt"
-        | "hasundervoltbios"
-        | "undervolt"
-        | "kbdtype"
-        | "system"
-        | "systemdata"
-        | "temp"
-        | "temperature"
-        | "throttling" => Ok(()),
+        "adapter" | "anim" | "animtable" | "backlight" | "hasbacklight" | "board" | "baseboard"
+        | "borndate" | "bod" | "color" | "colortable" | "fancount" | "fanlevel" | "fanmax"
+        | "maxfan" | "fantable" | "fantype" | "gpumode" | "gpu" | "gpupower" | "hasoverclock"
+        | "overclock" | "hasmemoryoverclock" | "memoryoverclock" | "xmp" | "hasundervolt"
+        | "hasundervoltbios" | "undervolt" | "kbdtype" | "system" | "systemdata" | "temp"
+        | "temperature" | "throttling" => Ok(()),
         other => Err(CliError::Usage(format!(
             "Unknown BIOS query field '{}'",
             other
@@ -697,7 +692,11 @@ fn query_single_field(
     match field.trim().to_ascii_lowercase().as_str() {
         "adapter" => {
             let v = bios.get_adapter()?;
-            Ok(("adapter", serde_json::to_value(v)?, format!("{:?} (0x{:02X})", v, v as u8)))
+            Ok((
+                "adapter",
+                serde_json::to_value(v)?,
+                format!("{:?} (0x{:02X})", v, v as u8),
+            ))
         }
         "anim" | "animtable" => {
             let v = bios.get_anim_table()?;
@@ -716,7 +715,11 @@ fn query_single_field(
                 supported,
                 state.unwrap_or(Backlight::Off)
             );
-            Ok(("backlight", json!({ "supported": supported, "state": state }), disp))
+            Ok((
+                "backlight",
+                json!({ "supported": supported, "state": state }),
+                disp,
+            ))
         }
         "board" | "baseboard" => {
             if let Some(w) = wmi
@@ -767,7 +770,11 @@ fn query_single_field(
         }
         "fanmax" | "maxfan" => {
             let v = bios.get_max_fan()?;
-            Ok(("max_fan", json!(v), if v { "Enabled" } else { "Disabled" }.into()))
+            Ok((
+                "max_fan",
+                json!(v),
+                if v { "Enabled" } else { "Disabled" }.into(),
+            ))
         }
         "fantable" => {
             let v = bios.get_fan_table()?;
@@ -838,7 +845,10 @@ fn query_single_field(
             let v = bios.get_throttling()?;
             Ok(("throttling", serde_json::to_value(v)?, format!("{:?}", v)))
         }
-        other => Err(CliError::Usage(format!("Unknown BIOS query field '{}'", other))),
+        other => Err(CliError::Usage(format!(
+            "Unknown BIOS query field '{}'",
+            other
+        ))),
     }
 }
 
@@ -928,7 +938,10 @@ fn query_full_bios_status(
     if let Ok(ftbl) = bios.get_fan_table() {
         table.add_row(vec![
             Cell::new("Fan Table"),
-            Cell::new(format!("{} fans, {} levels", ftbl.fan_count, ftbl.level_count)),
+            Cell::new(format!(
+                "{} fans, {} levels",
+                ftbl.fan_count, ftbl.level_count
+            )),
             Cell::new("Firmware fan curve entries"),
         ]);
         obj.insert("fan_table".into(), serde_json::to_value(&ftbl)?);
@@ -1137,12 +1150,8 @@ mod tests {
         let bios = MockBios::new("8BCD");
         let out = SharedBuffer::new();
         let err = SharedBuffer::new();
-        let mut ctx = CliContext::mock(
-            MockTaskBackend::new(),
-            Box::new(out),
-            Box::new(err),
-        )
-        .with_bios(Some(bios));
+        let mut ctx = CliContext::mock(MockTaskBackend::new(), Box::new(out), Box::new(err))
+            .with_bios(Some(bios));
 
         let bad_args = BiosArgs {
             color: Some("FF0000:00FF00:NOTHEX:FFFFFF".into()),
@@ -1161,14 +1170,11 @@ mod tests {
             gpu_power_set_interval: 350,
             ..Default::default()
         };
-        let mut ctx = CliContext::mock(
-            MockTaskBackend::new(),
-            Box::new(out.clone()),
-            Box::new(err),
-        )
-        .with_bios(Some(bios.clone()))
-        .with_config(cfg)
-        .with_json(true);
+        let mut ctx =
+            CliContext::mock(MockTaskBackend::new(), Box::new(out.clone()), Box::new(err))
+                .with_bios(Some(bios.clone()))
+                .with_config(cfg)
+                .with_json(true);
 
         let args = BiosArgs {
             ops: vec![
@@ -1224,7 +1230,14 @@ mod tests {
         let ft = bios.fan_table.lock().unwrap().clone();
         assert_eq!(ft.fan_count, 2);
         assert_eq!(ft.level_count, 3);
-        assert_eq!(ft.levels[1], FanLevel { fan1_level: 35, fan2_level: 40, temperature: 65 });
+        assert_eq!(
+            ft.levels[1],
+            FanLevel {
+                fan1_level: 35,
+                fan2_level: 40,
+                temperature: 65
+            }
+        );
     }
 
     #[test]
@@ -1335,7 +1348,11 @@ mod tests {
         .unwrap();
         let rendered = out_txt.as_string();
         assert!(rendered.contains(REDACTED_SERIAL), "stdout={}", rendered);
-        assert!(!rendered.contains("CND9876543"), "serial leaked in text: {}", rendered);
+        assert!(
+            !rendered.contains("CND9876543"),
+            "serial leaked in text: {}",
+            rendered
+        );
         assert_eq!(val_default["baseboard"]["serial_number"], REDACTED_SERIAL);
 
         // Explicit --with-serial reveals serial in both text and JSON

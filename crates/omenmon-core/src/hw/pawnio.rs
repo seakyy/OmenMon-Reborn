@@ -1,12 +1,14 @@
 use crate::error::{EcError, EcResult};
-use std::ffi::{c_char, c_void, CString};
+use std::ffi::{CString, c_char, c_void};
 use std::path::{Path, PathBuf};
-use windows::core::{s, PCWSTR};
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::core::{PCWSTR, s};
 
-const EMBEDDED_LPC_BLOB: &[u8] =
-    include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Resources/LpcACPIEC.bin"));
+const EMBEDDED_LPC_BLOB: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../Resources/LpcACPIEC.bin"
+));
 const FN_READ_IO_PORT: &str = "ioctl_pio_read";
 const FN_WRITE_IO_PORT: &str = "ioctl_pio_write";
 
@@ -39,8 +41,9 @@ unsafe impl Sync for PawnIoDriver {}
 
 impl PawnIoDriver {
     pub fn open() -> EcResult<Self> {
-        let dll_path = locate_pawnio_dll()
-            .ok_or_else(|| EcError::DriverNotFound("PawnIOLib.dll not found in standard paths".into()))?;
+        let dll_path = locate_pawnio_dll().ok_or_else(|| {
+            EcError::DriverNotFound("PawnIOLib.dll not found in standard paths".into())
+        })?;
 
         unsafe {
             let path_wide: Vec<u16> = dll_path
@@ -49,8 +52,9 @@ impl PawnIoDriver {
                 .chain(std::iter::once(0))
                 .collect();
 
-            let module = LoadLibraryW(PCWSTR(path_wide.as_ptr()))
-                .map_err(|e| EcError::DriverNotFound(format!("Failed to load {:?}: {}", dll_path, e)))?;
+            let module = LoadLibraryW(PCWSTR(path_wide.as_ptr())).map_err(|e| {
+                EcError::DriverNotFound(format!("Failed to load {:?}: {}", dll_path, e))
+            })?;
 
             let resolve_required = |name: windows::core::PCSTR, label: &str| -> EcResult<_> {
                 match GetProcAddress(module, name) {
@@ -241,9 +245,7 @@ fn locate_pawnio_dll() -> Option<PathBuf> {
 
 fn read_registry_install_dir() -> Option<String> {
     unsafe {
-        use windows::Win32::System::Registry::{
-            RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ,
-        };
+        use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
 
         let subkey: Vec<u16> = "SOFTWARE\\PawnIO\0".encode_utf16().collect();
         let value_name: Vec<u16> = "InstallDir\0".encode_utf16().collect();
@@ -335,9 +337,7 @@ mod tests {
 
     #[test]
     fn test_decode_reg_sz_utf16_handles_nul_and_non_nul_termination() {
-        let nul_terminated: Vec<u16> = "C:\\Program Files\\PawnIO\0"
-            .encode_utf16()
-            .collect();
+        let nul_terminated: Vec<u16> = "C:\\Program Files\\PawnIO\0".encode_utf16().collect();
         assert_eq!(
             decode_reg_sz_utf16(&nul_terminated, (nul_terminated.len() * 2) as u32),
             Some("C:\\Program Files\\PawnIO".to_string())

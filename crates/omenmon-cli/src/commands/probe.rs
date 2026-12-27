@@ -1,7 +1,7 @@
 use crate::args::ProbeArgs;
 use crate::commands::CliContext;
 use crate::error::CliResult;
-use omenmon_core::diag::{default_probe_filename, ProbeOptions, ProbeReport, REDACTED_SERIAL};
+use omenmon_core::diag::{ProbeOptions, ProbeReport, REDACTED_SERIAL, default_probe_filename};
 use serde_json::Value;
 use std::io::Write;
 use std::path::PathBuf;

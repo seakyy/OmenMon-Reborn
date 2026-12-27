@@ -2,13 +2,13 @@ use crate::config::AppConfig;
 use crate::guards::battery::{BatteryGlitchConfig, BatteryGlitchEvent, BatteryGlitchGuard};
 use crate::guards::power::{AcFlickerConfig, AcFlickerGuard};
 use crate::guards::{
-    ExecutionStateBackend, Win32ExecutionStateBackend, ES_CONTINUOUS_FLAG, ES_SYSTEM_REQUIRED_FLAG,
+    ES_CONTINUOUS_FLAG, ES_SYSTEM_REQUIRED_FLAG, ExecutionStateBackend, Win32ExecutionStateBackend,
 };
 use crate::hw::traits::{
     BiosClient, Clock, EcIo, PowerStatusSource, SystemClock, Win32PowerStatusSource,
 };
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
@@ -687,7 +687,10 @@ mod tests {
 
         // Re-engage, then disable at runtime -> must release stuck max fan!
         assert_eq!(guard.evaluate(92), ThermalPanicAction::EngageMaxFan);
-        assert_eq!(guard.update_config(false, 90, 5), ThermalPanicAction::Release);
+        assert_eq!(
+            guard.update_config(false, 90, 5),
+            ThermalPanicAction::Release
+        );
         assert!(!guard.is_active());
     }
 
@@ -712,7 +715,10 @@ mod tests {
         assert!(policy.on_display_off());
         assert!(policy.display_off_keep_awake_active());
         assert!(policy.is_wake_lock_held());
-        assert_eq!(exec.calls(), vec![ES_CONTINUOUS_FLAG | ES_SYSTEM_REQUIRED_FLAG]);
+        assert_eq!(
+            exec.calls(),
+            vec![ES_CONTINUOUS_FLAG | ES_SYSTEM_REQUIRED_FLAG]
+        );
 
         // 2. Battery glitch happens while display is off -> hub already holds wake-lock,
         //    so no redundant Win32 assert is needed and both slots are active

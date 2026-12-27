@@ -182,11 +182,13 @@ impl FanCurve {
     pub fn to_level_configs(&self) -> Vec<FanProgramLevelConfig> {
         self.levels
             .iter()
-            .map(|(&temperature, &[cpu_level, gpu_level])| FanProgramLevelConfig {
-                temperature,
-                cpu_level,
-                gpu_level,
-            })
+            .map(
+                |(&temperature, &[cpu_level, gpu_level])| FanProgramLevelConfig {
+                    temperature,
+                    cpu_level,
+                    gpu_level,
+                },
+            )
             .collect()
     }
 
@@ -822,8 +824,7 @@ mod tests {
 
     #[test]
     fn test_deserialized_empty_curve_never_panics() {
-        let empty: FanCurve =
-            toml::from_str("hysteresis_c = 3\n[levels]\n").expect("deserialize");
+        let empty: FanCurve = toml::from_str("hysteresis_c = 3\n[levels]\n").expect("deserialize");
         assert_eq!(empty.lookup_threshold(50), TEMPERATURE_MIN);
         assert_eq!(empty.evaluate_levels(50), [LEVEL_MIN, LEVEL_MIN]);
         assert_eq!(
