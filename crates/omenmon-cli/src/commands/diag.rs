@@ -51,7 +51,7 @@ pub fn execute_diag_command(ctx: &mut CliContext, args: &DiagArgs) -> CliResult<
     let platform = ctx.build_platform();
 
     let env_opts = if ctx.live_host_diag {
-        let mut live = DiagEnvOptions::from_live_host();
+        let mut live = DiagEnvOptions::from_live_host_with_ec(ec.as_deref());
         if ctx.autocal_path.is_some() {
             live.autocal_path = ctx.autocal_path.clone();
         }

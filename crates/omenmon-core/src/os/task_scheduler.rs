@@ -56,8 +56,11 @@ pub const fn task_has_logon_trigger(kind: TaskKind) -> bool {
 /// - `TaskKind::Key` / `TaskKind::Mux` require the sibling `omenmon.exe` CLI binary (since
 ///   `omenmon-gui.exe` does not handle `-Run Key`/`-Run Mux`), returning an explicit
 ///   `OmenError::Task` if the sibling `omenmon.exe` does not exist.
-/// - For any other executable (such as `OmenMon.exe` / `omenmon.exe`), preserves `exe_path`
-///   and canonical `task_args(kind)`.
+/// - When invoked from `omenmon.exe` (or another CLI binary) for `TaskKind::Gui`, prefers
+///   sibling `omenmon-gui.exe --minimize` if it exists alongside `exe_path` so Windows logon
+///   does not flash a console window; otherwise falls back to `exe_path` + `"-Run Gui"`.
+/// - For `TaskKind::Key` / `TaskKind::Mux` from a non-GUI binary, preserves `exe_path` and
+///   canonical `task_args(kind)`.
 pub fn resolve_task_command(exe_path: &Path, kind: TaskKind) -> Result<(PathBuf, String)> {
     let is_gui_binary = exe_path
         .file_stem()
@@ -65,6 +68,15 @@ pub fn resolve_task_command(exe_path: &Path, kind: TaskKind) -> Result<(PathBuf,
         .is_some_and(|stem| stem.eq_ignore_ascii_case("omenmon-gui"));
 
     if !is_gui_binary {
+        if kind == TaskKind::Gui {
+            let sibling_gui = match exe_path.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent.join("omenmon-gui.exe"),
+                _ => PathBuf::from("omenmon-gui.exe"),
+            };
+            if sibling_gui.exists() {
+                return Ok((sibling_gui, "--minimize".to_string()));
+            }
+        }
         return Ok((exe_path.to_path_buf(), task_args(kind).to_string()));
     }
 
@@ -1219,5 +1231,31 @@ mod tests {
             Box::new(NonEnglishNotFoundRunner),
         );
         assert!(scheduler.delete_task(TaskKind::Gui).is_ok());
+    }
+
+    #[test]
+    fn test_resolve_task_command_cli_prefers_sibling_gui_exe_when_present() {
+        let dir = TempDir::new().unwrap();
+        let cli_exe = dir.path().join("omenmon.exe");
+        let gui_exe = dir.path().join("omenmon-gui.exe");
+        std::fs::write(&cli_exe, b"stub-cli").unwrap();
+
+        // Without sibling omenmon-gui.exe, falls back to CLI `-Run Gui`
+        let (exe, args) = resolve_task_command(&cli_exe, TaskKind::Gui).unwrap();
+        assert_eq!(exe, cli_exe);
+        assert_eq!(args, "-Run Gui");
+
+        // With sibling omenmon-gui.exe present, GUI task uses `omenmon-gui.exe --minimize`
+        std::fs::write(&gui_exe, b"stub-gui").unwrap();
+        let (exe, args) = resolve_task_command(&cli_exe, TaskKind::Gui).unwrap();
+        assert_eq!(exe, gui_exe);
+        assert_eq!(args, "--minimize");
+
+        // Key and Mux tasks still use the CLI binary with canonical `-Run Key`/`-Run Mux`
+        for kind in [TaskKind::Key, TaskKind::Mux] {
+            let (e, a) = resolve_task_command(&cli_exe, kind).unwrap();
+            assert_eq!(e, cli_exe);
+            assert_eq!(a, task_args(kind));
+        }
     }
 }

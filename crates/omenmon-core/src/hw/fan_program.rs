@@ -189,10 +189,22 @@ impl FanProgramRunner {
         self.is_suspended = true;
 
         if !Self::is_in_resume_grace(platform) {
-            self.restore_hardware_baseline(platform)?;
+            self.restore_hardware_baseline(platform, true)?;
         }
 
         Ok(true)
+    }
+
+    /// Marks an active fan program as suspended without calling `restore_hardware_baseline()`.
+    ///
+    /// Used when an external cooling override (such as Thermal Panic or BIOS Max Fan) takes
+    /// immediate ownership of the fans so hardware restore cannot undo the active override.
+    pub fn pause_for_override(&mut self) -> bool {
+        if !self.is_enabled || self.is_suspended {
+            return false;
+        }
+        self.is_suspended = true;
+        true
     }
 
     /// Resumes a previously suspended fan program (matching C# `FanProgram.Resume`).
@@ -253,12 +265,22 @@ impl FanProgramRunner {
     /// Terminates the active fan program, restores hardware baseline best-effort, and resets state
     /// (preserving `name()` for post-termination UI status, matching C# `FanProgram.Terminate`).
     pub fn terminate(&mut self, platform: &Platform) -> Result<bool> {
+        self.terminate_with_mode_restore(platform, true)
+    }
+
+    /// Terminates the active fan program, optionally skipping restoration of `last_fan_mode`
+    /// when the caller has already applied an explicit new BIOS fan mode or cooling override.
+    pub fn terminate_with_mode_restore(
+        &mut self,
+        platform: &Platform,
+        restore_fan_mode: bool,
+    ) -> Result<bool> {
         if !self.is_enabled {
             return Ok(false);
         }
 
         let restore_res = if !Self::is_in_resume_grace(platform) {
-            self.restore_hardware_baseline(platform)
+            self.restore_hardware_baseline(platform, restore_fan_mode)
         } else {
             Ok(())
         };
@@ -641,21 +663,27 @@ impl FanProgramRunner {
         platform.set_fan_levels(fan0, fan1)
     }
 
-    fn restore_hardware_baseline(&self, platform: &Platform) -> Result<()> {
+    fn restore_hardware_baseline(
+        &self,
+        platform: &Platform,
+        restore_fan_mode: bool,
+    ) -> Result<()> {
         // Execute every restoration step best-effort so a single transient BIOS/EC error
         // never leaves fans stuck in manual mode or wrong power state.
         let mut first_err = None;
-        if let Err(e) = self.set_fan_level(platform, u8::MAX, u8::MAX) {
-            warn!("FanProgramRunner: restore set_fan_level(auto) failed: {e}");
-            first_err.get_or_insert(e);
-        }
-        if self.config.fan_level_need_manual
-            && let Err(e) = platform.set_manual(false)
+        if let Some(ref ec) = platform.ec
+            && matches!(ec.read_byte(platform.preset.switch_reg), Ok(0x02))
+            && let Err(e) = platform.set_fan_off(false)
         {
-            warn!("FanProgramRunner: restore set_manual(false) failed: {e}");
+            warn!("FanProgramRunner: restore clear stale fan-off latch failed: {e}");
+        }
+        if let Err(e) = platform.release_manual_fan_control() {
+            warn!("FanProgramRunner: restore release_manual_fan_control failed: {e}");
             first_err.get_or_insert(e);
         }
-        if let Err(e) = self.update_fan_mode(platform, true, Some(self.last_fan_mode)) {
+        if restore_fan_mode
+            && let Err(e) = self.update_fan_mode(platform, true, Some(self.last_fan_mode))
+        {
             warn!("FanProgramRunner: restore fan_mode failed: {e}");
             first_err.get_or_insert(e);
         }
@@ -1395,5 +1423,89 @@ mod tests {
             flaky.recorded_intervals.lock().unwrap().as_slice(),
             &[Duration::from_millis(375), Duration::from_millis(375)]
         );
+    }
+
+    #[test]
+    fn test_terminate_with_mode_restore_false_and_pause_for_override() {
+        let mut regs = [0u8; 256];
+        regs[0x57] = 62;
+        regs[0xB7] = 52;
+        regs[0x95] = FanMode::Default as u8;
+        let ec = MockEc::new(regs);
+        let bios = MockBios::new("8BCD", 62);
+        let cfg = make_test_config();
+        let plat = Platform::from_config_and_interfaces(
+            "8BCD",
+            &cfg,
+            Some(bios.clone()),
+            Some(ec.clone()),
+            None,
+        );
+        let mut runner = FanProgramRunner::new(cfg, FakeClock::new());
+
+        // Start "Power" program while prior mode is Default
+        assert!(runner.run(&plat, "Power", false).unwrap());
+        assert!(runner.is_enabled());
+        assert!(!runner.is_suspended());
+
+        // pause_for_override marks suspended WITHOUT touching BIOS/EC registers
+        let mode_calls_before = bios.set_mode_calls.lock().unwrap().len();
+        let level_before = *bios.fan_levels.lock().unwrap();
+        assert!(runner.pause_for_override());
+        assert!(runner.is_suspended());
+        assert!(!runner.pause_for_override()); // idempotent
+        assert_eq!(bios.set_mode_calls.lock().unwrap().len(), mode_calls_before);
+        assert_eq!(*bios.fan_levels.lock().unwrap(), level_before);
+
+        // Resume restores curve ticks, then caller sets FanMode::Cool and calls
+        // terminate_with_mode_restore(&plat, false) -> Cool MUST NOT be reverted to Default.
+        assert!(runner.resume(&plat).unwrap());
+        plat.set_fan_mode(FanMode::Cool).unwrap();
+        assert!(runner.terminate_with_mode_restore(&plat, false).unwrap());
+        assert!(!runner.is_enabled());
+        assert_eq!(
+            bios.set_mode_calls.lock().unwrap().last(),
+            Some(&FanMode::Cool)
+        );
+        assert_eq!(*bios.fan_levels.lock().unwrap(), (u8::MAX, u8::MAX));
+    }
+
+    #[test]
+    fn test_restore_hardware_baseline_ec_mode_never_writes_ff_to_ec_levels() {
+        let mut regs = [0u8; 256];
+        regs[0x57] = 65;
+        regs[0xB7] = 55;
+        regs[0x95] = FanMode::Default as u8;
+        let ec = MockEc::new(regs);
+        let bios = MockBios::new("8BCD", 65);
+
+        let mut cfg = make_test_config();
+        cfg.fan_level_use_ec = true;
+        cfg.fan_level_need_manual = true;
+        let plat = Platform::from_config_and_interfaces(
+            "8BCD",
+            &cfg,
+            Some(bios.clone()),
+            Some(ec.clone()),
+            None,
+        );
+        let mut runner = FanProgramRunner::new(cfg, FakeClock::new());
+        assert!(runner.run(&plat, "Power", false).unwrap());
+        ec.writes.lock().unwrap().clear();
+
+        assert!(runner.terminate(&plat).unwrap());
+        let writes = ec.writes.lock().unwrap().clone();
+        assert!(
+            !writes.iter().any(|&(r, v)| (r == 0x34 || r == 0x35) && v == u8::MAX),
+            "restore_hardware_baseline must not write 0xFF to EC SRP1/SRP2: {:?}",
+            writes
+        );
+        assert!(
+            !writes.iter().any(|&(r, v)| r == 0x62 && v == 0x06),
+            "restore_hardware_baseline must not toggle manual ON before OFF: {:?}",
+            writes
+        );
+        assert_eq!(ec.regs.lock().unwrap()[0x62], 0x00);
+        assert_eq!(ec.regs.lock().unwrap()[0x63], 0x00);
     }
 }

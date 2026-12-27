@@ -5,10 +5,10 @@ use crate::os::com::{
 };
 use crate::os::task_scheduler::task_name;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::core::{BSTR, PCWSTR};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::Registry::{
@@ -96,6 +96,12 @@ pub const fn is_omen_key_event(event_id: u32, event_data: u32) -> bool {
 pub trait WmiEventSource: Send + Sync {
     /// Polls for the next event up to `timeout`. Returns `Ok(None)` on timeout or after `close()`.
     fn poll_event(&self, timeout: Duration) -> Result<Option<WmiEventKind>>;
+
+    /// Re-establishes the underlying WMI notification subscription after a transient COM/WMI
+    /// error or system sleep/resume cycle.
+    fn reconnect(&self) -> Result<()> {
+        Ok(())
+    }
 
     /// Signals the source to stop producing events cleanly.
     fn close(&self);
@@ -565,12 +571,18 @@ enum WatcherMode {
     InternalMuxState,
 }
 
+struct WmiWatcherConn {
+    // Kept alive so the WMI COM proxy backing `enumerator` remains valid.
+    _services: IWbemServices,
+    enumerator: IEnumWbemClassObject,
+}
+
 /// Concrete Win32 WMI notification query watcher using `IWbemServices::ExecNotificationQuery`.
 pub struct Win32WmiEventWatcher {
     mode: WatcherMode,
-    // Kept alive so the WMI COM proxy backing `enumerator` remains valid.
-    _services: IWbemServices,
-    enumerator: Mutex<IEnumWbemClassObject>,
+    namespace: String,
+    wql: String,
+    conn: Mutex<Option<WmiWatcherConn>>,
     closed: AtomicBool,
 }
 
@@ -593,6 +605,17 @@ impl Win32WmiEventWatcher {
     }
 
     fn connect(mode: WatcherMode, namespace: &str, wql: &str) -> Result<Self> {
+        let conn = Self::connect_conn(namespace, wql)?;
+        Ok(Self {
+            mode,
+            namespace: namespace.to_string(),
+            wql: wql.to_string(),
+            conn: Mutex::new(Some(conn)),
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    fn connect_conn(namespace: &str, wql: &str) -> Result<WmiWatcherConn> {
         ensure_thread_com_mta();
         unsafe {
             let locator: IWbemLocator =
@@ -624,11 +647,9 @@ impl Win32WmiEventWatcher {
                 })?;
             let _ = set_wmi_proxy_blanket(&enumerator);
 
-            Ok(Self {
-                mode,
+            Ok(WmiWatcherConn {
                 _services: services,
-                enumerator: Mutex::new(enumerator),
-                closed: AtomicBool::new(false),
+                enumerator,
             })
         }
     }
@@ -647,11 +668,17 @@ impl WmiEventSource for Win32WmiEventWatcher {
             timeout.max(MIN_WIN32_WMI_NEXT_TIMEOUT)
         };
         let timeout_ms = effective_timeout.as_millis().min(i32::MAX as u128) as i32;
-        let enum_guard = self.enumerator.lock().unwrap_or_else(|e| e.into_inner());
+        let conn_guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(conn) = conn_guard.as_ref() else {
+            return Err(OmenError::Wmi(format!(
+                "WMI event watcher disconnected on '{}'",
+                self.namespace
+            )));
+        };
         let mut objs = [None; 1];
         let mut count = 0u32;
 
-        let hr = unsafe { enum_guard.Next(timeout_ms, &mut objs, &mut count) };
+        let hr = unsafe { conn.enumerator.Next(timeout_ms, &mut objs, &mut count) };
         if hr.0 == WBEM_S_TIMEDOUT.0 || (hr.is_ok() && count == 0) {
             return Ok(None);
         }
@@ -684,6 +711,23 @@ impl WmiEventSource for Win32WmiEventWatcher {
         }
     }
 
+    fn reconnect(&self) -> Result<()> {
+        if self.closed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        // Drop old COM proxies before establishing a fresh WMI session
+        {
+            let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = None;
+        }
+        let fresh = Self::connect_conn(&self.namespace, &self.wql)?;
+        if !self.closed.load(Ordering::Acquire) {
+            let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(fresh);
+        }
+        Ok(())
+    }
+
     fn close(&self) {
         self.closed.store(true, Ordering::Release);
     }
@@ -707,40 +751,141 @@ unsafe fn get_u32_property(obj: &IWbemClassObject, name: &str) -> Option<u32> {
     }
 }
 
+const WMI_RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+const WMI_RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(30);
+const WMI_RECONNECT_SLICE: Duration = Duration::from_millis(100);
+
+fn sleep_interruptible(
+    dur: Duration,
+    stop: &AtomicBool,
+    reconnect_gen: &AtomicU64,
+    seen_gen: u64,
+) -> bool {
+    let deadline = Instant::now() + dur;
+    while !stop.load(Ordering::Acquire) {
+        if reconnect_gen.load(Ordering::Acquire) != seen_gen {
+            return false;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let step = deadline.saturating_duration_since(now).min(WMI_RECONNECT_SLICE);
+        std::thread::sleep(step);
+    }
+    true
+}
+
 /// Spawns one polling worker per `WmiEventSource` and merges events onto a single channel.
 pub struct WmiEventMultiplexer {
     stop: Arc<AtomicBool>,
+    reconnect_gen: Arc<AtomicU64>,
     sources: Vec<Arc<dyn WmiEventSource>>,
     rx: mpsc::Receiver<WmiEventKind>,
     handles: Vec<JoinHandle<()>>,
 }
 
 impl WmiEventMultiplexer {
-    /// Starts background polling threads for each supplied `WmiEventSource`.
+    /// Starts background polling threads for each supplied `WmiEventSource` with automatic
+    /// exponential-backoff reconnect (`1s..=30s`) on WMI errors.
     pub fn start(sources: Vec<Arc<dyn WmiEventSource>>, poll_interval: Duration) -> Self {
+        Self::start_with_backoff(
+            sources,
+            poll_interval,
+            WMI_RECONNECT_INITIAL_BACKOFF,
+            WMI_RECONNECT_MAX_BACKOFF,
+        )
+    }
+
+    /// Starts background polling threads with configurable reconnect backoff bounds.
+    pub fn start_with_backoff(
+        sources: Vec<Arc<dyn WmiEventSource>>,
+        poll_interval: Duration,
+        initial_backoff: Duration,
+        max_backoff: Duration,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
+        let reconnect_gen = Arc::new(AtomicU64::new(0));
         let (tx, rx) = mpsc::channel();
         let mut handles = Vec::with_capacity(sources.len());
+        let initial_backoff = initial_backoff.max(Duration::from_millis(1));
+        let max_backoff = max_backoff.max(initial_backoff);
 
         for (idx, source) in sources.iter().enumerate() {
             let stop_flag = stop.clone();
+            let reconnect_counter = reconnect_gen.clone();
             let src = source.clone();
             let sender = tx.clone();
             match std::thread::Builder::new()
                 .name(format!("omenmon-wmi-event-{}", idx))
                 .spawn(move || {
                     ensure_thread_com_mta();
+                    let mut seen_gen = reconnect_counter.load(Ordering::Acquire);
+                    let mut backoff = initial_backoff;
+                    let mut needs_reconnect = false;
+
                     while !stop_flag.load(Ordering::Acquire) {
+                        let cur_gen = reconnect_counter.load(Ordering::Acquire);
+                        if cur_gen != seen_gen {
+                            seen_gen = cur_gen;
+                            backoff = initial_backoff;
+                            needs_reconnect = true;
+                        }
+
+                        if needs_reconnect {
+                            match src.reconnect() {
+                                Ok(()) => {
+                                    needs_reconnect = false;
+                                    backoff = initial_backoff;
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        "WMI event watcher {} reconnect failed ({}); retrying in {:?}",
+                                        idx,
+                                        err,
+                                        backoff
+                                    );
+                                    if sleep_interruptible(
+                                        backoff,
+                                        &stop_flag,
+                                        &reconnect_counter,
+                                        seen_gen,
+                                    ) {
+                                        break;
+                                    }
+                                    backoff = backoff.saturating_mul(2).min(max_backoff);
+                                    continue;
+                                }
+                            }
+                        }
+
                         match src.poll_event(poll_interval) {
                             Ok(Some(ev)) => {
+                                backoff = initial_backoff;
                                 if sender.send(ev).is_err() {
                                     break;
                                 }
                             }
-                            Ok(None) => {}
+                            Ok(None) => {
+                                backoff = initial_backoff;
+                            }
                             Err(err) => {
-                                tracing::warn!("WMI event watcher error: {}", err);
-                                break;
+                                tracing::warn!(
+                                    "WMI event watcher {} error ({}); scheduling reconnect in {:?}",
+                                    idx,
+                                    err,
+                                    backoff
+                                );
+                                if sleep_interruptible(
+                                    backoff,
+                                    &stop_flag,
+                                    &reconnect_counter,
+                                    seen_gen,
+                                ) {
+                                    break;
+                                }
+                                backoff = backoff.saturating_mul(2).min(max_backoff);
+                                needs_reconnect = true;
                             }
                         }
                     }
@@ -758,10 +903,17 @@ impl WmiEventMultiplexer {
 
         Self {
             stop,
+            reconnect_gen,
             sources,
             rx,
             handles,
         }
+    }
+
+    /// Signals all watcher threads to interrupt any backoff wait and re-establish their WMI
+    /// subscriptions immediately (e.g. after `PowerEvent::Resume`).
+    pub fn trigger_reconnect(&self) {
+        self.reconnect_gen.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Waits up to `timeout` for the next event from any registered source.
@@ -935,5 +1087,138 @@ mod tests {
             r#"CommandLineEventConsumer.Name="SomeOtherConsumer""#,
             "OmenMonKeyConsumer"
         ));
+    }
+
+    #[test]
+    fn test_wmi_event_multiplexer_reconnects_after_error_and_on_trigger() {
+        struct FlakyEventSource {
+            fail_polls_remaining: std::sync::atomic::AtomicUsize,
+            fail_reconnects_remaining: std::sync::atomic::AtomicUsize,
+            reconnect_calls: AtomicU64,
+            emitted: AtomicBool,
+            closed: AtomicBool,
+        }
+
+        impl WmiEventSource for FlakyEventSource {
+            fn poll_event(&self, timeout: Duration) -> Result<Option<WmiEventKind>> {
+                if self.closed.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                if self
+                    .fail_polls_remaining
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                    .is_ok()
+                {
+                    return Err(OmenError::Wmi("simulated post-sleep WMI disconnect".into()));
+                }
+                if !self.emitted.swap(true, Ordering::AcqRel) {
+                    return Ok(Some(WmiEventKind::OmenKey {
+                        event_id: OMEN_KEY_EVENT_ID,
+                        event_data: OMEN_KEY_EVENT_DATA,
+                    }));
+                }
+                std::thread::sleep(timeout.min(Duration::from_millis(5)));
+                Ok(None)
+            }
+
+            fn reconnect(&self) -> Result<()> {
+                self.reconnect_calls.fetch_add(1, Ordering::AcqRel);
+                if self
+                    .fail_reconnects_remaining
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                    .is_ok()
+                {
+                    return Err(OmenError::Wmi("simulated winmgmt still starting".into()));
+                }
+                Ok(())
+            }
+
+            fn close(&self) {
+                self.closed.store(true, Ordering::Release);
+            }
+        }
+
+        let flaky = Arc::new(FlakyEventSource {
+            fail_polls_remaining: std::sync::atomic::AtomicUsize::new(1),
+            fail_reconnects_remaining: std::sync::atomic::AtomicUsize::new(1),
+            reconnect_calls: AtomicU64::new(0),
+            emitted: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+        });
+
+        let mux = WmiEventMultiplexer::start_with_backoff(
+            vec![flaky.clone()],
+            Duration::from_millis(5),
+            Duration::from_millis(5),
+            Duration::from_millis(20),
+        );
+
+        let ev = mux
+            .recv_timeout(Duration::from_secs(2))
+            .expect("watcher must recover after error + failed reconnect and deliver event");
+        assert_eq!(
+            ev,
+            WmiEventKind::OmenKey {
+                event_id: OMEN_KEY_EVENT_ID,
+                event_data: OMEN_KEY_EVENT_DATA,
+            }
+        );
+        let calls_after_recovery = flaky.reconnect_calls.load(Ordering::Acquire);
+        assert!(
+            calls_after_recovery >= 2,
+            "expected at least 2 reconnect attempts (1 failed + 1 succeeded), got {}",
+            calls_after_recovery
+        );
+
+        // Proactive trigger_reconnect (e.g. PowerEvent::Resume) invokes reconnect()
+        mux.trigger_reconnect();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while flaky.reconnect_calls.load(Ordering::Acquire) <= calls_after_recovery
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(flaky.reconnect_calls.load(Ordering::Acquire) > calls_after_recovery);
+        mux.stop();
+    }
+
+    #[test]
+    fn test_wmi_event_multiplexer_stop_interrupts_long_backoff() {
+        struct AlwaysFailingSource {
+            closed: AtomicBool,
+        }
+
+        impl WmiEventSource for AlwaysFailingSource {
+            fn poll_event(&self, _timeout: Duration) -> Result<Option<WmiEventKind>> {
+                if self.closed.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                Err(OmenError::Wmi("always fails".into()))
+            }
+            fn reconnect(&self) -> Result<()> {
+                Err(OmenError::Wmi("reconnect fails".into()))
+            }
+            fn close(&self) {
+                self.closed.store(true, Ordering::Release);
+            }
+        }
+
+        let src = Arc::new(AlwaysFailingSource {
+            closed: AtomicBool::new(false),
+        });
+        let mux = WmiEventMultiplexer::start_with_backoff(
+            vec![src],
+            Duration::from_millis(5),
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+        );
+        std::thread::sleep(Duration::from_millis(25));
+        let start = Instant::now();
+        mux.stop();
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "stop() must interrupt 30s backoff promptly (took {:?})",
+            start.elapsed()
+        );
     }
 }

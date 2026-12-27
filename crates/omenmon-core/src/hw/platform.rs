@@ -10,6 +10,7 @@ use crate::hw::preset::{
 };
 use crate::hw::traits::{BiosClient, EcIo};
 use crate::hw::wmi_info::WmiInfo;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -208,6 +209,33 @@ impl Platform {
     pub fn set_fan_level_flags(&mut self, fan_level_use_ec: bool, fan_level_need_manual: bool) {
         self.fan_level_use_ec = fan_level_use_ec;
         self.fan_level_need_manual = fan_level_need_manual;
+    }
+
+    /// Applies a newly resolved `PlatformPreset` live, rebinding `CPUT`/`GPTM` EC sensor
+    /// registers in `self.sensors`, reloading any matching `OmenMon-AutoCal.xml` sidecar
+    /// + `KnownBoards`, and updating `self.fan_rpm_sources`.
+    pub fn apply_preset(
+        &mut self,
+        preset: PlatformPreset,
+        models: &HashMap<String, PlatformPreset>,
+        autocal_path: Option<&Path>,
+    ) {
+        self.preset = preset;
+        for s in &mut self.sensors {
+            if s.source == SensorSource::Ec {
+                if s.name.eq_ignore_ascii_case("CPUT") && self.preset.temp_cpu_reg != 0 {
+                    s.reg = self.preset.temp_cpu_reg;
+                } else if s.name.eq_ignore_ascii_case("GPTM") && self.preset.temp_gpu_reg != 0 {
+                    s.reg = self.preset.temp_gpu_reg;
+                }
+            }
+        }
+        let mut autocal = AutoCalStore::new();
+        if let Some(path) = autocal_path {
+            let _ = autocal.load_from_path(path, &self.product_id, models);
+        }
+        autocal.prime(&self.product_id);
+        self.fan_rpm_sources = autocal.resolve_rpm_sources(&self.preset);
     }
 
     pub fn has_observed_gpu_temperature(&self) -> bool {
@@ -458,6 +486,32 @@ impl Platform {
             Err(OmenError::Platform(
                 "BIOS interface required to set fan levels".into(),
             ))
+        }
+    }
+
+    /// Releases manual fan level override back to automatic firmware control without
+    /// toggling manual mode ON first or writing BIOS sentinel `0xFF` into raw EC `SRP1/SRP2`.
+    pub fn release_manual_fan_control(&self) -> Result<()> {
+        let mut first_err = None;
+        if !self.fan_level_use_ec
+            && let Some(ref bios) = self.bios
+            && let Err(e) = bios.set_fan_level(u8::MAX, u8::MAX)
+        {
+            first_err.get_or_insert(e.into());
+        }
+        if self.ec.is_some() {
+            if let Err(e) = self.set_manual(false) {
+                first_err.get_or_insert(e);
+            }
+            if self.fan_level_use_ec
+                && let Err(e) = self.set_countdown(0)
+            {
+                first_err.get_or_insert(e);
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
         }
     }
 
@@ -1263,5 +1317,105 @@ mod tests {
         plat.set_fan_level_flags(false, false);
         assert!(!plat.fan_level_use_ec);
         assert!(!plat.fan_level_need_manual);
+    }
+
+    #[test]
+    fn test_release_manual_fan_control_ec_and_bios_modes() {
+        // 1. EC-direct mode (`fan_level_use_ec = true`, `fan_level_need_manual = true`):
+        //    MUST NOT toggle manual ON, MUST NOT write 0xFF to EC fan_level_reg0/1,
+        //    MUST clear manual_reg to manual_value_off and reset countdown_reg to 0.
+        let mut regs = [0u8; 256];
+        regs[0x62] = 0x06; // OMCC manual ON
+        regs[0x63] = 95; // XFCD active countdown
+        regs[0x34] = 30; // fan_level_reg0
+        regs[0x35] = 32; // fan_level_reg1
+        let ec = MockEc::new(regs);
+        let bios = MockBios::new("8BCD", 55, (30, 32));
+        let cfg = AppConfig {
+            fan_level_use_ec: true,
+            fan_level_need_manual: true,
+            ..Default::default()
+        };
+        let plat = Platform::from_config_and_interfaces(
+            "8BCD",
+            &cfg,
+            Some(bios.clone()),
+            Some(ec.clone()),
+            None,
+        );
+        plat.release_manual_fan_control().unwrap();
+
+        let ec_writes = ec.writes.lock().unwrap().clone();
+        assert!(
+            !ec_writes.iter().any(|&(r, v)| (r == 0x34 || r == 0x35) && v == u8::MAX),
+            "EC mode must never write raw 0xFF to SRP1/SRP2: {:?}",
+            ec_writes
+        );
+        assert!(
+            !ec_writes.iter().any(|&(r, v)| r == 0x62 && v == 0x06),
+            "release_manual_fan_control must never toggle manual ON before OFF: {:?}",
+            ec_writes
+        );
+        assert_eq!(ec.regs.lock().unwrap()[0x62], 0x00);
+        assert_eq!(ec.regs.lock().unwrap()[0x63], 0x00);
+        assert!(bios.set_levels_calls.lock().unwrap().is_empty());
+
+        // 2. BIOS mode (`fan_level_use_ec = false`, `fan_level_need_manual = true`):
+        //    Sends BIOS (0xFF, 0xFF) and clears manual_reg WITHOUT toggling manual ON first.
+        let mut regs2 = [0u8; 256];
+        regs2[0x62] = 0x06;
+        let ec2 = MockEc::new(regs2);
+        let bios2 = MockBios::new("8BCD", 55, (30, 32));
+        let cfg2 = AppConfig {
+            fan_level_use_ec: false,
+            fan_level_need_manual: true,
+            ..Default::default()
+        };
+        let plat2 = Platform::from_config_and_interfaces(
+            "8BCD",
+            &cfg2,
+            Some(bios2.clone()),
+            Some(ec2.clone()),
+            None,
+        );
+        plat2.release_manual_fan_control().unwrap();
+
+        assert_eq!(
+            bios2.set_levels_calls.lock().unwrap().as_slice(),
+            &[(u8::MAX, u8::MAX)]
+        );
+        let ec2_writes = ec2.writes.lock().unwrap().clone();
+        assert_eq!(ec2_writes, vec![(0x62, 0x00)]);
+    }
+
+    #[test]
+    fn test_apply_preset_rebinds_sensors_and_rpm_sources_live() {
+        let cfg = AppConfig::default();
+        let mut plat = Platform::from_config_and_interfaces("99ZZ", &cfg, None, None, None);
+        // Initial fallback preset is default_2022 (0xB0/0xB2 LE16, CPUT=0x57, GPTM=0xB7)
+        assert_eq!(plat.fan_rpm_sources[0].reg, 0xB0);
+        assert_eq!(plat.fan_rpm_sources[1].reg, 0xB2);
+
+        let mut custom = PlatformPreset::default_2022();
+        custom.product_id = "99ZZ".into();
+        custom.display_name = "Detected Custom 2024".into();
+        custom.fan_speed_reg0 = 0x11;
+        custom.fan_speed_reg1 = 0x14;
+        custom.rpm_encoding = Some(RpmEncoding::DirectMultiplier8);
+        custom.temp_cpu_reg = 0x5A;
+        custom.temp_gpu_reg = 0xBA;
+
+        plat.apply_preset(custom, &cfg.models, None);
+
+        assert_eq!(plat.preset.display_name, "Detected Custom 2024");
+        assert_eq!(plat.fan_rpm_sources[0].reg, 0x11);
+        assert_eq!(plat.fan_rpm_sources[0].encoding, RpmEncoding::DirectMultiplier8);
+        assert_eq!(plat.fan_rpm_sources[1].reg, 0x14);
+        assert_eq!(plat.fan_rpm_sources[1].encoding, RpmEncoding::DirectMultiplier8);
+
+        let cput = plat.sensors.iter().find(|s| s.name == "CPUT").unwrap();
+        let gptm = plat.sensors.iter().find(|s| s.name == "GPTM").unwrap();
+        assert_eq!(cput.reg, 0x5A);
+        assert_eq!(gptm.reg, 0xBA);
     }
 }

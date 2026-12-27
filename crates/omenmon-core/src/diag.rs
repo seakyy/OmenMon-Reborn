@@ -659,7 +659,7 @@ impl DiagReport {
         Self::build_with_env(bios, ec, wmi, platform, cfg, opts, env_opts, &SystemClock)
     }
 
-    /// Builds a `DiagReport` querying live host hints (including `PawnIoDriver::pawnio_version()`).
+    /// Builds a `DiagReport` querying live host hints (reusing cached PawnIO version from `ec` when open).
     pub fn build_live(
         bios: Option<&dyn BiosClient>,
         ec: Option<&dyn EcIo>,
@@ -675,7 +675,7 @@ impl DiagReport {
             platform,
             cfg,
             opts,
-            DiagEnvOptions::from_live_host(),
+            DiagEnvOptions::from_live_host_with_ec(ec),
             &SystemClock,
         )
     }

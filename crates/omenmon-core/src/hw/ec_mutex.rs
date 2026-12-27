@@ -1,4 +1,5 @@
 use crate::error::{EcError, EcResult};
+use crate::os::security::{OwnedSecurityAttributes, SDDL_EC_MUTEX};
 use std::cell::Cell;
 use windows::core::w;
 use windows::Win32::Foundation::{
@@ -6,7 +7,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Storage::FileSystem::SYNCHRONIZE;
 use windows::Win32::System::Threading::{
-    CreateMutexW, OpenMutexW, ReleaseMutex, WaitForSingleObject, SYNCHRONIZATION_ACCESS_RIGHTS,
+    CreateMutexW, OpenMutexW, ReleaseMutex, WaitForSingleObject, MUTEX_MODIFY_STATE,
+    SYNCHRONIZATION_ACCESS_RIGHTS,
 };
 
 thread_local! {
@@ -49,17 +51,33 @@ unsafe impl Sync for EcMutex {}
 impl EcMutex {
     pub fn open() -> EcResult<Self> {
         let global_name = w!("Global\\Access_EC");
+        let sec_attrs = match OwnedSecurityAttributes::from_sddl(SDDL_EC_MUTEX) {
+            Ok(sa) => Some(sa),
+            Err(e) => {
+                tracing::warn!(
+                    "Failed to build WorldSid security descriptor for Access_EC mutex ({}); falling back to default DACL",
+                    e
+                );
+                None
+            }
+        };
+        let sa_ptr = sec_attrs.as_ref().map(OwnedSecurityAttributes::as_ptr);
+
         unsafe {
-            // Try Global\Access_EC first (cross-session mutex across elevated processes)
-            let mut handle = CreateMutexW(None, false, global_name);
+            // Try Global\Access_EC first (cross-session mutex across elevated and standard processes)
+            let mut handle = CreateMutexW(sa_ptr, false, global_name);
             if let Err(ref err) = handle
                 && err.code() == ERROR_ACCESS_DENIED.to_hresult()
             {
-                handle = OpenMutexW(
-                    SYNCHRONIZATION_ACCESS_RIGHTS(SYNCHRONIZE.0),
-                    false,
-                    global_name,
-                );
+                let wide_rights =
+                    SYNCHRONIZATION_ACCESS_RIGHTS(SYNCHRONIZE.0 | MUTEX_MODIFY_STATE.0);
+                handle = OpenMutexW(wide_rights, false, global_name).or_else(|_| {
+                    OpenMutexW(
+                        SYNCHRONIZATION_ACCESS_RIGHTS(SYNCHRONIZE.0),
+                        false,
+                        global_name,
+                    )
+                });
             }
             if handle.is_err() || handle.as_ref().map(|h| h.is_invalid()).unwrap_or(true) {
                 // Fallback to local Access_EC if Global namespace is restricted
@@ -67,7 +85,7 @@ impl EcMutex {
                     "Failed to open or create Global\\Access_EC mutex ({:?}); falling back to local Access_EC. Cross-process EC synchronization with OMEN Gaming Hub / PawnIO / HWiNFO is unavailable.",
                     handle.as_ref().err()
                 );
-                handle = CreateMutexW(None, false, w!("Access_EC"));
+                handle = CreateMutexW(sa_ptr, false, w!("Access_EC"));
             }
 
             let handle = handle.map_err(|e| EcError::MutexOpenFailed(e.to_string()))?;
@@ -135,5 +153,30 @@ mod tests {
             assert!(is_ec_lock_quiet());
         }
         assert!(!is_ec_lock_quiet());
+    }
+
+    #[test]
+    fn test_ec_mutex_sddl_allows_open_with_synchronize_and_modify_state() {
+        use windows::core::PCWSTR;
+        let name = format!("Local\\OmenMon_Test_Access_EC_{}", std::process::id());
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let sa = OwnedSecurityAttributes::from_sddl(SDDL_EC_MUTEX).expect("SDDL_EC_MUTEX");
+
+        let created = unsafe { CreateMutexW(Some(sa.as_ptr()), false, PCWSTR(wide.as_ptr())) }
+            .expect("CreateMutexW with SDDL_EC_MUTEX");
+        let creator = EcMutex { handle: created };
+
+        let rights = SYNCHRONIZATION_ACCESS_RIGHTS(SYNCHRONIZE.0 | MUTEX_MODIFY_STATE.0);
+        assert_eq!(rights.0, 0x0010_0001);
+        let opened = unsafe { OpenMutexW(rights, false, PCWSTR(wide.as_ptr())) }
+            .expect("OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE) must succeed");
+        let client = EcMutex { handle: opened };
+
+        {
+            let _guard = client.lock(500).expect("client lock");
+        }
+        {
+            let _guard = creator.lock(500).expect("creator lock after client release");
+        }
     }
 }

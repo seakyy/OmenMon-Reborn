@@ -264,11 +264,10 @@ impl Drop for FanStateGuard<'_> {
         let prior_max = self.prior_max.unwrap_or(false);
 
         // 1. Restore fan levels first (before SetMax / SetOff) matching C# teardown order.
+        //    Under `fan_level_use_ec == true`, never write BIOS sentinel 0xFF into raw EC
+        //    SRP1/SRP2 registers; step 4 clears manual mode and step 7 restores/clears XFCD.
         if !self.prior_manual {
-            if self.fan_level_use_ec {
-                let _ = self.ec.write_byte(self.preset.fan_level_reg0, u8::MAX);
-                let _ = self.ec.write_byte(self.preset.fan_level_reg1, u8::MAX);
-            } else {
+            if !self.fan_level_use_ec {
                 let _ = self.bios.set_fan_level(u8::MAX, u8::MAX);
             }
         } else if let Some((l0, l1)) = self.prior_levels
@@ -312,9 +311,11 @@ impl Drop for FanStateGuard<'_> {
             let _ = self.bios.set_fan_mode(mode);
         }
 
-        // 7. Restore prior XFCD countdown only when successfully captured.
+        // 7. Restore prior XFCD countdown when captured (or clear to 0 in EC-direct auto restore).
         if let Some(countdown) = self.prior_countdown {
             let _ = self.ec.write_byte(self.preset.countdown_reg, countdown);
+        } else if !self.prior_manual && self.fan_level_use_ec {
+            let _ = self.ec.write_byte(self.preset.countdown_reg, 0);
         }
     }
 }
@@ -1942,5 +1943,37 @@ mod tests {
         assert!(md.contains("## Live RPM at Each Step"));
         assert!(md.contains("## Raw EC Dumps"));
         assert!(md.contains("0x _0 _1 _2 _3 _4 _5 _6 _7 _8 _9 _a _b _c _d _e _f"));
+    }
+
+    #[test]
+    fn test_fan_state_guard_drop_ec_mode_never_writes_ff_to_srp_registers() {
+        let mut preset = PlatformPreset::default_2022();
+        preset.product_id = "8BCD".into();
+
+        let mut regs = [0u8; 256];
+        regs[preset.manual_reg as usize] = preset.manual_value_off;
+        regs[preset.countdown_reg as usize] = 0;
+        regs[preset.mode_reg as usize] = FanMode::Default as u8;
+        let ec = SweepMockEc::new(regs, Vec::new());
+        let bios = SweepMockBios::new("8BCD");
+
+        {
+            let _guard = FanStateGuard::capture(ec.as_ref(), bios.as_ref(), &preset, true);
+            ec.write_byte(preset.manual_reg, preset.manual_value_on).unwrap();
+            ec.write_byte(preset.fan_level_reg0, 40).unwrap();
+            ec.write_byte(preset.fan_level_reg1, 40).unwrap();
+            ec.writes.lock().unwrap().clear();
+        }
+
+        let writes = ec.writes.lock().unwrap().clone();
+        assert!(
+            !writes.iter().any(|&(r, v)| (r == preset.fan_level_reg0 || r == preset.fan_level_reg1) && v == u8::MAX),
+            "FanStateGuard::drop under fan_level_use_ec=true must never write 0xFF to EC SRP1/SRP2: {:?}",
+            writes
+        );
+        assert_eq!(
+            ec.regs.lock().unwrap()[preset.manual_reg as usize],
+            preset.manual_value_off
+        );
     }
 }

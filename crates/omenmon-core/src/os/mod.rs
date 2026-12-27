@@ -1,5 +1,6 @@
 pub(crate) mod com;
 pub mod display;
+pub mod security;
 pub mod single_instance;
 pub mod task_scheduler;
 pub mod wmi_event;
@@ -7,6 +8,9 @@ pub mod wmi_event;
 pub use display::{
     is_process_elevated, reload_color_settings, restart_system, DisplayController,
     Win32DisplayController,
+};
+pub use security::{
+    OwnedSecurityAttributes, SDDL_ADMIN_ONLY_PIPE, SDDL_EC_MUTEX, SDDL_FAN_DATA_PIPE,
 };
 pub use single_instance::{
     RebootOnceLock, SingleInstanceLock, LOCK_NAME_CLI, LOCK_NAME_GUI, LOCK_NAME_MUX,

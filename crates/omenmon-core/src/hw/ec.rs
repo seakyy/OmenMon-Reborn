@@ -358,8 +358,8 @@ impl EmbeddedController {
         let reg_high = register + 1;
 
         self.write_byte_with_retry(register, low)?;
-        self.write_byte_with_retry(reg_high, high)?;
         self.trace.record_write(register, low);
+        self.write_byte_with_retry(reg_high, high)?;
         self.trace.record_write(reg_high, high);
         Ok(())
     }
@@ -869,7 +869,8 @@ mod tests {
         ));
         assert!(ec_write_fail.trace_snapshot().is_empty());
 
-        // 3. write_word succeeds on low byte (3 port writes) then fails on high byte -> 0 trace entries
+        // 3. write_word succeeds on low byte (3 port writes) then fails on high byte ->
+        //    low byte WAS physically written to EC hardware and must appear in trace.
         let locks = std::sync::Arc::new(AtomicU64::new(0));
         let ec_partial_word_fail = EmbeddedController::with_backends(
             Box::new(FailAfterWritesPortIo {
@@ -885,7 +886,11 @@ mod tests {
             Err(EcError::ExecuteFailed(_))
         ));
         assert_eq!(locks.load(Ordering::SeqCst), 1);
-        assert!(ec_partial_word_fail.trace_snapshot().is_empty());
+        let partial_trace = ec_partial_word_fail.trace_snapshot();
+        assert_eq!(partial_trace.len(), 1);
+        assert_eq!(partial_trace[0].op, EcTraceOp::Write);
+        assert_eq!(partial_trace[0].register, 0x2E);
+        assert_eq!(partial_trace[0].value, 0x34);
     }
 
     #[test]

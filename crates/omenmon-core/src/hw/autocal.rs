@@ -231,18 +231,11 @@ impl AutoCalStore {
         }
 
         let native_preset = find_model_case_insensitive(models, cur_pid);
+        let known_board = find_known_board(cur_pid);
 
-        // (b) >16B offset collision on native boards -> auto-delete
-        if native_preset.is_some()
-            && let (Some(c), Some(g)) = (parsed.cpu, parsed.gpu)
-            && (c.reg as i32 - g.reg as i32).abs() > 16
-        {
-            let _ = std::fs::remove_file(path);
-            return Ok(false);
-        }
-
-        // (c) KnownBoards disagreement -> auto-delete
-        if let Some(known) = find_known_board(cur_pid) {
+        // (b) KnownBoards agreement check runs BEFORE the >16B heuristic so valid wide-spaced
+        // known boards (8D87, 8EEC, 8DD6, 8D41, 8ED6, 8EDC, 8572, 8575) are not auto-deleted.
+        if let Some(known) = known_board {
             let cpu_bad = parsed
                 .cpu
                 .map(|c| c.reg != known.cpu_reg || c.mode != known.cpu_mode)
@@ -261,6 +254,15 @@ impl AutoCalStore {
                 let _ = std::fs::remove_file(path);
                 return Ok(false);
             }
+        } else if let Some(native) = native_preset
+            && let (Some(c), Some(g)) = (parsed.cpu, parsed.gpu)
+            && (c.reg as i32 - g.reg as i32).abs() > 16
+            && !(native.fan_speed_reg0 == c.reg && native.fan_speed_reg1 == g.reg)
+        {
+            // (c) >16B offset collision on non-KnownBoards native boards whose preset doesn't
+            // already declare those wide-spaced registers -> auto-delete
+            let _ = std::fs::remove_file(path);
+            return Ok(false);
         }
 
         self.cpu = parsed.cpu;
@@ -863,5 +865,51 @@ mod tests {
         let mut loader = AutoCalStore::new();
         assert!(!loader.load_from_path(&corrupt_path, "8BCD", &models).unwrap());
         assert!(!corrupt_path.exists(), "Corrupt AutoCal sidecar must be self-healed (deleted)");
+    }
+
+    #[test]
+    fn test_autocal_load_preserves_valid_wide_spaced_known_boards() {
+        let dir = TempDir::new().unwrap();
+        let models = load_builtin_models();
+
+        // All 8 known boards with >16B spacing between CPU and GPU RPM registers
+        for pid in ["8D87", "8EEC", "8DD6", "8D41", "8ED6", "8EDC", "8572", "8575"] {
+            let path = dir.path().join(format!("wide-{}.xml", pid));
+            let mut store = AutoCalStore::new();
+            store.prime(pid);
+            let c = store.cpu.expect("known board cpu");
+            let g = store.gpu.expect("known board gpu");
+            assert!(
+                (c.reg as i32 - g.reg as i32).abs() > 16,
+                "Expected {} to be >16B spaced",
+                pid
+            );
+            store.save_to_path(&path, pid).unwrap();
+
+            let mut loaded = AutoCalStore::new();
+            assert!(
+                loaded.load_from_path(&path, pid, &models).unwrap(),
+                "Valid sidecar for wide-spaced known board {} must NOT be deleted",
+                pid
+            );
+            assert!(path.exists(), "Sidecar for {} must still exist", pid);
+            assert_eq!(loaded, store);
+        }
+
+        // Bogus >16B sidecar on a known board (8BCD) still gets rejected & deleted by KnownBoards rule
+        let bogus_known = dir.path().join("bogus-8bcd.xml");
+        let mut bogus_store = AutoCalStore::new();
+        bogus_store.cpu = Some(FanOverride::new(0x10, RpmEncoding::LittleEndian16, 0));
+        bogus_store.gpu = Some(FanOverride::new(0x90, RpmEncoding::LittleEndian16, 0));
+        bogus_store.save_to_path(&bogus_known, "8BCD").unwrap();
+        let mut loader = AutoCalStore::new();
+        assert!(!loader.load_from_path(&bogus_known, "8BCD", &models).unwrap());
+        assert!(!bogus_known.exists());
+
+        // Bogus >16B sidecar on a non-KnownBoards native board (8A14) still gets deleted
+        let bogus_native = dir.path().join("bogus-8a14.xml");
+        bogus_store.save_to_path(&bogus_native, "8A14").unwrap();
+        assert!(!loader.load_from_path(&bogus_native, "8A14", &models).unwrap());
+        assert!(!bogus_native.exists());
     }
 }

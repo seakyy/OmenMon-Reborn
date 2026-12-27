@@ -93,6 +93,9 @@ pub enum FanCurveError {
 
     #[error("Two points share the same temperature ({0} C).")]
     DuplicateTemperature(u8),
+
+    #[error("Temperatures must be strictly ascending ({prev} C followed by {next} C).")]
+    OutOfOrder { prev: u8, next: u8 },
 }
 
 /// Step-wise floor fan curve with optional downward hysteresis.
@@ -510,8 +513,13 @@ pub fn try_build_levels_strict_order(
     level_max: u8,
 ) -> Result<BTreeMap<u8, [u8; 2]>, FanCurveError> {
     for window in points.windows(2) {
-        if window[1].temperature == window[0].temperature {
-            return Err(FanCurveError::DuplicateTemperature(window[1].temperature));
+        let prev = window[0].temperature;
+        let next = window[1].temperature;
+        if next == prev {
+            return Err(FanCurveError::DuplicateTemperature(next));
+        }
+        if next < prev {
+            return Err(FanCurveError::OutOfOrder { prev, next });
         }
     }
     try_build_levels(points, level_max)
@@ -821,6 +829,41 @@ mod tests {
         assert_eq!(
             empty.evaluate_levels_with_hysteresis(50, Some(60)),
             ([LEVEL_MIN, LEVEL_MIN], TEMPERATURE_MIN)
+        );
+    }
+
+    #[test]
+    fn test_try_build_levels_strict_order_rejects_descending_and_duplicates() {
+        let ok = try_build_levels_strict_order(
+            &[
+                FanCurvePoint::new(40, 10, 10),
+                FanCurvePoint::new(60, 25, 25),
+                FanCurvePoint::new(80, 45, 45),
+            ],
+            LEVEL_MAX_DEFAULT,
+        );
+        assert!(ok.is_ok());
+
+        let dup = try_build_levels_strict_order(
+            &[
+                FanCurvePoint::new(50, 10, 10),
+                FanCurvePoint::new(50, 20, 20),
+            ],
+            LEVEL_MAX_DEFAULT,
+        );
+        assert_eq!(dup, Err(FanCurveError::DuplicateTemperature(50)));
+
+        let unsorted = try_build_levels_strict_order(
+            &[
+                FanCurvePoint::new(40, 10, 10),
+                FanCurvePoint::new(75, 40, 40),
+                FanCurvePoint::new(60, 25, 25),
+            ],
+            LEVEL_MAX_DEFAULT,
+        );
+        assert_eq!(
+            unsorted,
+            Err(FanCurveError::OutOfOrder { prev: 75, next: 60 })
         );
     }
 }

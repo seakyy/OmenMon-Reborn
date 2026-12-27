@@ -1,4 +1,5 @@
 use crate::error::{OmenError, Result};
+use crate::os::security::{OwnedSecurityAttributes, SDDL_FAN_DATA_PIPE};
 use serde::Serialize;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
@@ -523,6 +524,7 @@ fn create_manual_reset_event() -> Result<OwnedHandle> {
 fn create_outbound_overlapped_pipe(pipe_name: &str) -> Result<OwnedHandle> {
     let wide = to_wide_null(pipe_name);
     let open_mode = FILE_FLAGS_AND_ATTRIBUTES(PIPE_ACCESS_OUTBOUND.0 | FILE_FLAG_OVERLAPPED.0);
+    let sec_attrs = OwnedSecurityAttributes::from_sddl_for_current_owner(SDDL_FAN_DATA_PIPE)?;
     let handle = unsafe {
         CreateNamedPipeW(
             PCWSTR(wide.as_ptr()),
@@ -532,7 +534,7 @@ fn create_outbound_overlapped_pipe(pipe_name: &str) -> Result<OwnedHandle> {
             PIPE_OUT_BUFFER_SIZE,
             0,
             0,
-            None,
+            Some(sec_attrs.as_ptr()),
         )
     };
     if handle == INVALID_HANDLE_VALUE {

@@ -800,8 +800,12 @@ mod tests {
         assert!(err1.as_string().contains("transient fan program update error (1/5)"));
 
         // 2. Reaching MAX_CONSECUTIVE_PROG_ERRORS aborts cleanly and restores hardware
+        let mut regs_abort = regs;
+        regs_abort[0x62] = 0x06; // OMCC manual bit on
+        regs_abort[0x63] = 90; // XFCD countdown active
+        regs_abort[0x95] = omenmon_core::hw::bios_types::FanMode::Default as u8;
         let ec2 = Arc::new(FlakyWriteEc {
-            regs: Mutex::new(regs),
+            regs: Mutex::new(regs_abort),
             xss1_write_calls: AtomicUsize::new(0),
             fail_on_calls: Vec::new(),
             always_fail_from: Some(2),
@@ -822,7 +826,14 @@ mod tests {
 
         let err_abort = run_program_continuous(&mut ctx2, "Power").unwrap_err();
         assert_eq!(err_abort.exit_code(), 2);
-        // Baseline restoration ran before returning error
-        assert_eq!(ec2.regs.lock().unwrap()[0x34], 0xFF);
+        // Baseline restoration ran before returning error: in EC-direct mode (`fan_level_use_ec`),
+        // release_manual_fan_control clears OMCC manual + XFCD countdown WITHOUT writing bogus 0xFF to EC 0x34.
+        assert_eq!(ec2.regs.lock().unwrap()[0x62], 0x00);
+        assert_eq!(ec2.regs.lock().unwrap()[0x63], 0x00);
+        assert_ne!(ec2.regs.lock().unwrap()[0x34], 0xFF);
+        assert_eq!(
+            *bios2.fan_mode.lock().unwrap(),
+            omenmon_core::hw::bios_types::FanMode::Default
+        );
     }
 }
