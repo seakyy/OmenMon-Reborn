@@ -176,12 +176,12 @@ Check five things before tagging:
 
 ### `.github/workflows/ci.yml` (`OmenMon CI`)
 - **Triggers:** Pushes to `master`, `main`, `release/*`, `v2.0.0*`; pull requests to `master`, `main`, `v2.0.0*`; `workflow_dispatch`.
-- **Governance:** Top-level least-privilege `permissions: { contents: read }`, global `CARGO_TERM_COLOR: always`, and per-PR/branch concurrency cancellation (never cancelling pushes to `master`/`main`).
+- **Governance:** Top-level least-privilege `permissions: { contents: read }`, global `CARGO_TERM_COLOR: always`, Node-24 native GitHub Actions (`actions/checkout@v7`, `actions/upload-artifact@v7`), and per-PR/branch concurrency cancellation (never cancelling pushes to `master`/`main`).
 - **Job 1 — `checks` (`ubuntu-latest`, 10m timeout):**
   1. `dtolnay/rust-toolchain@stable` (`components: rustfmt`) -> `cargo fmt --all -- --check`.
   2. Python asset & version integrity gate: verifies `Resources/LpcACPIEC.bin`, `Resources/IoMon.ttf`, `Resources/Logo128.png`, `OmenMon.xml` (well-formed `<OmenMon>` XML), and asserts `Cargo.toml` `[workspace.package] version` (`X.Y.Z`) matches `OmenMon.manifest` `version="X.Y.Z.0"` (plus `requireAdministrator`, `PerMonitorV2`, `UTF-8`).
-- **Job 2 — `dependency-review` (`ubuntu-latest`, PRs only, 10m timeout):**
-  - Runs `actions/dependency-review-action@v4` with `fail-on-severity: high` on every pull request.
+- **Job 2 — `security-audit` (`ubuntu-latest`, push & PRs, 10m timeout):**
+  - Installs `cargo-audit` via `taiki-e/install-action@v2` and audits `Cargo.lock` against the RustSec Advisory Database on both pushes and pull requests (no GitHub Dependency Graph required), writing a Markdown summary to `$GITHUB_STEP_SUMMARY` and failing on security vulnerabilities.
 - **Job 3 — `build-and-test` (`windows-2022`, `pwsh`, 35m timeout):**
   - Uses `dtolnay/rust-toolchain@stable` (`components: clippy`) and `Swatinem/rust-cache@v2` (`shared-key: omenmon-win-x64`).
   1. `cargo build --locked -p omenmon-cli`
@@ -197,7 +197,7 @@ Check five things before tagging:
   - `tag_name` (string, required) — exact git tag to check out and release (e.g. `v2.0.0` or `v2.0.0-rc1`).
   - `draft` (boolean, default `false`) — create/update the GitHub Release as a draft.
   - `prerelease` (choice: `auto` / `true` / `false`, default `auto`) — `auto` marks tags containing a `-` suffix (e.g. `v2.0.0-rc1`) as pre-releases.
-- **Governance:** Non-cancelling per-tag concurrency (`release-${{ inputs.tag_name || github.ref_name }}`) and top-level least-privilege `permissions: { contents: read }`.
+- **Governance:** Non-cancelling per-tag concurrency (`release-${{ inputs.tag_name || github.ref_name }}`), top-level least-privilege `permissions: { contents: read }`, and Node-24 native GitHub Actions (`actions/checkout@v7`, `actions/upload-artifact@v7`, `actions/download-artifact@v8`, `actions/attest-build-provenance@v4`).
 - **Stage 1 — `validate-and-build` (`windows-2022`, `pwsh`, 45m timeout, `permissions: { contents: read }`):**
   1. Checks out the exact release ref (`ref: ${{ inputs.tag_name || github.ref }}`) — works identically for both tag pushes and `workflow_dispatch`.
   2. **Strict Tag / SemVer / Asset / Manifest Gate:** validates `^v(\d+\.\d+\.\d+)(-[0-9A-Za-z.-]+)?$`, verifies embedded assets, and asserts `Cargo.toml` (`X.Y.Z`) and `OmenMon.manifest` (`X.Y.Z.0`) match the tag's base version.
@@ -209,7 +209,7 @@ Check five things before tagging:
   1. Checks out the release tag and downloads `release-bundle` into `dist/`.
   2. **Checksums & Zero-BOM Gate:** asserts `dist/SHA256SUMS.txt` has no UTF-8 BOM and no CRLF line endings, then runs `sha256sum -c --strict SHA256SUMS.txt` inside `dist/`.
   3. Extracts the matching version section from `CHANGELOG.md` and appends a formatted SHA-256 checksum, verification, SLSA attestation, and Authenticode status block.
-  4. **SLSA Build Provenance Attestation:** runs `actions/attest-build-provenance@v2` across `dist/OmenMon-*.zip`, `dist/omenmon.exe`, and `dist/omenmon-gui.exe`.
+  4. **SLSA Build Provenance Attestation:** runs `actions/attest-build-provenance@v4` across `dist/OmenMon-*.zip`, `dist/omenmon.exe`, and `dist/omenmon-gui.exe`.
   5. Publishes or updates (`--clobber`) the GitHub Release via `gh release create` / `gh release edit` honoring `--draft` and `--prerelease`, attaching `OmenMon-<tag>-Release.zip`, `omenmon.exe`, `omenmon-gui.exe`, and `SHA256SUMS.txt`, and writes a release summary table to `$GITHUB_STEP_SUMMARY`.
 
 ### `.github/dependabot.yml` (Automated Dependency Updates)
