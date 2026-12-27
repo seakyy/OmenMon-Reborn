@@ -4,7 +4,7 @@
 #     //  https://omenmon.github.io/
 #
 # OmenMon Continuous Integration (CI) Workflow
-# Rust v2.0.0 Workspace: Format/Asset Checks, Dependency Review, Clippy,
+# Rust v2.0.0 Workspace: Format/Asset Checks, Security Audit (cargo-audit), Clippy,
 # Tests, Headless Aurora UI Snapshots, PE Manifest Gate & Release Artifacts
 
 name: "OmenMon CI"
@@ -42,7 +42,7 @@ jobs:
 
     steps:
       - name: "Checkout code"
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: "Set up Rust stable toolchain (rustfmt)"
         uses: dtolnay/rust-toolchain@stable
@@ -150,20 +150,142 @@ jobs:
           )
           PY
 
-  dependency-review:
-    name: "Dependency Review (PR)"
+  security-audit:
+    name: "Security Audit (RustSec / cargo-audit)"
     runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request'
     timeout-minutes: 10
 
     steps:
       - name: "Checkout code"
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: "Review Dependency Security & Licenses"
-        uses: actions/dependency-review-action@v4
+      - name: "Install cargo-audit"
+        uses: taiki-e/install-action@v2
         with:
-          fail-on-severity: high
+          tool: cargo-audit
+
+      - name: "Audit Cargo.lock against RustSec Advisory DB"
+        shell: bash
+        run: |
+          set -euo pipefail
+          REPORT="${RUNNER_TEMP:-/tmp}/cargo-audit-report.json"
+
+          set +e
+          cargo audit --json --color=never > "$REPORT"
+          AUDIT_EXIT=$?
+          set -e
+
+          python3 - "$AUDIT_EXIT" "$REPORT" <<'PY'
+          import json
+          import os
+          import pathlib
+          import sys
+
+          audit_exit = int(sys.argv[1])
+          report_path = pathlib.Path(sys.argv[2])
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+
+          raw = report_path.read_text(encoding="utf-8", errors="replace").strip() if report_path.is_file() else ""
+          lines = ["## Security Audit (RustSec / cargo-audit)", ""]
+
+          try:
+              data = json.loads(raw)
+          except Exception as exc:
+              msg = f"cargo-audit failed before producing a valid JSON report (exit {audit_exit}): {exc}"
+              print(f"::error::{msg}", file=sys.stderr)
+              if raw:
+                  print(raw, file=sys.stderr)
+              lines.append(f"- **Status:** **FAIL** (exit `{audit_exit}` — failed to parse JSON report)")
+              if summary_path:
+                  with open(summary_path, "a", encoding="utf-8") as fh:
+                      fh.write("\n".join(lines) + "\n")
+              sys.exit(audit_exit if audit_exit != 0 else 1)
+
+          db = data.get("database") or {}
+          lockfile = data.get("lockfile") or {}
+          vulns = (data.get("vulnerabilities") or {}).get("list") or []
+          raw_warnings = data.get("warnings") or {}
+
+          warnings = []
+          if isinstance(raw_warnings, dict):
+              for kind, items in raw_warnings.items():
+                  if isinstance(items, list):
+                      for item in items:
+                          warnings.append((kind, item))
+          elif isinstance(raw_warnings, list):
+              for item in raw_warnings:
+                  warnings.append((item.get("kind", "warning"), item))
+
+          dep_count = lockfile.get("dependency-count", "unknown")
+          adv_count = db.get("advisory-count", "unknown")
+          last_updated = db.get("last-updated", "unknown")
+          status = "PASS" if (audit_exit == 0 and len(vulns) == 0) else "FAIL"
+
+          print(
+              f"[cargo-audit] status={status} exit={audit_exit} "
+              f"dependencies={dep_count} advisories={adv_count} "
+              f"vulnerabilities={len(vulns)} warnings={len(warnings)}"
+          )
+
+          lines.extend([
+              f"- **Status:** **{status}** (`{len(vulns)}` security vulnerabilities, `{len(warnings)}` informational warnings)",
+              f"- **Dependencies Scanned (`Cargo.lock`):** `{dep_count}`",
+              f"- **RustSec Advisory DB:** `{adv_count}` advisories (updated `{last_updated}`)",
+          ])
+
+          if vulns:
+              lines.extend([
+                  "",
+                  "### Security Vulnerabilities",
+                  "",
+                  "| Advisory | Crate | Version | Patched | Title |",
+                  "|---|---|---|---|---|",
+              ])
+              for v in vulns:
+                  adv = v.get("advisory") or {}
+                  pkg = v.get("package") or {}
+                  patched = (v.get("versions") or {}).get("patched") or []
+                  adv_id = adv.get("id", "UNKNOWN")
+                  url = adv.get("url") or f"https://rustsec.org/advisories/{adv_id}"
+                  crate = pkg.get("name", "?")
+                  ver = pkg.get("version", "?")
+                  patched_str = ", ".join(patched) if patched else "none"
+                  title = (adv.get("title") or "").replace("|", "\\|").replace("\n", " ")
+                  print(f"::error::[{adv_id}] {crate} {ver}: {title} (patched: {patched_str})")
+                  lines.append(f"| [`{adv_id}`]({url}) | `{crate}` | `{ver}` | `{patched_str}` | {title} |")
+
+          if warnings:
+              lines.extend([
+                  "",
+                  "<details>",
+                  f"<summary>Informational Warnings ({len(warnings)} — non-blocking)</summary>",
+                  "",
+                  "| Kind | Crate | Version | Advisory / Details |",
+                  "|---|---|---|---|",
+              ])
+              for kind, w in warnings:
+                  adv = w.get("advisory") or {}
+                  pkg = w.get("package") or {}
+                  crate = pkg.get("name", "?")
+                  ver = pkg.get("version", "?")
+                  adv_id = adv.get("id")
+                  default_title = "Crate version yanked from crates.io" if kind == "yanked" else ""
+                  title = (adv.get("title") or default_title).replace("|", "\\|").replace("\n", " ")
+                  if adv_id:
+                      url = adv.get("url") or f"https://rustsec.org/advisories/{adv_id}"
+                      detail = f"[`{adv_id}`]({url}) — {title}"
+                  else:
+                      detail = title or kind
+                  print(f"[WARN:{kind}] {crate} {ver}: {adv_id or kind} {title}".strip())
+                  lines.append(f"| `{kind}` | `{crate}` | `{ver}` | {detail} |")
+              lines.extend(["", "</details>"])
+
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write("\n".join(lines) + "\n")
+
+          sys.exit(1 if vulns else audit_exit)
+          PY
 
   build-and-test:
     name: "Build, Lint, Test, UI Snapshots & Release Check (Windows x64)"
@@ -178,7 +300,7 @@ jobs:
         run: git config --global core.autocrlf false
 
       - name: "Checkout code"
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: "Set up Rust stable toolchain (clippy)"
         uses: dtolnay/rust-toolchain@stable
@@ -228,7 +350,7 @@ jobs:
           )
 
       - name: "Upload Aurora UI Screenshots"
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: OmenMon-UI-Screenshots
           path: ci-screenshots/*.png
@@ -344,7 +466,7 @@ jobs:
           )
 
       - name: "Upload CI Binaries & Checksums"
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: OmenMon-CI-Binaries
           path: |
