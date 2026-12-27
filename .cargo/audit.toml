@@ -1,0 +1,7 @@
+[advisories]
+ignore = [
+    # zbus 5.19.0 is pulled in strictly for Linux targets by i-slint-backend-winit 1.18.1.
+    # OmenMon is Windows-only (x86_64-pc-windows-msvc) and never compiles or links zbus.
+    # Remove this ignore once upstream Slint updates winit/zbus to >=6.9.0.
+    "RUSTSEC-2026-0724",
+]

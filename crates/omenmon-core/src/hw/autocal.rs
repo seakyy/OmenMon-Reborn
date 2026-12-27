@@ -3,8 +3,9 @@ use crate::config::xml_schema::{parse_u8_conv, parse_u16_conv};
 use crate::error::{OmenError, Result};
 use crate::hw::preset::{FanRpmSource, PlatformPreset, RpmEncoding};
 use crate::hw::traits::EcIo;
+use quick_xml::escape::resolve_xml_entity;
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, Event};
-use quick_xml::{Reader, Writer};
+use quick_xml::{Reader, Writer, XmlVersion};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Cursor;
@@ -934,7 +935,7 @@ fn parse_autocal_root_attrs(e: &BytesStart<'_>, data: &mut AutoCalData) -> Resul
             attr.map_err(|err| OmenError::Calibration(format!("Invalid XML attribute: {}", err)))?;
         if attr.key.as_ref() == b"ProductId" {
             data.product_id = attr
-                .unescape_value()
+                .normalized_value(XmlVersion::Implicit1_0)
                 .map_err(|err| OmenError::Calibration(format!("Attribute error: {}", err)))?
                 .into_owned();
         }
@@ -944,7 +945,6 @@ fn parse_autocal_root_attrs(e: &BytesStart<'_>, data: &mut AutoCalData) -> Resul
 
 pub fn parse_autocal_xml(xml: &str) -> Result<AutoCalData> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
 
     let mut data = AutoCalData::default();
     let mut saw_root = false;
@@ -1012,6 +1012,25 @@ pub fn parse_autocal_xml(xml: &str) -> Result<AutoCalData> {
                     }
                 }
             }
+            Ok(Event::GeneralRef(e)) => {
+                let is_char_ref = e
+                    .resolve_char_ref()
+                    .map_err(|err| {
+                        OmenError::Calibration(format!("Invalid XML character reference: {}", err))
+                    })?
+                    .is_some();
+                if !is_char_ref {
+                    let name = e.xml10_content().map_err(|err| {
+                        OmenError::Calibration(format!("Invalid XML entity reference: {}", err))
+                    })?;
+                    if resolve_xml_entity(&name).is_none() {
+                        return Err(OmenError::Calibration(format!(
+                            "Unrecognized XML entity reference '&{};'",
+                            name
+                        )));
+                    }
+                }
+            }
             Ok(Event::Eof) => break,
             Err(e) => {
                 return Err(OmenError::Calibration(format!(
@@ -1047,7 +1066,7 @@ fn parse_fan_entry(tag: &BytesStart<'_>) -> Result<Option<FanOverride>> {
         let attr =
             attr.map_err(|e| OmenError::Calibration(format!("Invalid AutoCal attribute: {}", e)))?;
         let val = attr
-            .unescape_value()
+            .normalized_value(XmlVersion::Implicit1_0)
             .map_err(|e| OmenError::Calibration(format!("Invalid AutoCal value: {}", e)))?
             .into_owned();
         match attr.key.as_ref() {

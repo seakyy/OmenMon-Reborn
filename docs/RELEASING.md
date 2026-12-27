@@ -181,7 +181,7 @@ Check five things before tagging:
   1. `dtolnay/rust-toolchain@stable` (`components: rustfmt`) -> `cargo fmt --all -- --check`.
   2. Python asset & version integrity gate: verifies `Resources/LpcACPIEC.bin`, `Resources/IoMon.ttf`, `Resources/Logo128.png`, `OmenMon.xml` (well-formed `<OmenMon>` XML), and asserts `Cargo.toml` `[workspace.package] version` (`X.Y.Z`) matches `OmenMon.manifest` `version="X.Y.Z.0"` (plus `requireAdministrator`, `PerMonitorV2`, `UTF-8`).
 - **Job 2 — `security-audit` (`ubuntu-latest`, push & PRs, 10m timeout):**
-  - Installs `cargo-audit` via `taiki-e/install-action@v2` and audits `Cargo.lock` against the RustSec Advisory Database on both pushes and pull requests (no GitHub Dependency Graph required), writing a Markdown summary to `$GITHUB_STEP_SUMMARY` and failing on security vulnerabilities.
+  - Installs `cargo-audit` via `taiki-e/install-action@v2` and audits `Cargo.lock` against the RustSec Advisory Database (`--target-os windows --target-arch x86_64`, automatically honoring documented exceptions in `.cargo/audit.toml`) on both pushes and pull requests (no GitHub Dependency Graph required), writing a Markdown summary to `$GITHUB_STEP_SUMMARY` and failing on security vulnerabilities.
 - **Job 3 — `build-and-test` (`windows-2022`, `pwsh`, 35m timeout):**
   - Uses `dtolnay/rust-toolchain@stable` (`components: clippy`) and `Swatinem/rust-cache@v2` (`shared-key: omenmon-win-x64`).
   1. `cargo build --locked -p omenmon-cli`

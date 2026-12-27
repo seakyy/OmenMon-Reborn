@@ -4,6 +4,7 @@ use crate::os::wmi_event::{
     PermanentSubscriptionSpec, Win32WmiSubscriptionBackend, WmiSubscriptionBackend,
 };
 use quick_xml::Reader;
+use quick_xml::escape::resolve_xml_entity;
 use quick_xml::events::Event;
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -218,12 +219,13 @@ pub fn build_task_xml(spec: &TaskDefinitionSpec) -> String {
 /// when omitted.
 pub fn parse_task_enabled_from_xml(xml: &str) -> bool {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
     let mut stack: Vec<String> = Vec::new();
     let mut in_settings_enabled = false;
+    let mut enabled_buf = String::new();
 
     loop {
         match reader.read_event() {
+            Ok(Event::DocType(_)) => break,
             Ok(Event::Start(e)) => {
                 let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
                 let parent_is_settings = stack
@@ -232,12 +234,27 @@ pub fn parse_task_enabled_from_xml(xml: &str) -> bool {
                     .unwrap_or(false);
                 if parent_is_settings && name.eq_ignore_ascii_case("Enabled") {
                     in_settings_enabled = true;
+                    enabled_buf.clear();
                 }
                 stack.push(name);
             }
             Ok(Event::Text(t)) if in_settings_enabled => {
-                if let Ok(text) = t.unescape() {
-                    let trimmed = text.trim();
+                if let Ok(text) = t.xml10_content() {
+                    enabled_buf.push_str(&text);
+                }
+            }
+            Ok(Event::GeneralRef(r)) if in_settings_enabled => {
+                if let Ok(Some(ch)) = r.resolve_char_ref() {
+                    enabled_buf.push(ch);
+                } else if let Ok(name) = r.xml10_content()
+                    && let Some(resolved) = resolve_xml_entity(&name)
+                {
+                    enabled_buf.push_str(resolved);
+                }
+            }
+            Ok(Event::End(_)) => {
+                if in_settings_enabled {
+                    let trimmed = enabled_buf.trim();
                     if trimmed.eq_ignore_ascii_case("false") || trimmed == "0" {
                         return false;
                     }
@@ -245,10 +262,9 @@ pub fn parse_task_enabled_from_xml(xml: &str) -> bool {
                         return true;
                     }
                 }
-            }
-            Ok(Event::End(_)) => {
                 stack.pop();
                 in_settings_enabled = false;
+                enabled_buf.clear();
             }
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
