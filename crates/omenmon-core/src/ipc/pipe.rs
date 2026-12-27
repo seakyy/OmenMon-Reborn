@@ -8,22 +8,22 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use tracing::{debug, warn};
-use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
     WAIT_OBJECT_0,
 };
 use windows::Win32::Storage::FileSystem::{
-    WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_OUTBOUND,
+    FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES, PIPE_ACCESS_OUTBOUND, WriteFile,
 };
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
+    CreateEventW, INFINITE, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
 };
-use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows::core::PCWSTR;
 
 /// Default Win32 named pipe path for fan RPM telemetry (matches C# `FanDataPipeServer.cs` / DeltaT / HWiNFO).
 pub const PIPE_NAME: &str = r"\\.\pipe\OmenMon_FanData";
@@ -161,7 +161,10 @@ impl FanDataPipeServer {
     pub fn start() -> Self {
         let srv = Self::new();
         if let Err(e) = srv.start_listening() {
-            warn!("FanDataPipeServer::start() failed to bind {}: {}", srv.pipe_name, e);
+            warn!(
+                "FanDataPipeServer::start() failed to bind {}: {}",
+                srv.pipe_name, e
+            );
         }
         srv
     }
@@ -201,7 +204,11 @@ impl FanDataPipeServer {
     }
 
     pub fn client_count(&self) -> usize {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).clients.len()
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clients
+            .len()
     }
 
     pub fn latest_snapshot(&self) -> Option<(u32, u32)> {
@@ -370,7 +377,11 @@ fn accept_loop(
 
     while running.load(Ordering::SeqCst) {
         if pending_pipe.is_none() {
-            let current_clients = state.lock().unwrap_or_else(|e| e.into_inner()).clients.len();
+            let current_clients = state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clients
+                .len();
             if current_clients >= MAX_PIPE_CLIENTS {
                 let wait = unsafe { WaitForSingleObject(stop_event, backoff_ms) };
                 if wait == WAIT_OBJECT_0 {
@@ -731,8 +742,8 @@ mod tests {
     #[test]
     fn test_stalled_client_pruned_without_blocking_publisher() {
         let pipe = unique_test_pipe();
-        let server = FanDataPipeServer::with_pipe_name(&pipe)
-            .with_write_timeout(Duration::from_millis(20));
+        let server =
+            FanDataPipeServer::with_pipe_name(&pipe).with_write_timeout(Duration::from_millis(20));
         server.start_listening().expect("Start");
 
         // Connect a stalled client that never reads, and a healthy reader

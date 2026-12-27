@@ -1,15 +1,15 @@
 use crate::error::{OmenError, Result};
-use crate::hw::autocal::{find_known_board, AutoCalStore, FanOverride, AUTOCAL_FILENAME};
+use crate::hw::autocal::{AUTOCAL_FILENAME, AutoCalStore, FanOverride, find_known_board};
 use crate::hw::bios_types::FanMode;
-use crate::hw::fan_curve::{resolve_writable_ceiling, LEVEL_MAX_DEFAULT};
+use crate::hw::fan_curve::{LEVEL_MAX_DEFAULT, resolve_writable_ceiling};
 use crate::hw::preset::{FanRpmSource, PlatformPreset, RpmEncoding};
 use crate::hw::traits::{BiosClient, Clock, EcIo};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// Progress callback signature: `(phase, detail, percent_0_to_100)`.
@@ -60,10 +60,10 @@ pub const WRITE_REGISTERS: [u8; 10] = [
     0x2C, 0x2D, // XSS1/XSS2 fan rate write (2022 layout)
     0x34, 0x35, // SRP1/SRP2 fan level write
     0x3A, 0x3B, // fan rate write (2023+ layout)
-    0x62,       // OMCC manual fan toggle
-    0x63,       // XFCD manual countdown
-    0xEC,       // FFFF max-fan toggle
-    0xF4,       // SFAN fan-off toggle
+    0x62, // OMCC manual fan toggle
+    0x63, // XFCD manual countdown
+    0xEC, // FFFF max-fan toggle
+    0xF4, // SFAN fan-off toggle
 ];
 
 /// Returns `true` if `reg` is one of the excluded control registers in `WRITE_REGISTERS`.
@@ -288,9 +288,10 @@ impl Drop for FanStateGuard<'_> {
         }
 
         // 3. Restore fan-off switch.
-        let _ = self
-            .ec
-            .write_byte(self.preset.switch_reg, if self.prior_off { 0x02 } else { 0x00 });
+        let _ = self.ec.write_byte(
+            self.preset.switch_reg,
+            if self.prior_off { 0x02 } else { 0x00 },
+        );
 
         // 4. Restore manual mode toggle.
         let manual_val = if self.prior_manual {
@@ -391,22 +392,18 @@ impl EcDiffScanner {
             ));
         }
 
-        let product_id = if !self.preset.product_id.trim().is_empty()
-            && self.preset.product_id.trim() != "?"
-        {
-            self.preset.product_id.trim().to_string()
-        } else {
-            let bid = self.bios.board_id().trim();
-            if bid.is_empty() {
-                "?".into()
+        let product_id =
+            if !self.preset.product_id.trim().is_empty() && self.preset.product_id.trim() != "?" {
+                self.preset.product_id.trim().to_string()
             } else {
-                bid.to_string()
-            }
-        };
-        let bios_born_date = self
-            .bios
-            .get_born_date()
-            .unwrap_or_else(|_| "?".into());
+                let bid = self.bios.board_id().trim();
+                if bid.is_empty() {
+                    "?".into()
+                } else {
+                    bid.to_string()
+                }
+            };
+        let bios_born_date = self.bios.get_born_date().unwrap_or_else(|_| "?".into());
 
         // Capture prior fan state BEFORE touching any register; Drop guarantees restoration.
         let _restore_guard = FanStateGuard::capture(
@@ -993,8 +990,14 @@ pub fn format_markdown_report(outcome: &CalibrationOutcome) -> String {
             "<details><summary>Rejected by return-to-idle verification (likely timers/counters)</summary>"
         );
         let _ = writeln!(sb);
-        let _ = writeln!(sb, "| Offset | Mode | Sweep values | After return to idle |");
-        let _ = writeln!(sb, "|--------|------|--------------|----------------------|");
+        let _ = writeln!(
+            sb,
+            "| Offset | Mode | Sweep values | After return to idle |"
+        );
+        let _ = writeln!(
+            sb,
+            "|--------|------|--------------|----------------------|"
+        );
         for c in &outcome.scan.rejected_by_verification {
             let vals: Vec<String> = c.values.iter().map(|v| v.to_string()).collect();
             let vval = c.verify_value.unwrap_or(-1);
@@ -1642,23 +1645,25 @@ mod tests {
             .collect();
         let res_le = EcDiffScanner::scan_samples(&le_samples, None).unwrap();
         assert_eq!(res_le.cpu_fan.as_ref().unwrap().offset, 0xB0);
-        assert_eq!(res_le.cpu_fan.as_ref().unwrap().mode, RpmEncoding::LittleEndian16);
+        assert_eq!(
+            res_le.cpu_fan.as_ref().unwrap().mode,
+            RpmEncoding::LittleEndian16
+        );
         assert_eq!(res_le.gpu_fan.as_ref().unwrap().offset, 0xB2);
 
         // 2. DirectMultiplier8 (8BD4 signature at 0x11 / 0x14)
-        let dm_samples: Vec<ScanSample> = [
-            (0u8, 14u8, 13u8),
-            (30, 25, 24),
-            (70, 41, 39),
-            (100, 55, 52),
-        ]
-        .iter()
-        .map(|&(lvl, c, g)| ScanSample::new(lvl, dump_with(&[(0x11, c), (0x14, g)])))
-        .collect();
+        let dm_samples: Vec<ScanSample> =
+            [(0u8, 14u8, 13u8), (30, 25, 24), (70, 41, 39), (100, 55, 52)]
+                .iter()
+                .map(|&(lvl, c, g)| ScanSample::new(lvl, dump_with(&[(0x11, c), (0x14, g)])))
+                .collect();
         let res_dm = EcDiffScanner::scan_samples(&dm_samples, None).unwrap();
         assert_eq!(res_dm.cpu_fan.as_ref().unwrap().offset, 0x11);
         assert_eq!(res_dm.gpu_fan.as_ref().unwrap().offset, 0x14);
-        assert_eq!(res_dm.cpu_fan.as_ref().unwrap().mode, RpmEncoding::DirectMultiplier8);
+        assert_eq!(
+            res_dm.cpu_fan.as_ref().unwrap().mode,
+            RpmEncoding::DirectMultiplier8
+        );
 
         // 3. PeriodEncoded8 (8C77 signature: falling byte at 0xD2)
         let pe_samples: Vec<ScanSample> = [(0u8, 0xB0u8), (30, 0x90), (70, 0x60), (100, 0x30)]
@@ -1667,7 +1672,10 @@ mod tests {
             .collect();
         let res_pe = EcDiffScanner::scan_samples(&pe_samples, None).unwrap();
         assert_eq!(res_pe.cpu_fan.as_ref().unwrap().offset, 0xD2);
-        assert_eq!(res_pe.cpu_fan.as_ref().unwrap().mode, RpmEncoding::PeriodEncoded8);
+        assert_eq!(
+            res_pe.cpu_fan.as_ref().unwrap().mode,
+            RpmEncoding::PeriodEncoded8
+        );
         assert!(res_pe.gpu_fan.is_none());
     }
 
@@ -1701,7 +1709,11 @@ mod tests {
         assert!(res.verification_used);
         // None of the WriteRegisters may appear in `all` or `rejected_by_verification`.
         for c in res.all.iter().chain(res.rejected_by_verification.iter()) {
-            assert!(!is_write_register(c.offset), "Control reg 0x{:02X} leaked!", c.offset);
+            assert!(
+                !is_write_register(c.offset),
+                "Control reg 0x{:02X} leaked!",
+                c.offset
+            );
         }
         // Counter 0x90 rejected; real tach 0xB0 survives as sole CPU candidate.
         assert_eq!(res.cpu_fan.as_ref().unwrap().offset, 0xB0);
@@ -1740,15 +1752,20 @@ mod tests {
             let bios = SweepMockBios::new(board);
             let clock = FakeClock::new();
 
-            let scanner = EcDiffScanner::new(ec.clone(), bios.clone(), clock, &preset)
-                .with_config(SweepConfig {
+            let scanner = EcDiffScanner::new(ec.clone(), bios.clone(), clock, &preset).with_config(
+                SweepConfig {
                     settle_duration: Duration::from_secs(2),
                     ..Default::default()
-                });
+                },
+            );
 
             let outcome = scanner.run_sweep(None, None).unwrap();
             assert!(outcome.max_step_skipped_for_freeze);
-            assert_eq!(outcome.samples.len(), 4, "4-step freeze-safe sweep on {board}");
+            assert_eq!(
+                outcome.samples.len(),
+                4,
+                "4-step freeze-safe sweep on {board}"
+            );
             assert!(
                 outcome.samples.iter().all(|s| s.level_percent < 100),
                 "Freeze board {board} commanded >= 100%"
@@ -1769,7 +1786,10 @@ mod tests {
             );
             // Prior countdown & mode restored
             assert_eq!(ec.read_byte(preset.countdown_reg).unwrap(), 42);
-            assert_eq!(bios.set_mode_calls.lock().unwrap().last(), Some(&FanMode::Default));
+            assert_eq!(
+                bios.set_mode_calls.lock().unwrap().last(),
+                Some(&FanMode::Default)
+            );
             assert_eq!(outcome.scan.cpu_fan.as_ref().unwrap().offset, 0xB0);
             assert_eq!(outcome.scan.gpu_fan.as_ref().unwrap().offset, 0xB2);
         }
@@ -1795,12 +1815,11 @@ mod tests {
         let bios = SweepMockBios::new("8BCD");
         let clock = FakeClock::new();
 
-        let scanner = EcDiffScanner::new(ec, bios.clone(), clock, &preset).with_config(
-            SweepConfig {
+        let scanner =
+            EcDiffScanner::new(ec, bios.clone(), clock, &preset).with_config(SweepConfig {
                 settle_duration: Duration::from_secs(1),
                 ..Default::default()
-            },
-        );
+            });
         let outcome = scanner.run_sweep(None, None).unwrap();
         assert!(outcome.plateau_reached);
         assert_eq!(outcome.plateau_step_percent, Some(70));
@@ -1832,7 +1851,10 @@ mod tests {
                     ..Default::default()
                 });
         assert!(scanner_err.run_sweep(None, None).is_err());
-        assert_eq!(ec_err.read_byte(preset.manual_reg).unwrap(), preset.manual_value_off);
+        assert_eq!(
+            ec_err.read_byte(preset.manual_reg).unwrap(),
+            preset.manual_value_off
+        );
         assert_eq!(ec_err.read_byte(preset.countdown_reg).unwrap(), 77);
         assert_eq!(ec_err.read_byte(preset.fan_rate_write_reg0).unwrap(), 25);
         assert_eq!(ec_err.read_byte(preset.fan_rate_write_reg1).unwrap(), 26);
@@ -1846,8 +1868,12 @@ mod tests {
         let ec_cancel = SweepMockEc::new(init, vec![[0u8; 256]; 5]);
         let bios_cancel = SweepMockBios::new("8BCD");
         let cancel_flag = AtomicBool::new(true);
-        let scanner_cancel =
-            EcDiffScanner::new(ec_cancel.clone(), bios_cancel.clone(), FakeClock::new(), &preset);
+        let scanner_cancel = EcDiffScanner::new(
+            ec_cancel.clone(),
+            bios_cancel.clone(),
+            FakeClock::new(),
+            &preset,
+        );
         let err = scanner_cancel
             .run_sweep(Some(&cancel_flag), None)
             .unwrap_err();
@@ -1910,7 +1936,10 @@ mod tests {
         let scan_collide = EcDiffScanner::scan_samples(&single_gpu_samples, None).unwrap();
         let p_collide = dir.path().join("collide.xml");
         let persist_res = persist_to_autocal(&scan_collide, "8A14", &models, &p_collide).unwrap();
-        assert!(matches!(persist_res, PersistOutcome::RejectedMirrorCollision(_)));
+        assert!(matches!(
+            persist_res,
+            PersistOutcome::RejectedMirrorCollision(_)
+        ));
         assert!(!p_collide.exists());
 
         // Markdown report contains expected sections and hex dump grid
@@ -1959,7 +1988,8 @@ mod tests {
 
         {
             let _guard = FanStateGuard::capture(ec.as_ref(), bios.as_ref(), &preset, true);
-            ec.write_byte(preset.manual_reg, preset.manual_value_on).unwrap();
+            ec.write_byte(preset.manual_reg, preset.manual_value_on)
+                .unwrap();
             ec.write_byte(preset.fan_level_reg0, 40).unwrap();
             ec.write_byte(preset.fan_level_reg1, 40).unwrap();
             ec.writes.lock().unwrap().clear();
@@ -1967,7 +1997,9 @@ mod tests {
 
         let writes = ec.writes.lock().unwrap().clone();
         assert!(
-            !writes.iter().any(|&(r, v)| (r == preset.fan_level_reg0 || r == preset.fan_level_reg1) && v == u8::MAX),
+            !writes.iter().any(|&(r, v)| (r == preset.fan_level_reg0
+                || r == preset.fan_level_reg1)
+                && v == u8::MAX),
             "FanStateGuard::drop under fan_level_use_ec=true must never write 0xFF to EC SRP1/SRP2: {:?}",
             writes
         );

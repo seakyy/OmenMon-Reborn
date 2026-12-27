@@ -3,39 +3,36 @@ use crate::error::{OmenError, Result};
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use windows::core::{s, w, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, FreeLibrary, GetLastError, SetLastError, ERROR_NOT_ALL_ASSIGNED, HANDLE, HMODULE,
-    LPARAM, LUID, WIN32_ERROR, WPARAM,
+    CloseHandle, ERROR_NOT_ALL_ASSIGNED, FreeLibrary, GetLastError, HANDLE, HMODULE, LPARAM, LUID,
+    SetLastError, WIN32_ERROR, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    ChangeDisplaySettingsExW, EnumDisplaySettingsW, CDS_TEST, CDS_UPDATEREGISTRY, DEVMODEW,
-    DISP_CHANGE, DISP_CHANGE_BADDUALVIEW, DISP_CHANGE_BADFLAGS, DISP_CHANGE_BADMODE,
-    DISP_CHANGE_BADPARAM, DISP_CHANGE_FAILED, DISP_CHANGE_NOTUPDATED, DISP_CHANGE_RESTART,
-    DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY, ENUM_CURRENT_SETTINGS,
-    ENUM_DISPLAY_SETTINGS_MODE,
+    CDS_TEST, CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW, DEVMODEW, DISP_CHANGE,
+    DISP_CHANGE_BADDUALVIEW, DISP_CHANGE_BADFLAGS, DISP_CHANGE_BADMODE, DISP_CHANGE_BADPARAM,
+    DISP_CHANGE_FAILED, DISP_CHANGE_NOTUPDATED, DISP_CHANGE_RESTART, DISP_CHANGE_SUCCESSFUL,
+    DM_DISPLAYFREQUENCY, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_MODE, EnumDisplaySettingsW,
 };
 use windows::Win32::Security::{
-    AdjustTokenPrivileges, GetTokenInformation, LookupPrivilegeValueW, TokenElevation,
-    LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION,
-    TOKEN_PRIVILEGES, TOKEN_QUERY,
+    AdjustTokenPrivileges, GetTokenInformation, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
+    SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    TokenElevation,
 };
 use windows::Win32::System::LibraryLoader::{
-    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
-use windows::Win32::System::Power::{
-    SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
-};
+use windows::Win32::System::Power::{ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
 use windows::Win32::System::Shutdown::{
-    ExitWindowsEx, EWX_FORCEIFHUNG, EWX_REBOOT, SHTDN_REASON_FLAG_PLANNED,
+    EWX_FORCEIFHUNG, EWX_REBOOT, ExitWindowsEx, SHTDN_REASON_FLAG_PLANNED,
     SHTDN_REASON_MAJOR_HARDWARE, SHTDN_REASON_MINOR_RECONFIG,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetDesktopWindow, GetForegroundWindow, SendMessageTimeoutW, SC_MONITORPOWER, SMTO_ABORTIFHUNG,
+    GetDesktopWindow, GetForegroundWindow, SC_MONITORPOWER, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
     WM_SYSCOMMAND,
 };
+use windows::core::{PCWSTR, s, w};
 
 const MONITOR_POWER_OFF: isize = 2;
 
@@ -259,9 +256,8 @@ impl DisplayController for Win32DisplayController {
         dm.dmDisplayFrequency = hz;
         dm.dmFields |= DM_DISPLAYFREQUENCY;
 
-        let test_res = unsafe {
-            ChangeDisplaySettingsExW(PCWSTR::null(), Some(&dm), None, CDS_TEST, None)
-        };
+        let test_res =
+            unsafe { ChangeDisplaySettingsExW(PCWSTR::null(), Some(&dm), None, CDS_TEST, None) };
         if test_res != DISP_CHANGE_SUCCESSFUL {
             return Err(OmenError::Platform(format!(
                 "Display mode test for {} Hz rejected: {}",
@@ -444,19 +440,18 @@ type WcsSetCalibrationManagementStateFn = unsafe extern "system" fn(i32) -> i32;
 /// matching C# `External/ColorMgmt.cs` + `Library/Os.cs::ReloadColorSettings`.
 pub fn reload_color_settings() -> Result<()> {
     unsafe {
-        let module = LoadLibraryExW(w!("mscms.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
-            .map_err(|e| {
+        let module =
+            LoadLibraryExW(w!("mscms.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).map_err(|e| {
                 OmenError::Platform(format!("Failed to load mscms.dll for color reload: {}", e))
             })?;
         let _lib_guard = LibraryGuard(module);
 
-        let sym = GetProcAddress(module, s!("WcsSetCalibrationManagementState")).ok_or_else(
-            || {
+        let sym =
+            GetProcAddress(module, s!("WcsSetCalibrationManagementState")).ok_or_else(|| {
                 OmenError::Platform(
                     "WcsSetCalibrationManagementState export not found in mscms.dll".into(),
                 )
-            },
-        )?;
+            })?;
         let wcs_set: WcsSetCalibrationManagementStateFn = std::mem::transmute(sym);
 
         // Toggle calibration management off then back on to force Windows to reapply active ICC profile.
@@ -481,14 +476,16 @@ fn enable_token_privilege(privilege_name: PCWSTR) -> Result<()> {
             &mut token,
         )
         .map_err(|e| {
-            OmenError::Platform(format!("OpenProcessToken failed for privilege adjustment: {}", e))
+            OmenError::Platform(format!(
+                "OpenProcessToken failed for privilege adjustment: {}",
+                e
+            ))
         })?;
         let _token_guard = HandleGuard(token);
 
         let mut luid = LUID::default();
-        LookupPrivilegeValueW(PCWSTR::null(), privilege_name, &mut luid).map_err(|e| {
-            OmenError::Platform(format!("LookupPrivilegeValueW failed: {}", e))
-        })?;
+        LookupPrivilegeValueW(PCWSTR::null(), privilege_name, &mut luid)
+            .map_err(|e| OmenError::Platform(format!("LookupPrivilegeValueW failed: {}", e)))?;
 
         let tp = TOKEN_PRIVILEGES {
             PrivilegeCount: 1,
@@ -499,9 +496,8 @@ fn enable_token_privilege(privilege_name: PCWSTR) -> Result<()> {
         };
 
         SetLastError(WIN32_ERROR(0));
-        AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None).map_err(|e| {
-            OmenError::Platform(format!("AdjustTokenPrivileges failed: {}", e))
-        })?;
+        AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None)
+            .map_err(|e| OmenError::Platform(format!("AdjustTokenPrivileges failed: {}", e)))?;
 
         if GetLastError() == ERROR_NOT_ALL_ASSIGNED {
             return Err(OmenError::Platform(
@@ -521,9 +517,7 @@ pub fn restart_system() -> Result<()> {
     unsafe {
         ExitWindowsEx(
             EWX_REBOOT | EWX_FORCEIFHUNG,
-            SHTDN_REASON_MAJOR_HARDWARE
-                | SHTDN_REASON_MINOR_RECONFIG
-                | SHTDN_REASON_FLAG_PLANNED,
+            SHTDN_REASON_MAJOR_HARDWARE | SHTDN_REASON_MINOR_RECONFIG | SHTDN_REASON_FLAG_PLANNED,
         )
         .map_err(|e| OmenError::Platform(format!("ExitWindowsEx(EWX_REBOOT) failed: {}", e)))?;
     }

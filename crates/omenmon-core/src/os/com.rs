@@ -7,17 +7,17 @@
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
 use std::sync::Once;
-use windows::core::{IUnknown, Interface, HRESULT};
 use windows::Win32::Foundation::{
-    SysAllocStringLen, E_POINTER, RPC_E_CHANGED_MODE, RPC_E_TOO_LATE, S_FALSE, S_OK,
+    E_POINTER, RPC_E_CHANGED_MODE, RPC_E_TOO_LATE, S_FALSE, S_OK, SysAllocStringLen,
 };
 use windows::Win32::System::Com::{
-    CoInitializeEx, CoInitializeSecurity, CoSetProxyBlanket, CoUninitialize, COINIT_MULTITHREADED,
-    EOAC_NONE, EOLE_AUTHENTICATION_CAPABILITIES, RPC_C_AUTHN_LEVEL_CALL,
-    RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_IMP_LEVEL_IMPERSONATE,
+    COINIT_MULTITHREADED, CoInitializeEx, CoInitializeSecurity, CoSetProxyBlanket, CoUninitialize,
+    EOAC_NONE, EOLE_AUTHENTICATION_CAPABILITIES, RPC_C_AUTHN_LEVEL_CALL, RPC_C_AUTHN_LEVEL_DEFAULT,
+    RPC_C_IMP_LEVEL_IMPERSONATE,
 };
 use windows::Win32::System::Rpc::{RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE};
-use windows::Win32::System::Variant::{VariantInit, VARIANT, VT_BSTR};
+use windows::Win32::System::Variant::{VARIANT, VT_BSTR, VariantInit};
+use windows::core::{HRESULT, IUnknown, Interface};
 
 static COM_SECURITY_INIT: Once = Once::new();
 
@@ -187,7 +187,10 @@ mod tests {
                 let raw = &*text_var.Anonymous.Anonymous;
                 assert_eq!(raw.vt, VT_BSTR);
                 let raw_ptr: *const u16 = std::mem::transmute_copy(&raw.Anonymous.bstrVal);
-                assert!(!raw_ptr.is_null(), "non-empty BSTR pointer must be non-null");
+                assert!(
+                    !raw_ptr.is_null(),
+                    "non-empty BSTR pointer must be non-null"
+                );
                 assert_eq!(SysStringLen(&raw.Anonymous.bstrVal), 7);
                 assert_eq!(raw.Anonymous.bstrVal.to_string(), "test123");
             }

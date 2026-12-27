@@ -1,8 +1,8 @@
-use crate::state::{format_color_table_hex, parse_color_preset, MonitorSnapshot};
+use crate::state::{MonitorSnapshot, format_color_table_hex, parse_color_preset};
 use crate::tray_icon_gen::{build_tray_icon, celsius_to_fahrenheit};
 use muda::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use omenmon_core::config::AppConfig;
-use omenmon_core::hw::battery_care::{BatteryCareLimit, ADAPTIVE_BATTERY_EXTENDER_SETTING_NAME};
+use omenmon_core::hw::battery_care::{ADAPTIVE_BATTERY_EXTENDER_SETTING_NAME, BatteryCareLimit};
 use omenmon_core::hw::traits::TaskKind;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -179,7 +179,10 @@ impl SystemTray {
         let chk_gpu_pwr_med = CheckMenuItem::new("Power: Balanced", true, false, None);
         let chk_gpu_pwr_min = CheckMenuItem::new("Power: Eco", true, false, None);
         let item_refresh_high = MenuItem::new(
-            format!("Refresh Rate: High ({} Hz)", config.preset_refresh_rate_high),
+            format!(
+                "Refresh Rate: High ({} Hz)",
+                config.preset_refresh_rate_high
+            ),
             true,
             None,
         );
@@ -271,12 +274,8 @@ impl SystemTray {
         )?;
 
         // --- Settings & Task Scheduler submenu ---
-        let chk_set_dyn_icon = CheckMenuItem::new(
-            "Tray Temperature Icon",
-            true,
-            config.gui_dynamic_icon,
-            None,
-        );
+        let chk_set_dyn_icon =
+            CheckMenuItem::new("Tray Temperature Icon", true, config.gui_dynamic_icon, None);
         let chk_set_dyn_bg = CheckMenuItem::new(
             "Solid Badge Background",
             config.gui_dynamic_icon,
@@ -309,8 +308,12 @@ impl SystemTray {
             config.battery_glitch_guard,
             None,
         );
-        let chk_set_flicker_guard =
-            CheckMenuItem::new("Power Adapter Debounce", true, config.ac_flicker_guard, None);
+        let chk_set_flicker_guard = CheckMenuItem::new(
+            "Power Adapter Debounce",
+            true,
+            config.ac_flicker_guard,
+            None,
+        );
 
         let chk_task_gui = CheckMenuItem::new("Start at Sign-In (Gui)", true, false, None);
         let chk_task_key = CheckMenuItem::new("OMEN Key Listener (Key)", true, false, None);
@@ -642,7 +645,8 @@ impl SystemTray {
             .set_checked(snap.config.gui_dynamic_icon);
         self.chk_set_dyn_bg
             .set_checked(snap.config.gui_dynamic_icon_has_background);
-        self.chk_set_dyn_bg.set_enabled(snap.config.gui_dynamic_icon);
+        self.chk_set_dyn_bg
+            .set_enabled(snap.config.gui_dynamic_icon);
         self.chk_set_fahrenheit
             .set_checked(snap.config.temperature_use_fahrenheit);
         self.chk_set_stay_on_top
@@ -890,7 +894,11 @@ mod tests {
                     ..Default::default()
                 };
                 let tip = format_tray_tooltip(&snap);
-                assert!(tip.len() <= 120, "tooltip exceeded 120 bytes: {}", tip.len());
+                assert!(
+                    tip.len() <= 120,
+                    "tooltip exceeded 120 bytes: {}",
+                    tip.len()
+                );
                 assert!(tip.ends_with("..."));
             }
         }

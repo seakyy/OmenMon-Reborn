@@ -23,7 +23,9 @@ mod tests {
     fn test_wmi_baseboard() {
         println!("Testing WmiInfo...");
         let wmi = hw::wmi_info::WmiInfo::connect().expect("WmiInfo::connect() failed");
-        let bb = wmi.get_baseboard().expect("WmiInfo::get_baseboard() failed");
+        let bb = wmi
+            .get_baseboard()
+            .expect("WmiInfo::get_baseboard() failed");
         println!(
             "Baseboard: Product={}, Manufacturer={}",
             bb.product, bb.manufacturer

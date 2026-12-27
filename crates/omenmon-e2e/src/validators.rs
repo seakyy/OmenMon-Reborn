@@ -126,7 +126,10 @@ fn tokenize_xml(xml: &str) -> Result<Vec<XmlToken>> {
                 });
             }
         } else {
-            let next_lt = trimmed[i..].find('<').map(|p| i + p).unwrap_or(trimmed.len());
+            let next_lt = trimmed[i..]
+                .find('<')
+                .map(|p| i + p)
+                .unwrap_or(trimmed.len());
             let txt = trimmed[i..next_lt].trim();
             if !txt.is_empty() {
                 tokens.push(XmlToken::Text(txt.to_string()));
@@ -235,13 +238,14 @@ pub fn validate_omenmon_xml(xml: &str) -> Result<OmenMonXmlSummary> {
                 if name == "Sensor" && stack.iter().any(|s| s == "Temperature") {
                     let sname = attrs.get("Name").cloned().unwrap_or_default();
                     let source = attrs.get("Source").cloned().unwrap_or_default();
-                    let use_flag = attrs.get("Use").and_then(|v| {
-                        match v.to_ascii_lowercase().as_str() {
-                            "true" => Some(true),
-                            "false" => Some(false),
-                            _ => None,
-                        }
-                    });
+                    let use_flag =
+                        attrs
+                            .get("Use")
+                            .and_then(|v| match v.to_ascii_lowercase().as_str() {
+                                "true" => Some(true),
+                                "false" => Some(false),
+                                _ => None,
+                            });
                     summary.sensors.push(XmlSensorEntry {
                         name: sname,
                         source,
@@ -345,13 +349,15 @@ pub fn validate_omenmon_xml(xml: &str) -> Result<OmenMonXmlSummary> {
                         let fm_str = current_program_mode_str
                             .take()
                             .ok_or_else(|| format!("Program '{}' missing <FanMode>", p.name))?;
-                        p.fan_mode = FanMode::parse_str(&fm_str)
-                            .ok_or_else(|| format!("Invalid FanMode '{}' in '{}'", fm_str, p.name))?;
+                        p.fan_mode = FanMode::parse_str(&fm_str).ok_or_else(|| {
+                            format!("Invalid FanMode '{}' in '{}'", fm_str, p.name)
+                        })?;
                         let gp_str = current_program_gpu_str
                             .take()
                             .ok_or_else(|| format!("Program '{}' missing <GpuPower>", p.name))?;
-                        p.gpu_power = GpuPowerLevel::parse_str(&gp_str)
-                            .ok_or_else(|| format!("Invalid GpuPower '{}' in '{}'", gp_str, p.name))?;
+                        p.gpu_power = GpuPowerLevel::parse_str(&gp_str).ok_or_else(|| {
+                            format!("Invalid GpuPower '{}' in '{}'", gp_str, p.name)
+                        })?;
                         summary.fan_programs.push(p);
                     } else if tag == "FanMode" {
                         current_program_mode_str = Some(text);
@@ -414,9 +420,11 @@ pub struct AutoCalXmlSummary {
 
 fn parse_ec_offset(raw: &str) -> Result<u8> {
     let trimmed = raw.trim();
-    if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
-        u8::from_str_radix(hex, 16)
-            .map_err(|e| format!("Invalid hex EC offset '{}': {}", raw, e))
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u8::from_str_radix(hex, 16).map_err(|e| format!("Invalid hex EC offset '{}': {}", raw, e))
     } else {
         trimmed
             .parse::<u8>()
@@ -520,7 +528,10 @@ pub fn validate_fan_profile_xml(xml: &str) -> Result<Vec<XmlFanProgramEntry>> {
                         p.gpu_power = GpuPowerLevel::parse_str(&gp)
                             .ok_or_else(|| format!("Invalid GpuPower '{}'", gp))?;
                         if p.levels.is_empty() {
-                            return Err(format!("<Program> '{}' must have at least one <Level>", p.name));
+                            return Err(format!(
+                                "<Program> '{}' must have at least one <Level>",
+                                p.name
+                            ));
                         }
                         programs.push(p);
                     } else if tag == "FanMode" {

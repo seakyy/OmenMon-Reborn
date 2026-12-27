@@ -2,17 +2,17 @@ use crate::error::{OmenError, Result};
 use crate::os::display::is_process_elevated;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use windows::core::{BOOL, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows::Win32::Security::{
-    GetTokenInformation, IsValidSecurityDescriptor, TokenAppContainerSid, TokenUser,
-    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_APPCONTAINER_INFORMATION, TOKEN_QUERY,
-    TOKEN_USER,
+    GetTokenInformation, IsValidSecurityDescriptor, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_ATTRIBUTES, TOKEN_APPCONTAINER_INFORMATION, TOKEN_QUERY, TOKEN_USER,
+    TokenAppContainerSid, TokenUser,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::core::{BOOL, PCWSTR, PWSTR};
 
 /// SDDL for `Global\Access_EC` mutex: Administrators & SYSTEM full control,
 /// Everyone (`WD`) `MUTEX_ALL_ACCESS` (`0x001F0001`) for cross-process EC lock parity
@@ -225,7 +225,7 @@ fn current_token_appcontainer_sid_string() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::Security::{GetSecurityDescriptorDacl, ACL};
+    use windows::Win32::Security::{ACL, GetSecurityDescriptorDacl};
 
     #[test]
     fn test_sddl_constants_produce_valid_descriptors_with_present_dacl() {

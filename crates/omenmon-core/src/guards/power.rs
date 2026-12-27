@@ -1,8 +1,10 @@
 use crate::config::AppConfig;
 use crate::guards::is_full_power_confirmed;
-use crate::hw::traits::{BiosClient, Clock, PowerStatusSource, SystemClock, Win32PowerStatusSource};
-use std::sync::atomic::{AtomicBool, Ordering};
+use crate::hw::traits::{
+    BiosClient, Clock, PowerStatusSource, SystemClock, Win32PowerStatusSource,
+};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tracing::info;
 
@@ -39,7 +41,9 @@ impl AcFlickerConfig {
             confirm_interval: Duration::from_millis(
                 cfg.ac_flicker_confirm_interval_ms.clamp(10, 2000) as u64,
             ),
-            max_deferral: Duration::from_millis(cfg.ac_flicker_max_deferral_ms.clamp(1, 60_000) as u64),
+            max_deferral: Duration::from_millis(
+                cfg.ac_flicker_max_deferral_ms.clamp(1, 60_000) as u64
+            ),
             passive_poll: cfg.ac_flicker_passive_poll,
         }
     }
@@ -325,9 +329,9 @@ impl AcFlickerGuard {
 
     fn process_pending_change(&mut self, now: Instant) -> Option<bool> {
         // Safety ceiling: prevent a pathological flapper from re-deferring forever.
-        let cascade_expired = self
-            .pending_change_origin_at
-            .is_some_and(|origin| now.saturating_duration_since(origin) >= self.config.max_deferral);
+        let cascade_expired = self.pending_change_origin_at.is_some_and(|origin| {
+            now.saturating_duration_since(origin) >= self.config.max_deferral
+        });
 
         if cascade_expired {
             info!(

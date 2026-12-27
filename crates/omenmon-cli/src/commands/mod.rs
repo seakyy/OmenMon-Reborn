@@ -21,13 +21,15 @@ use omenmon_core::hw::battery_care::{BatteryCareClient, WmiBatteryCareClient};
 use omenmon_core::hw::bios::BiosSession;
 use omenmon_core::hw::ec::{EcTimingConfig, EmbeddedController};
 use omenmon_core::hw::platform::Platform;
-use omenmon_core::hw::traits::{BiosClient, Clock, EcIo, SystemClock, TaskSchedulerBackend, WmiSysInfo};
+use omenmon_core::hw::traits::{
+    BiosClient, Clock, EcIo, SystemClock, TaskSchedulerBackend, WmiSysInfo,
+};
 use omenmon_core::hw::wmi_info::WmiInfo;
 use omenmon_core::os::task_scheduler::Win32TaskScheduler;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 enum LazySlot<T> {
     Resolved(Option<T>),
@@ -418,7 +420,7 @@ pub mod mocks {
     use super::*;
     use omenmon_core::error::{BiosResult, EcResult, Result as CoreResult};
     use omenmon_core::hw::battery_care::{
-        BatteryCareLimit, BiosBatterySetting, BATTERY_CARE_SETTING_NAME,
+        BATTERY_CARE_SETTING_NAME, BatteryCareLimit, BiosBatterySetting,
     };
     use omenmon_core::hw::bios_types::*;
     use omenmon_core::hw::ec_trace::EcTraceEntry;

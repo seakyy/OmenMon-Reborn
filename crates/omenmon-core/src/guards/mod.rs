@@ -7,8 +7,8 @@ use crate::hw::traits::{BiosClient, PowerStatus};
 
 pub use battery::{BatteryGlitchConfig, BatteryGlitchEvent, BatteryGlitchGuard};
 pub use policy::{
-    AcTransition, DisplayOffKeepAwakeGuard, PowerPolicy, PowerPolicyDecision, ThermalPanicAction,
-    ThermalPanicGuard, DEFAULT_RESUME_GRACE,
+    AcTransition, DEFAULT_RESUME_GRACE, DisplayOffKeepAwakeGuard, PowerPolicy, PowerPolicyDecision,
+    ThermalPanicAction, ThermalPanicGuard,
 };
 pub use power::{AcFlickerConfig, AcFlickerGuard};
 
@@ -37,7 +37,7 @@ pub struct Win32ExecutionStateBackend;
 impl ExecutionStateBackend for Win32ExecutionStateBackend {
     fn set_thread_execution_state(&self, flags: u32) -> bool {
         use windows::Win32::Foundation::{GetLastError, SetLastError, WIN32_ERROR};
-        use windows::Win32::System::Power::{SetThreadExecutionState, EXECUTION_STATE};
+        use windows::Win32::System::Power::{EXECUTION_STATE, SetThreadExecutionState};
 
         // Failure detection follows the Win32 contract (matching C# PowerGuard.AssertGuard):
         // SetThreadExecutionState returns the previous ExecutionState on success and 0 on

@@ -1,5 +1,5 @@
-use omenmon_core::config::models::load_builtin_models;
 use omenmon_core::config::AppConfig;
+use omenmon_core::config::models::load_builtin_models;
 use omenmon_core::error::EcError;
 use omenmon_core::guards::battery::BatteryGlitchGuard;
 use omenmon_core::guards::power::AcFlickerGuard;
@@ -9,20 +9,18 @@ use omenmon_core::hw::bios_types::{
     AnimTable, ColorTable, FanMode, FanTable, GpuPowerData, GpuPowerLevel, Throttling,
 };
 use omenmon_core::hw::ec::EmbeddedController;
-use omenmon_core::hw::ec_trace::{EcTraceOp, EC_TRACE_CAPACITY};
+use omenmon_core::hw::ec_trace::{EC_TRACE_CAPACITY, EcTraceOp};
 use omenmon_core::hw::platform::Platform;
-use omenmon_core::hw::preset::{RpmEncoding, MAX_FAN_FREEZE_BOARDS};
+use omenmon_core::hw::preset::{MAX_FAN_FREEZE_BOARDS, RpmEncoding};
 use omenmon_core::hw::traits::Clock;
 use omenmon_core::ipc::pipe::FanDataPipeServer;
-use omenmon_e2e::fixtures::{
-    ec_dump_seeded, read_shipped_omenmon_xml, repo_root, TempWorkspace,
-};
+use omenmon_e2e::fixtures::{TempWorkspace, ec_dump_seeded, read_shipped_omenmon_xml, repo_root};
 use omenmon_e2e::mocks::{
     MockBiosClient, MockBiosTransport, MockClock, MockEcIo, MockEcLockBackend, MockEcPortIo,
 };
 use omenmon_e2e::pipe::{
-    send_gui_ipc_message, unique_fan_data_pipe_name, unique_gui_ipc_pipe_name,
-    wait_for_fandata_clients, FanDataFrame, FanDataTestClient,
+    FanDataFrame, FanDataTestClient, send_gui_ipc_message, unique_fan_data_pipe_name,
+    unique_gui_ipc_pipe_name, wait_for_fandata_clients,
 };
 use omenmon_e2e::process::ProcessRunner;
 use omenmon_e2e::safety::{
@@ -67,7 +65,11 @@ fn t4_002_all_23_has_max_fan_freeze_ceiling_guard() {
     let cfg = AppConfig::default();
     for board in MAX_FAN_FREEZE_BOARDS {
         let plat = Platform::from_config_and_interfaces(board, &cfg, None, None, None);
-        assert!(plat.has_max_fan_freeze(), "Platform::has_max_fan_freeze({})", board);
+        assert!(
+            plat.has_max_fan_freeze(),
+            "Platform::has_max_fan_freeze({})",
+            board
+        );
         assert_eq!(plat.preset.effective_max_fan_level_safe(55), 54);
     }
 }
@@ -84,7 +86,8 @@ fn t4_003_8e41_12_op_freeze_guard_matrix() {
         );
 
         assert_eq!(bios.get_gpu_power().unwrap(), GpuPowerData::default());
-        bios.set_gpu_power(&GpuPowerData::from_level(GpuPowerLevel::Maximum)).unwrap();
+        bios.set_gpu_power(&GpuPowerData::from_level(GpuPowerLevel::Maximum))
+            .unwrap();
         assert_eq!(bios.get_fan_table().unwrap(), FanTable::default());
         bios.set_fan_table(&FanTable::default()).unwrap();
         assert_eq!(bios.get_throttling().unwrap(), Throttling::Unknown);
@@ -120,7 +123,11 @@ fn t4_004_tnt_default_exclusion_under_99c_stress() {
     assert_eq!(plat.get_max_temperature(), 40);
 
     // Explicit opt-in by user enables TNT2
-    if let Some(tnt2) = cfg.temperature_sensors.iter_mut().find(|s| s.name == "TNT2") {
+    if let Some(tnt2) = cfg
+        .temperature_sensors
+        .iter_mut()
+        .find(|s| s.name == "TNT2")
+    {
         tnt2.use_flag = true;
     }
     let mut plat_opt_in = Platform::from_config_and_interfaces("8BCD", &cfg, None, Some(ec), None);
@@ -131,7 +138,11 @@ fn t4_004_tnt_default_exclusion_under_99c_stress() {
 #[test]
 fn t4_005_workspace_zero_outbound_network_telemetry_audit() {
     let hits = scan_workspace_zero_network_telemetry(&repo_root()).expect("Scan workspace");
-    assert!(hits.is_empty(), "Forbidden network telemetry hits: {:?}", hits);
+    assert!(
+        hits.is_empty(),
+        "Forbidden network telemetry hits: {:?}",
+        hits
+    );
 }
 
 /// E2E-T4-006 [FA-01, FA-15]: Guard Ledger parity (69 XML models, 60 unique KnownBoards, 23 freeze boards, AppConfig round-trip).
@@ -211,7 +222,11 @@ fn t4_007_concurrent_8_thread_ec_stress_and_trace_integrity() {
         h.join().expect("EC worker thread panicked");
     }
 
-    assert_eq!(lock.max_concurrent_locks(), 1, "EcLockBackend must strictly serialize threads");
+    assert_eq!(
+        lock.max_concurrent_locks(),
+        1,
+        "EcLockBackend must strictly serialize threads"
+    );
     let snap = ec.trace_snapshot();
     assert!(snap.len() <= EC_TRACE_CAPACITY);
 
@@ -227,7 +242,10 @@ fn t4_007_concurrent_8_thread_ec_stress_and_trace_integrity() {
     );
     for pair in writes.as_chunks::<2>().0 {
         assert_eq!(pair[0].0, 0x40, "write_word must write low reg 0x40 first");
-        assert_eq!(pair[1].0, 0x41, "write_word must write high reg 0x41 atomically next");
+        assert_eq!(
+            pair[1].0, 0x41,
+            "write_word must write high reg 0x41 atomically next"
+        );
     }
 }
 
@@ -236,14 +254,7 @@ fn t4_007_concurrent_8_thread_ec_stress_and_trace_integrity() {
 fn t4_008_torn_read_fault_injection_stress() {
     for i in 0..50u8 {
         // Inject 3 mismatching consecutive word reads (low/high change across retries)
-        let seq = vec![
-            0xFF,
-            0x04,
-            0x00,
-            0x05,
-            i.wrapping_add(1),
-            0x06,
-        ];
+        let seq = vec![0xFF, 0x04, 0x00, 0x05, i.wrapping_add(1), 0x06];
         let ec = EmbeddedController::with_backends(
             Box::new(MockEcPortIo::with_read_sequence(seq)),
             Box::new(MockEcLockBackend::new()),
@@ -254,7 +265,8 @@ fn t4_008_torn_read_fault_injection_stress() {
 
     // Verify stable reading immediately after retries succeeds accurately
     let stable = MockEcPortIo::with_read_sequence(vec![0xFF, 0x04, 0x40, 0x0A, 0x40, 0x0A]);
-    let ec_ok = EmbeddedController::with_backends(Box::new(stable), Box::new(MockEcLockBackend::new()));
+    let ec_ok =
+        EmbeddedController::with_backends(Box::new(stable), Box::new(MockEcLockBackend::new()));
     assert_eq!(ec_ok.read_word(0xB0).unwrap(), 0x0A40);
 }
 
@@ -293,7 +305,10 @@ fn t4_009_6_thread_bios_lock_mutual_exclusion_stress() {
     for h in handles {
         h.join().expect("BIOS thread panicked");
     }
-    assert!(!transport.overlap_detected(), "BIOS_LOCK failed to serialize concurrent BiosSession calls");
+    assert!(
+        !transport.overlap_detected(),
+        "BIOS_LOCK failed to serialize concurrent BiosSession calls"
+    );
     assert!(transport.call_count() >= 60);
 }
 
@@ -393,7 +408,9 @@ fn t4_012_20x_config_and_autocal_persistence_cycles() {
         let mut store = AutoCalStore::new();
         store.cpu = Some(FanOverride::new(0xB0, RpmEncoding::LittleEndian16, 0));
         store.gpu = Some(FanOverride::new(0xB2, RpmEncoding::LittleEndian16, 0));
-        store.save_to_path(&ac_path, "8BCD").expect("Save AutoCal cycle");
+        store
+            .save_to_path(&ac_path, "8BCD")
+            .expect("Save AutoCal cycle");
 
         let mut loaded_ac = AutoCalStore::new();
         assert!(loaded_ac.load_from_path(&ac_path, "8BCD", &models).unwrap());
@@ -417,7 +434,11 @@ fn t4_013_deterministic_1000_tick_power_guard_simulation() {
         let now = clock.now();
 
         // Short 1-second flicker every 200 ticks must never flip AcFlickerGuard
-        let live_ac = if tick % 200 < 4 { !initial_ac } else { initial_ac };
+        let live_ac = if tick % 200 < 4 {
+            !initial_ac
+        } else {
+            initial_ac
+        };
         if ac_guard.update_state(live_ac, now).is_some() {
             confirmed_transitions += 1;
         }
@@ -429,8 +450,14 @@ fn t4_013_deterministic_1000_tick_power_guard_simulation() {
         }
     }
 
-    assert_eq!(confirmed_transitions, 0, "Sub-10s AC flickers must all be suppressed");
-    assert_eq!(glitch_hits, 1, "Single 90%->40% glitch must trigger exactly once");
+    assert_eq!(
+        confirmed_transitions, 0,
+        "Sub-10s AC flickers must all be suppressed"
+    );
+    assert_eq!(
+        glitch_hits, 1,
+        "Single 90%->40% glitch must trigger exactly once"
+    );
     drop(batt_guard);
 }
 
@@ -512,7 +539,11 @@ fn t4_015_cli_subprocess_isolation_and_safety_allowlist_audit() {
         ["diag"].as_slice(),
     ] {
         let out = runner.run(safe).expect("Run safe CLI command");
-        assert_eq!(out.exit_code, 0, "Safe CLI {:?} failed: {}", safe, out.stderr);
+        assert_eq!(
+            out.exit_code, 0,
+            "Safe CLI {:?} failed: {}",
+            safe, out.stderr
+        );
     }
     let invalid = runner.run(&["--bogus-flag"]).expect("Run invalid flag");
     assert_ne!(invalid.exit_code, 0);

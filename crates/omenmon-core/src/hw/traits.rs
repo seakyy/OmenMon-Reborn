@@ -44,7 +44,13 @@ pub trait EcIo: Send + Sync {
 
 pub trait BiosClient: Send + Sync {
     fn board_id(&self) -> &str;
-    fn send_raw(&self, cmd: u32, cmd_type: u32, input: &[u8], out_size: usize) -> BiosResult<Vec<u8>>;
+    fn send_raw(
+        &self,
+        cmd: u32,
+        cmd_type: u32,
+        input: &[u8],
+        out_size: usize,
+    ) -> BiosResult<Vec<u8>>;
     fn last_warning(&self) -> Option<String> {
         None
     }

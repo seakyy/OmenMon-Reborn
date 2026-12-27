@@ -6,19 +6,19 @@ use crate::os::com::{ensure_thread_com_mta, set_wmi_proxy_blanket};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use windows::core::{Interface, BSTR};
-use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Ole::{
     SafeArrayAccessData, SafeArrayCreateVector, SafeArrayDestroy, SafeArrayUnaccessData,
 };
 use windows::Win32::System::Variant::{
-    VariantClear, VariantInit, VARENUM, VARIANT, VT_ARRAY, VT_BSTR, VT_BYREF, VT_I4, VT_UI1,
-    VT_UI4, VT_UNKNOWN,
+    VARENUM, VARIANT, VT_ARRAY, VT_BSTR, VT_BYREF, VT_I4, VT_UI1, VT_UI4, VT_UNKNOWN, VariantClear,
+    VariantInit,
 };
 use windows::Win32::System::Wmi::{
-    IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator, WBEM_FLAG_FORWARD_ONLY,
-    WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_GENERIC_FLAG_TYPE, WBEM_INFINITE,
+    IWbemClassObject, IWbemLocator, IWbemServices, WBEM_FLAG_FORWARD_ONLY,
+    WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_GENERIC_FLAG_TYPE, WBEM_INFINITE, WbemLocator,
 };
+use windows::core::{BSTR, Interface};
 
 const FALLBACK_HPQBINTM_PATH: &str = r#"hpqBIntM.InstanceName="ACPI\\PNP0C14\\0_0""#;
 
@@ -93,10 +93,12 @@ impl WmiBiosState {
         out_data_size: usize,
     ) -> BiosResult<(BSTR, IWbemClassObject, IWbemClassObject)> {
         if self.hpqbintm_class.is_none() {
-            self.hpqbintm_class = Some(unsafe { get_wmi_class_object(&self.services, "hpqBIntM") }?);
+            self.hpqbintm_class =
+                Some(unsafe { get_wmi_class_object(&self.services, "hpqBIntM") }?);
         }
         if self.data_in_class.is_none() {
-            self.data_in_class = Some(unsafe { get_wmi_class_object(&self.services, "hpqBDataIn") }?);
+            self.data_in_class =
+                Some(unsafe { get_wmi_class_object(&self.services, "hpqBDataIn") }?);
         }
         if !self.method_defs.contains_key(&out_data_size) {
             let cls = self
@@ -107,10 +109,10 @@ impl WmiBiosState {
             self.method_defs.insert(out_data_size, entry);
         }
 
-        let (method_name, in_param_def) = self
-            .method_defs
-            .get(&out_data_size)
-            .ok_or_else(|| BiosError::WmiNotFound(format!("hpqBIOSInt{}:InParamDef", out_data_size)))?;
+        let (method_name, in_param_def) =
+            self.method_defs.get(&out_data_size).ok_or_else(|| {
+                BiosError::WmiNotFound(format!("hpqBIOSInt{}:InParamDef", out_data_size))
+            })?;
         let data_in_class = self
             .data_in_class
             .as_ref()
@@ -264,7 +266,13 @@ impl WmiBiosTransport {
             // Read return code
             let mut ret_code_var = VariantGuard::init();
             out_instance
-                .Get(&self.prop_rw_return_code, 0, ret_code_var.as_mut(), None, None)
+                .Get(
+                    &self.prop_rw_return_code,
+                    0,
+                    ret_code_var.as_mut(),
+                    None,
+                    None,
+                )
                 .map_err(BiosError::WmiQuery)?;
             let code = get_i32_from_variant(ret_code_var.as_ref());
 
@@ -1438,7 +1446,9 @@ mod tests {
         let session = BiosSession::with_transport(Box::new(transport), "8BA2", MockClock::new());
 
         session.set_max_fan(true).unwrap();
-        let w1 = session.last_warning().expect("expected max fan readback warning");
+        let w1 = session
+            .last_warning()
+            .expect("expected max fan readback warning");
         assert!(w1.contains("SetMaxFan(true)"));
 
         // Matching readback clears warning
@@ -1455,13 +1465,17 @@ mod tests {
             }],
         };
         session.set_fan_table(&table).unwrap();
-        let w2 = session.last_warning().expect("expected fan table readback warning");
+        let w2 = session
+            .last_warning()
+            .expect("expected fan table readback warning");
         assert!(w2.contains("SetFanTable"));
 
         // set_max_fan(false) clears only max_fan warning and preserves fan_table warning
         session.set_max_fan(false).unwrap();
         assert!(session.max_fan_warning().is_none());
-        let w3 = session.fan_table_warning().expect("fan_table warning must remain");
+        let w3 = session
+            .fan_table_warning()
+            .expect("fan_table warning must remain");
         assert!(w3.contains("SetFanTable"));
         assert!(session.last_warning().unwrap().contains("SetFanTable"));
     }
@@ -1503,9 +1517,18 @@ mod tests {
             assert!(session.check(code, false).is_ok());
             assert!(matches!(session.check(code, true), Err(BiosError::ErrorCode(c)) if c == code));
         }
-        assert!(matches!(session.check(3, true), Err(BiosError::CommandUnavailable)));
-        assert!(matches!(session.check(5, true), Err(BiosError::BufferSizeInsufficient)));
-        assert!(matches!(session.check(-1, false), Err(BiosError::ClientException)));
+        assert!(matches!(
+            session.check(3, true),
+            Err(BiosError::CommandUnavailable)
+        ));
+        assert!(matches!(
+            session.check(5, true),
+            Err(BiosError::BufferSizeInsufficient)
+        ));
+        assert!(matches!(
+            session.check(-1, false),
+            Err(BiosError::ClientException)
+        ));
 
         // Write method returning rc=46 must return Err(BiosError::ErrorCode(46)) rather than fake Ok(())
         assert!(matches!(
@@ -1546,7 +1569,10 @@ mod tests {
         ));
 
         assert_eq!(client.board_id(), "8BA2");
-        assert_eq!(client.get_adapter().unwrap(), AdapterStatus::MeetsRequirement);
+        assert_eq!(
+            client.get_adapter().unwrap(),
+            AdapterStatus::MeetsRequirement
+        );
         assert_eq!(client.get_born_date().unwrap(), "20240519");
         assert_eq!(client.get_kbd_type().unwrap(), KbdType::TenKeyLess);
         assert_eq!(client.get_fan_type().unwrap(), 0x21);
@@ -1559,8 +1585,16 @@ mod tests {
         client.set_anim_table(&anim).unwrap();
 
         let recorded = calls.lock().unwrap();
-        assert!(recorded.iter().any(|c| c.cmd_type == 0x07 && c.out_size == 0));
-        assert!(recorded.iter().any(|c| c.cmd_type == 0x06 && c.out_size == 128));
+        assert!(
+            recorded
+                .iter()
+                .any(|c| c.cmd_type == 0x07 && c.out_size == 0)
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|c| c.cmd_type == 0x06 && c.out_size == 128)
+        );
     }
 
     #[test]
@@ -1604,15 +1638,42 @@ mod tests {
         let (transport, _) = MockTransport::new(|_| Ok((-1, vec![])));
         let session = BiosSession::with_transport(Box::new(transport), "8BA2", MockClock::new());
 
-        assert!(matches!(session.has_backlight(), Err(BiosError::ClientException)));
-        assert!(matches!(session.get_fan_table(), Err(BiosError::ClientException)));
-        assert!(matches!(session.get_gpu_mode(), Err(BiosError::ClientException)));
-        assert!(matches!(session.get_gpu_power(), Err(BiosError::ClientException)));
-        assert!(matches!(session.get_throttling(), Err(BiosError::ClientException)));
-        assert!(matches!(session.get_kbd_type(), Err(BiosError::ClientException)));
-        assert!(matches!(session.has_overclock(), Err(BiosError::ClientException)));
-        assert!(matches!(session.has_memory_overclock(), Err(BiosError::ClientException)));
-        assert!(matches!(session.has_undervolt_bios(), Err(BiosError::ClientException)));
+        assert!(matches!(
+            session.has_backlight(),
+            Err(BiosError::ClientException)
+        ));
+        assert!(matches!(
+            session.get_fan_table(),
+            Err(BiosError::ClientException)
+        ));
+        assert!(matches!(
+            session.get_gpu_mode(),
+            Err(BiosError::ClientException)
+        ));
+        assert!(matches!(
+            session.get_gpu_power(),
+            Err(BiosError::ClientException)
+        ));
+        assert!(matches!(
+            session.get_throttling(),
+            Err(BiosError::ClientException)
+        ));
+        assert!(matches!(
+            session.get_kbd_type(),
+            Err(BiosError::ClientException)
+        ));
+        assert!(matches!(
+            session.has_overclock(),
+            Err(BiosError::ClientException)
+        ));
+        assert!(matches!(
+            session.has_memory_overclock(),
+            Err(BiosError::ClientException)
+        ));
+        assert!(matches!(
+            session.has_undervolt_bios(),
+            Err(BiosError::ClientException)
+        ));
 
         // Also check get_gpu_mode when primary soft-fails (3) and Legacy fallback returns -1
         let (t_legacy, _) = MockTransport::new(|call| {
@@ -1623,7 +1684,10 @@ mod tests {
             }
         });
         let s_legacy = BiosSession::with_transport(Box::new(t_legacy), "8BA2", MockClock::new());
-        assert!(matches!(s_legacy.get_gpu_mode(), Err(BiosError::ClientException)));
+        assert!(matches!(
+            s_legacy.get_gpu_mode(),
+            Err(BiosError::ClientException)
+        ));
     }
 
     #[test]
@@ -1746,7 +1810,8 @@ mod tests {
 
     #[test]
     fn test_is_retryable_wmi_transport_error_classifies_com_failures_only() {
-        let fake_win_err = windows::core::Error::from_hresult(windows::core::HRESULT(0x8001_0108_u32 as i32));
+        let fake_win_err =
+            windows::core::Error::from_hresult(windows::core::HRESULT(0x8001_0108_u32 as i32));
         assert!(is_retryable_wmi_transport_error(&BiosError::MethodInvoke(
             "hpqBIOSInt4".into(),
             fake_win_err.clone()

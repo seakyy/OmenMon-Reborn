@@ -45,7 +45,8 @@ pub fn atomic_write_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
     let mut tmp_path = None;
     for _ in 0..16 {
         let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent_dir.join(format!(".{}.{}.{}.tmp", file_name, std::process::id(), seq));
+        let candidate =
+            parent_dir.join(format!(".{}.{}.{}.tmp", file_name, std::process::id(), seq));
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -212,7 +213,9 @@ pub fn default_message(key: &str) -> Option<&'static str> {
         // Error messages
         "ErrArgUnknown" => Some("Unknown argument"),
         "ErrBiosCall" => Some("BIOS call failed"),
-        "ErrBiosInit" => Some("Failed to initialize the BIOS controls. Please make sure you have a compatible HP system, and that the ACPI\\PNP0C14 driver is installed."),
+        "ErrBiosInit" => Some(
+            "Failed to initialize the BIOS controls. Please make sure you have a compatible HP system, and that the ACPI\\PNP0C14 driver is installed.",
+        ),
         "ErrBiosNull" => Some("Failed to instantiate the BIOS controls"),
         "ErrBiosSend" => Some("Failed to make the BIOS call"),
         "ErrBiosSendCommand" => Some("Command not available"),
@@ -609,9 +612,10 @@ impl AppConfig {
         self.fan_level_min = self.fan_level_min.min(self.fan_level_max);
         self.update_icon_interval = self.update_icon_interval.max(1);
         self.update_monitor_interval = self.update_monitor_interval.max(1);
-        self.update_monitor_interval_ms = self
-            .update_monitor_interval_ms
-            .clamp(MIN_UPDATE_MONITOR_INTERVAL_MS, MAX_UPDATE_MONITOR_INTERVAL_MS);
+        self.update_monitor_interval_ms = self.update_monitor_interval_ms.clamp(
+            MIN_UPDATE_MONITOR_INTERVAL_MS,
+            MAX_UPDATE_MONITOR_INTERVAL_MS,
+        );
         self.update_program_interval = self.update_program_interval.max(1);
 
         // Nonsensical thermal panic thresholds force disable
@@ -776,9 +780,7 @@ impl AppConfig {
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(name.trim()))
             .map(|(_, v)| v)
-            .ok_or_else(|| {
-                ConfigError::NotFound(format!("Fan program '{}' not found", name))
-            })?;
+            .ok_or_else(|| ConfigError::NotFound(format!("Fan program '{}' not found", name)))?;
         let xml = xml_schema::serialize_fan_profile_xml(prog)?;
         atomic_write_bytes(path, xml.as_bytes())
     }
@@ -886,7 +888,11 @@ mod tests {
                 .iter()
                 .find(|s| s.name == name)
                 .expect(name);
-            assert!(s.use_flag, "Sensor {} should be enabled in shipped XML", name);
+            assert!(
+                s.use_flag,
+                "Sensor {} should be enabled in shipped XML",
+                name
+            );
         }
         for name in ["TNT2", "TNT3", "TNT4", "TNT5"] {
             let s = cfg
@@ -944,14 +950,20 @@ mod tests {
 <!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>
 <OmenMon><Config></Config></OmenMon>"#;
         let err = AppConfig::from_xml_str(xxe).unwrap_err();
-        assert!(matches!(err, crate::error::OmenError::Config(ConfigError::Parse(_))));
+        assert!(matches!(
+            err,
+            crate::error::OmenError::Config(ConfigError::Parse(_))
+        ));
 
         let xxe_profile = r#"<?xml version="1.0"?>
 <!DOCTYPE foo>
 <OmenMonFanProfile><Program Name="X"></Program></OmenMonFanProfile>"#;
         let mut cfg = AppConfig::default();
         let err2 = cfg.import_fan_program_from_str(xxe_profile).unwrap_err();
-        assert!(matches!(err2, crate::error::OmenError::Config(ConfigError::Parse(_))));
+        assert!(matches!(
+            err2,
+            crate::error::OmenError::Config(ConfigError::Parse(_))
+        ));
     }
 
     #[test]
@@ -969,7 +981,10 @@ mod tests {
 </Model>
 </Models></Config></OmenMon>"#;
         let err = AppConfig::from_xml_str(bad_xml).unwrap_err();
-        assert!(matches!(err, crate::error::OmenError::Config(ConfigError::Parse(_))));
+        assert!(matches!(
+            err,
+            crate::error::OmenError::Config(ConfigError::Parse(_))
+        ));
     }
 
     #[test]
@@ -1306,7 +1321,10 @@ mod tests {
         assert!(!def.advanced_mode);
         let power = def.fan_programs.get("Power").expect("Power fan program");
         assert!(
-            power.levels.iter().all(|l| l.cpu_level <= 55 && l.gpu_level <= 55),
+            power
+                .levels
+                .iter()
+                .all(|l| l.cpu_level <= 55 && l.gpu_level <= 55),
             "shipped Power curve must stay within 0..=55 ceiling"
         );
 

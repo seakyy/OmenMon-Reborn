@@ -2,7 +2,7 @@ use crate::config::{AppConfig, FanProgramConfig, SensorSource};
 use crate::error::Result;
 use crate::hw::bios_types::{FanMode, GpuPowerData};
 use crate::hw::fan_curve::{
-    resolve_writable_ceiling, FanCurve, FanCurveEvaluator, LEVEL_MAX_DEFAULT,
+    FanCurve, FanCurveEvaluator, LEVEL_MAX_DEFAULT, resolve_writable_ceiling,
 };
 use crate::hw::platform::Platform;
 use crate::hw::preset::TempPolicy;
@@ -137,15 +137,10 @@ impl FanProgramRunner {
             return Ok(false);
         };
 
-        let configured_max = self
-            .config
-            .fan_level_max
-            .min(LEVEL_MAX_DEFAULT as u16) as u8;
-        let Ok(curve) = FanCurve::from_program_config_clamped(
-            &program,
-            &platform.preset,
-            configured_max,
-        ) else {
+        let configured_max = self.config.fan_level_max.min(LEVEL_MAX_DEFAULT as u16) as u8;
+        let Ok(curve) =
+            FanCurve::from_program_config_clamped(&program, &platform.preset, configured_max)
+        else {
             return Ok(false);
         };
 
@@ -389,7 +384,8 @@ impl FanProgramRunner {
             raw_gpu_temp
         };
 
-        let (effective_cpu_temp, effective_gpu_temp) = if self.config.fan_program_shared_temperature {
+        let (effective_cpu_temp, effective_gpu_temp) = if self.config.fan_program_shared_temperature
+        {
             let shared = cpu_temp.max(gpu_temp);
             (shared, shared)
         } else {
@@ -403,10 +399,7 @@ impl FanProgramRunner {
             eval.evaluate_cpu_gpu(effective_cpu_temp, effective_gpu_temp)
         };
 
-        let configured_max = self
-            .config
-            .fan_level_max
-            .min(LEVEL_MAX_DEFAULT as u16) as u8;
+        let configured_max = self.config.fan_level_max.min(LEVEL_MAX_DEFAULT as u16) as u8;
         let ceiling = resolve_writable_ceiling(&platform.preset, configured_max);
         let cpu_level = raw_cpu_level.min(ceiling);
         let gpu_level = raw_gpu_level.min(ceiling);
@@ -663,11 +656,7 @@ impl FanProgramRunner {
         platform.set_fan_levels(fan0, fan1)
     }
 
-    fn restore_hardware_baseline(
-        &self,
-        platform: &Platform,
-        restore_fan_mode: bool,
-    ) -> Result<()> {
+    fn restore_hardware_baseline(&self, platform: &Platform, restore_fan_mode: bool) -> Result<()> {
         // Execute every restoration step best-effort so a single transient BIOS/EC error
         // never leaves fans stuck in manual mode or wrong power state.
         let mut first_err = None;
@@ -704,8 +693,7 @@ impl FanProgramRunner {
         mode: Option<FanMode>,
     ) -> Result<()> {
         let target = mode.unwrap_or(self.active_fan_mode);
-        if (force_update || platform.get_fan_mode().ok() != Some(target))
-            && platform.bios.is_some()
+        if (force_update || platform.get_fan_mode().ok() != Some(target)) && platform.bios.is_some()
         {
             platform.set_fan_mode(target)?;
         }
@@ -759,8 +747,8 @@ mod tests {
     use crate::hw::bios_types::*;
     use crate::hw::ec_trace::EcTraceEntry;
     use crate::hw::traits::{BiosClient, EcIo};
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     struct FakeClock {
         now: Mutex<Instant>,
@@ -1098,7 +1086,10 @@ mod tests {
         // Shared temperature mode: max(72, 0) = 72 -> CPU=40, GPU=44
         runner.config_mut().fan_program_shared_temperature = true;
         let out_shared = runner.update(&plat).unwrap();
-        assert_eq!((out_shared.effective_cpu_temp, out_shared.effective_gpu_temp), (72, 72));
+        assert_eq!(
+            (out_shared.effective_cpu_temp, out_shared.effective_gpu_temp),
+            (72, 72)
+        );
         assert_eq!((out_shared.cpu_level, out_shared.gpu_level), (40, 44));
 
         // Fresh runner where GPTM was NEVER observed (0 from boot -> issue #62 fallback to CPU temp)
@@ -1153,13 +1144,8 @@ mod tests {
 
         let mut cfg = make_test_config();
         cfg.fan_countdown_extend_always = true;
-        let plat = Platform::from_config_and_interfaces(
-            "8BCD",
-            &cfg,
-            Some(bios),
-            Some(ec.clone()),
-            None,
-        );
+        let plat =
+            Platform::from_config_and_interfaces("8BCD", &cfg, Some(bios), Some(ec.clone()), None);
         let clock = FakeClock::new();
         let mut runner = FanProgramRunner::new(cfg, clock.clone());
 
@@ -1206,7 +1192,10 @@ mod tests {
         assert!(runner.on_system_suspend(&plat, 15).unwrap());
         assert!(runner.is_suspended());
         assert_eq!(*bios.fan_levels.lock().unwrap(), (0xFF, 0xFF));
-        assert_eq!(bios.set_mode_calls.lock().unwrap().last(), Some(&FanMode::Default));
+        assert_eq!(
+            bios.set_mode_calls.lock().unwrap().last(),
+            Some(&FanMode::Default)
+        );
         assert!(ec.is_in_resume_grace());
 
         // System resume arms resume grace and defers EC writes
@@ -1243,13 +1232,8 @@ mod tests {
         let bios = MockBios::new("8C30", 90); // 8C30 is a MAX_FAN_FREEZE_BOARDS model!
 
         let cfg = make_test_config();
-        let plat = Platform::from_config_and_interfaces(
-            "8C30",
-            &cfg,
-            Some(bios.clone()),
-            Some(ec),
-            None,
-        );
+        let plat =
+            Platform::from_config_and_interfaces("8C30", &cfg, Some(bios.clone()), Some(ec), None);
         let clock = FakeClock::new();
         let mut runner = FanProgramRunner::new(cfg, clock);
 
@@ -1320,59 +1304,130 @@ mod tests {
     }
 
     #[test]
-    fn test_terminate_best_effort_restores_manual_mode_and_gpu_power_on_fan_level_error_and_honors_interval() {
+    fn test_terminate_best_effort_restores_manual_mode_and_gpu_power_on_fan_level_error_and_honors_interval()
+     {
         struct FlakyRestoreBios {
             inner: Arc<MockBios>,
             fail_auto_level: AtomicBool,
             recorded_intervals: Mutex<Vec<Duration>>,
         }
         impl BiosClient for FlakyRestoreBios {
-            fn board_id(&self) -> &str { self.inner.board_id() }
+            fn board_id(&self) -> &str {
+                self.inner.board_id()
+            }
             fn send_raw(&self, c: u32, t: u32, i: &[u8], o: usize) -> BiosResult<Vec<u8>> {
                 self.inner.send_raw(c, t, i, o)
             }
-            fn get_temperature(&self) -> BiosResult<u8> { self.inner.get_temperature() }
-            fn get_fan_count(&self) -> BiosResult<u8> { self.inner.get_fan_count() }
-            fn get_fan_level(&self) -> BiosResult<(u8, u8)> { self.inner.get_fan_level() }
+            fn get_temperature(&self) -> BiosResult<u8> {
+                self.inner.get_temperature()
+            }
+            fn get_fan_count(&self) -> BiosResult<u8> {
+                self.inner.get_fan_count()
+            }
+            fn get_fan_level(&self) -> BiosResult<(u8, u8)> {
+                self.inner.get_fan_level()
+            }
             fn set_fan_level(&self, f1: u8, f2: u8) -> BiosResult<()> {
                 if self.fail_auto_level.load(Ordering::SeqCst) && f1 == u8::MAX && f2 == u8::MAX {
                     return Err(BiosError::CommandUnavailable);
                 }
                 self.inner.set_fan_level(f1, f2)
             }
-            fn set_fan_mode(&self, m: FanMode) -> BiosResult<()> { self.inner.set_fan_mode(m) }
-            fn get_max_fan(&self) -> BiosResult<bool> { self.inner.get_max_fan() }
-            fn set_max_fan(&self, e: bool) -> BiosResult<()> { self.inner.set_max_fan(e) }
-            fn get_fan_table(&self) -> BiosResult<FanTable> { self.inner.get_fan_table() }
-            fn set_fan_table(&self, t: &FanTable) -> BiosResult<()> { self.inner.set_fan_table(t) }
-            fn get_fan_type(&self) -> BiosResult<u8> { self.inner.get_fan_type() }
-            fn get_gpu_power(&self) -> BiosResult<GpuPowerData> { self.inner.get_gpu_power() }
-            fn set_gpu_power(&self, p: &GpuPowerData) -> BiosResult<()> { self.inner.set_gpu_power(p) }
-            fn set_gpu_power_with_interval(&self, p: &GpuPowerData, iv: Duration) -> BiosResult<()> {
+            fn set_fan_mode(&self, m: FanMode) -> BiosResult<()> {
+                self.inner.set_fan_mode(m)
+            }
+            fn get_max_fan(&self) -> BiosResult<bool> {
+                self.inner.get_max_fan()
+            }
+            fn set_max_fan(&self, e: bool) -> BiosResult<()> {
+                self.inner.set_max_fan(e)
+            }
+            fn get_fan_table(&self) -> BiosResult<FanTable> {
+                self.inner.get_fan_table()
+            }
+            fn set_fan_table(&self, t: &FanTable) -> BiosResult<()> {
+                self.inner.set_fan_table(t)
+            }
+            fn get_fan_type(&self) -> BiosResult<u8> {
+                self.inner.get_fan_type()
+            }
+            fn get_gpu_power(&self) -> BiosResult<GpuPowerData> {
+                self.inner.get_gpu_power()
+            }
+            fn set_gpu_power(&self, p: &GpuPowerData) -> BiosResult<()> {
+                self.inner.set_gpu_power(p)
+            }
+            fn set_gpu_power_with_interval(
+                &self,
+                p: &GpuPowerData,
+                iv: Duration,
+            ) -> BiosResult<()> {
                 self.recorded_intervals.lock().unwrap().push(iv);
                 self.inner.set_gpu_power(p)
             }
-            fn get_gpu_mode(&self) -> BiosResult<GpuMode> { self.inner.get_gpu_mode() }
-            fn set_gpu_mode(&self, m: GpuMode) -> BiosResult<()> { self.inner.set_gpu_mode(m) }
-            fn get_system_data(&self) -> BiosResult<SystemData> { self.inner.get_system_data() }
-            fn get_adapter(&self) -> BiosResult<AdapterStatus> { self.inner.get_adapter() }
-            fn get_born_date(&self) -> BiosResult<String> { self.inner.get_born_date() }
-            fn get_kbd_type(&self) -> BiosResult<KbdType> { self.inner.get_kbd_type() }
-            fn has_backlight(&self) -> BiosResult<bool> { self.inner.has_backlight() }
-            fn get_backlight(&self) -> BiosResult<Backlight> { self.inner.get_backlight() }
-            fn set_backlight(&self, v: Backlight) -> BiosResult<()> { self.inner.set_backlight(v) }
-            fn has_kbd_color_support(&self) -> BiosResult<bool> { self.inner.has_kbd_color_support() }
-            fn get_color_table(&self) -> BiosResult<ColorTable> { self.inner.get_color_table() }
-            fn set_color_table(&self, t: &ColorTable) -> BiosResult<()> { self.inner.set_color_table(t) }
-            fn get_anim_table(&self) -> BiosResult<AnimTable> { self.inner.get_anim_table() }
-            fn set_anim_table(&self, t: &AnimTable) -> BiosResult<()> { self.inner.set_anim_table(t) }
-            fn set_cpu_power(&self, p: &CpuPowerData) -> BiosResult<()> { self.inner.set_cpu_power(p) }
-            fn has_overclock(&self) -> BiosResult<u8> { self.inner.has_overclock() }
-            fn has_memory_overclock(&self) -> BiosResult<u8> { self.inner.has_memory_overclock() }
-            fn set_memory_xmp(&self, e: bool) -> BiosResult<()> { self.inner.set_memory_xmp(e) }
-            fn has_undervolt_bios(&self) -> BiosResult<u8> { self.inner.has_undervolt_bios() }
-            fn get_throttling(&self) -> BiosResult<Throttling> { self.inner.get_throttling() }
-            fn set_idle(&self, o: bool) -> BiosResult<()> { self.inner.set_idle(o) }
+            fn get_gpu_mode(&self) -> BiosResult<GpuMode> {
+                self.inner.get_gpu_mode()
+            }
+            fn set_gpu_mode(&self, m: GpuMode) -> BiosResult<()> {
+                self.inner.set_gpu_mode(m)
+            }
+            fn get_system_data(&self) -> BiosResult<SystemData> {
+                self.inner.get_system_data()
+            }
+            fn get_adapter(&self) -> BiosResult<AdapterStatus> {
+                self.inner.get_adapter()
+            }
+            fn get_born_date(&self) -> BiosResult<String> {
+                self.inner.get_born_date()
+            }
+            fn get_kbd_type(&self) -> BiosResult<KbdType> {
+                self.inner.get_kbd_type()
+            }
+            fn has_backlight(&self) -> BiosResult<bool> {
+                self.inner.has_backlight()
+            }
+            fn get_backlight(&self) -> BiosResult<Backlight> {
+                self.inner.get_backlight()
+            }
+            fn set_backlight(&self, v: Backlight) -> BiosResult<()> {
+                self.inner.set_backlight(v)
+            }
+            fn has_kbd_color_support(&self) -> BiosResult<bool> {
+                self.inner.has_kbd_color_support()
+            }
+            fn get_color_table(&self) -> BiosResult<ColorTable> {
+                self.inner.get_color_table()
+            }
+            fn set_color_table(&self, t: &ColorTable) -> BiosResult<()> {
+                self.inner.set_color_table(t)
+            }
+            fn get_anim_table(&self) -> BiosResult<AnimTable> {
+                self.inner.get_anim_table()
+            }
+            fn set_anim_table(&self, t: &AnimTable) -> BiosResult<()> {
+                self.inner.set_anim_table(t)
+            }
+            fn set_cpu_power(&self, p: &CpuPowerData) -> BiosResult<()> {
+                self.inner.set_cpu_power(p)
+            }
+            fn has_overclock(&self) -> BiosResult<u8> {
+                self.inner.has_overclock()
+            }
+            fn has_memory_overclock(&self) -> BiosResult<u8> {
+                self.inner.has_memory_overclock()
+            }
+            fn set_memory_xmp(&self, e: bool) -> BiosResult<()> {
+                self.inner.set_memory_xmp(e)
+            }
+            fn has_undervolt_bios(&self) -> BiosResult<u8> {
+                self.inner.has_undervolt_bios()
+            }
+            fn get_throttling(&self) -> BiosResult<Throttling> {
+                self.inner.get_throttling()
+            }
+            fn set_idle(&self, o: bool) -> BiosResult<()> {
+                self.inner.set_idle(o)
+            }
         }
 
         let mut regs = [0u8; 256];
@@ -1496,7 +1551,9 @@ mod tests {
         assert!(runner.terminate(&plat).unwrap());
         let writes = ec.writes.lock().unwrap().clone();
         assert!(
-            !writes.iter().any(|&(r, v)| (r == 0x34 || r == 0x35) && v == u8::MAX),
+            !writes
+                .iter()
+                .any(|&(r, v)| (r == 0x34 || r == 0x35) && v == u8::MAX),
             "restore_hardware_baseline must not write 0xFF to EC SRP1/SRP2: {:?}",
             writes
         );

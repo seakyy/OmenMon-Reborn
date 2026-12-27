@@ -107,7 +107,9 @@ pub fn ec_dump_garbage() -> [u8; 256] {
 pub fn ec_dump_seeded(seed: u8) -> [u8; 256] {
     let mut dump = [0u8; 256];
     for (idx, b) in dump.iter_mut().enumerate() {
-        *b = seed.wrapping_mul(31).wrapping_add((idx as u8).wrapping_mul(17));
+        *b = seed
+            .wrapping_mul(31)
+            .wrapping_add((idx as u8).wrapping_mul(17));
     }
     dump
 }

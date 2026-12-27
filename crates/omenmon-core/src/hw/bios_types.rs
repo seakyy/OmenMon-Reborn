@@ -329,7 +329,9 @@ pub struct AnimTable {
 
 impl Default for AnimTable {
     fn default() -> Self {
-        Self { raw: vec![0u8; 128] }
+        Self {
+            raw: vec![0u8; 128],
+        }
     }
 }
 
@@ -606,7 +608,10 @@ mod tests {
     fn test_fan_mode_parsing() {
         assert_eq!(FanMode::parse_str("default"), Some(FanMode::Default));
         assert_eq!(FanMode::parse_str("l2"), Some(FanMode::Default));
-        assert_eq!(FanMode::parse_str("performance"), Some(FanMode::Performance));
+        assert_eq!(
+            FanMode::parse_str("performance"),
+            Some(FanMode::Performance)
+        );
         assert_eq!(FanMode::parse_str("perf"), Some(FanMode::Performance));
         assert_eq!(FanMode::parse_str("l7"), Some(FanMode::Performance));
         assert_eq!(FanMode::parse_str("cool"), Some(FanMode::Cool));
@@ -621,7 +626,10 @@ mod tests {
         assert_eq!(FanMode::parse_str("l6"), Some(FanMode::L6));
         assert_eq!(FanMode::parse_str("l8"), Some(FanMode::LegacyExtreme));
         assert_eq!(FanMode::parse_str("extreme"), Some(FanMode::LegacyExtreme));
-        assert_eq!(FanMode::parse_str("legacydefault"), Some(FanMode::LegacyDefault));
+        assert_eq!(
+            FanMode::parse_str("legacydefault"),
+            Some(FanMode::LegacyDefault)
+        );
         assert_eq!(FanMode::parse_str("0x31"), Some(FanMode::Performance));
         assert_eq!(FanMode::parse_str("48"), Some(FanMode::Default));
         assert_eq!(FanMode::parse_str("invalid_mode"), None);
@@ -724,9 +732,15 @@ mod tests {
 
     #[test]
     fn test_gpu_power_level_and_serialization() {
-        assert_eq!(GpuPowerLevel::parse_str("min"), Some(GpuPowerLevel::Minimum));
+        assert_eq!(
+            GpuPowerLevel::parse_str("min"),
+            Some(GpuPowerLevel::Minimum)
+        );
         assert_eq!(GpuPowerLevel::parse_str("mid"), Some(GpuPowerLevel::Medium));
-        assert_eq!(GpuPowerLevel::parse_str("max"), Some(GpuPowerLevel::Maximum));
+        assert_eq!(
+            GpuPowerLevel::parse_str("max"),
+            Some(GpuPowerLevel::Maximum)
+        );
         assert_eq!(GpuPowerLevel::parse_str("bad"), None);
 
         let max = GpuPowerData::from_level(GpuPowerLevel::Maximum);
@@ -751,13 +765,13 @@ mod tests {
     fn test_system_data_parsing_and_gpu_mode_switch() {
         let data = [
             0x34, 0x12, // status_flags = 0x1234
-            0x05,       // unknown2
-            0x01,       // thermal_policy
-            0x03,       // support_flags
-            0x73,       // limit4 = 115W
-            0x01,       // bios_oc
-            0x04,       // gpu_mode_switch (SUPPORTED4)
-            0x2D,       // limit_with_gpu = 45W
+            0x05, // unknown2
+            0x01, // thermal_policy
+            0x03, // support_flags
+            0x73, // limit4 = 115W
+            0x01, // bios_oc
+            0x04, // gpu_mode_switch (SUPPORTED4)
+            0x2D, // limit_with_gpu = 45W
         ];
         let sys = SystemData::from_bytes(&data);
         assert_eq!(sys.status_flags, 0x1234);

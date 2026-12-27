@@ -4,7 +4,8 @@
 #     //  https://omenmon.github.io/
 #
 # OmenMon Continuous Integration (CI) Workflow
-# Rust v2.0.0 Workspace: Build, Clippy, Test & Release Artifact Upload
+# Rust v2.0.0 Workspace: Format/Asset Checks, Dependency Review, Clippy,
+# Tests, Headless Aurora UI Snapshots, PE Manifest Gate & Release Artifacts
 
 name: "OmenMon CI"
 run-name: "CI Build & Test #${{ github.run_number }} (${{ github.ref_name }})"
@@ -20,65 +21,329 @@ on:
     branches:
       - master
       - main
+      - 'v2.0.0*'
   workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' && github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  ci-build-and-test:
-    name: "Build, Lint, Test & Package (Windows x64)"
-    runs-on: windows-2022
+  checks:
+    name: "Format, Version & Asset Checks (Linux)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - name: "Checkout code"
         uses: actions/checkout@v4
 
-      - name: "Set up Rust stable toolchain"
+      - name: "Set up Rust stable toolchain (rustfmt)"
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: "Check Rust Formatting (rustfmt)"
+        run: cargo fmt --all -- --check
+
+      - name: "Verify Version Alignment & Embedded Assets"
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import sys
+          import xml.etree.ElementTree as ET
+
+          try:
+              import tomllib
+          except ImportError:
+              tomllib = None
+
+          required_assets = [
+              "Resources/LpcACPIEC.bin",
+              "Resources/IoMon.ttf",
+              "Resources/Logo128.png",
+              "OmenMon.xml",
+              "OmenMon.manifest",
+              "Cargo.toml",
+          ]
+          for asset in required_assets:
+              p = pathlib.Path(asset)
+              if not p.is_file() or p.stat().st_size == 0:
+                  sys.exit(f"ERROR: Required asset missing or empty: {asset}")
+              print(f"[OK] Asset present: {asset} ({p.stat().st_size} bytes)")
+
+          # Validate OmenMon.xml is well-formed XML
+          try:
+              xml_tree = ET.parse("OmenMon.xml")
+              root_tag = xml_tree.getroot().tag
+          except ET.ParseError as exc:
+              sys.exit(f"ERROR: OmenMon.xml is not valid XML: {exc}")
+          if root_tag != "OmenMon":
+              sys.exit(f"ERROR: Unexpected OmenMon.xml root element '{root_tag}', expected 'OmenMon'")
+          print(f"[OK] OmenMon.xml is well-formed XML (root=<{root_tag}>)")
+
+          # Extract [workspace.package] version from Cargo.toml
+          cargo_bytes = pathlib.Path("Cargo.toml").read_bytes()
+          if tomllib is not None:
+              cargo_data = tomllib.loads(cargo_bytes.decode("utf-8"))
+              cargo_version = cargo_data.get("workspace", {}).get("package", {}).get("version")
+          else:
+              m = re.search(
+                  r'(?ms)^\[workspace\.package\]\r?\n(?:(?!^\[).)*?^\s*version\s*=\s*"([^"]+)"',
+                  cargo_bytes.decode("utf-8"),
+              )
+              cargo_version = m.group(1) if m else None
+
+          if not cargo_version or not re.fullmatch(r"\d+\.\d+\.\d+", cargo_version):
+              sys.exit(f"ERROR: Invalid or missing [workspace.package] version in Cargo.toml: {cargo_version!r}")
+
+          # Validate OmenMon.manifest version="X.Y.Z.0" and key hardening entries
+          try:
+              manifest_tree = ET.parse("OmenMon.manifest")
+          except ET.ParseError as exc:
+              sys.exit(f"ERROR: OmenMon.manifest is not valid XML: {exc}")
+
+          ns = {
+              "a1": "urn:schemas-microsoft-com:asm.v1",
+              "a3": "urn:schemas-microsoft-com:asm.v3",
+              "ws16": "http://schemas.microsoft.com/SMI/2016/WindowsSettings",
+              "ws19": "http://schemas.microsoft.com/SMI/2019/WindowsSettings",
+          }
+          identity = manifest_tree.find(".//a1:assemblyIdentity", ns)
+          if identity is None:
+              sys.exit("ERROR: Missing <a1:assemblyIdentity> in OmenMon.manifest")
+
+          manifest_version = identity.attrib.get("version")
+          expected_manifest_version = f"{cargo_version}.0"
+          if manifest_version != expected_manifest_version:
+              sys.exit(
+                  f"ERROR: Version mismatch — Cargo.toml [workspace.package] version is "
+                  f"'{cargo_version}', expected OmenMon.manifest version='{expected_manifest_version}', "
+                  f"found '{manifest_version}'"
+              )
+
+          exec_level = manifest_tree.find(".//a3:requestedExecutionLevel", ns)
+          if exec_level is None or exec_level.attrib.get("level") != "requireAdministrator":
+              sys.exit("ERROR: OmenMon.manifest missing level='requireAdministrator'")
+
+          dpi = manifest_tree.find(".//ws16:dpiAwareness", ns)
+          if dpi is None or (dpi.text or "").strip() != "PerMonitorV2":
+              sys.exit("ERROR: OmenMon.manifest missing <ws16:dpiAwareness>PerMonitorV2</ws16:dpiAwareness>")
+
+          codepage = manifest_tree.find(".//ws19:activeCodePage", ns)
+          if codepage is None or (codepage.text or "").strip() != "UTF-8":
+              sys.exit("ERROR: OmenMon.manifest missing <ws19:activeCodePage>UTF-8</ws19:activeCodePage>")
+
+          print(
+              f"[OK] Version & manifest alignment verified: "
+              f"Cargo.toml={cargo_version}, OmenMon.manifest={manifest_version} "
+              f"(requireAdministrator, PerMonitorV2, UTF-8)"
+          )
+          PY
+
+  dependency-review:
+    name: "Dependency Review (PR)"
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    timeout-minutes: 10
+
+    steps:
+      - name: "Checkout code"
+        uses: actions/checkout@v4
+
+      - name: "Review Dependency Security & Licenses"
+        uses: actions/dependency-review-action@v4
+        with:
+          fail-on-severity: high
+
+  build-and-test:
+    name: "Build, Lint, Test, UI Snapshots & Release Check (Windows x64)"
+    runs-on: windows-2022
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: "Configure Git LF Checkout (Windows)"
+        run: git config --global core.autocrlf false
+
+      - name: "Checkout code"
+        uses: actions/checkout@v4
+
+      - name: "Set up Rust stable toolchain (clippy)"
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
 
       - name: "Restore Cargo cache"
         uses: Swatinem/rust-cache@v2
-
-      - name: "Verify Embedded EC Driver Resource"
-        shell: powershell
-        run: |
-          if (-not (Test-Path "Resources\LpcACPIEC.bin")) {
-            throw "Resources\LpcACPIEC.bin missing!"
-          }
+        with:
+          shared-key: omenmon-win-x64
 
       - name: "Build CLI Crate (Debug, Locked)"
-        shell: powershell
         run: cargo build --locked -p omenmon-cli
 
       - name: "Run Clippy Lints (Workspace, All Targets)"
-        shell: powershell
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: "Run Workspace Test Suite"
-        shell: powershell
         run: cargo test --workspace --locked --no-fail-fast
 
+      - name: "Headless Aurora UI Visual Snapshot Check"
+        id: ui-snapshots
+        run: |
+          $ErrorActionPreference = "Stop"
+          $snapshotDir = Join-Path $env:GITHUB_WORKSPACE "ci-screenshots"
+          if (Test-Path $snapshotDir) {
+            Remove-Item $snapshotDir -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path $snapshotDir -Force | Out-Null
+
+          $env:OMENMON_SNAPSHOT_DIR = $snapshotDir
+          cargo test --locked -p omenmon-gui --lib test_software_renderer_all_7_tabs_and_min_width_render_cleanly -- --nocapture
+          if ($LASTEXITCODE -ne 0) {
+            throw "Headless Aurora UI visual snapshot test failed with exit code $LASTEXITCODE"
+          }
+
+          $pngs = @(Get-ChildItem -Path $snapshotDir -Filter "*.png" -File)
+          Write-Host "Generated $($pngs.Count) Aurora UI screenshot(s) in $snapshotDir"
+          if ($pngs.Count -lt 21) {
+            throw "Expected at least 21 PNG screenshots in $snapshotDir, found $($pngs.Count)"
+          }
+
+          [System.IO.File]::AppendAllText(
+            $env:GITHUB_OUTPUT,
+            "count=$($pngs.Count)`n",
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+      - name: "Upload Aurora UI Screenshots"
+        uses: actions/upload-artifact@v4
+        with:
+          name: OmenMon-UI-Screenshots
+          path: ci-screenshots/*.png
+          retention-days: 14
+          if-no-files-found: error
+
       - name: "Build Release Binaries (Workspace, Locked)"
-        shell: powershell
         run: cargo build --release --locked --workspace
 
-      - name: "Verify Release Build Outputs"
-        shell: powershell
+      - name: "Verify Release Outputs, PE Manifests & Generate Checksums"
+        env:
+          SCREENSHOT_COUNT: ${{ steps.ui-snapshots.outputs.count }}
         run: |
-          if (-not (Test-Path "target\release\omenmon.exe")) {
-            throw "target\release\omenmon.exe missing!"
-          }
-          if (-not (Test-Path "target\release\omenmon-gui.exe")) {
-            throw "target\release\omenmon-gui.exe missing!"
-          }
-          if (-not (Test-Path "OmenMon.xml")) {
-            throw "OmenMon.xml missing!"
+          $ErrorActionPreference = "Stop"
+
+          $cliExe = "target\release\omenmon.exe"
+          $guiExe = "target\release\omenmon-gui.exe"
+          $xmlFile = "OmenMon.xml"
+
+          foreach ($path in @($cliExe, $guiExe, $xmlFile)) {
+            if (-not (Test-Path $path) -or (Get-Item $path).Length -eq 0) {
+              throw "Required release output missing or empty: $path"
+            }
           }
 
-      - name: "Upload CI Artifacts"
+          $cargoToml = Get-Content -Raw -Path "Cargo.toml"
+          if ($cargoToml -notmatch '(?ms)^\[workspace\.package\]\r?\n(?:(?!^\[).)*?^\s*version\s*=\s*"([^"]+)"') {
+            throw "Failed to parse [workspace.package] version from Cargo.toml"
+          }
+          $workspaceVersion = $Matches[1]
+          $expectedManifestVersion = "$workspaceVersion.0"
+
+          $mt = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\mt.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $mt) {
+            throw "mt.exe not found in Windows Kits 10!"
+          }
+          Write-Host "Using Windows Kits mt.exe: $mt"
+
+          foreach ($exe in @($cliExe, $guiExe)) {
+            $name = Split-Path -Leaf $exe
+            $extracted = Join-Path $env:RUNNER_TEMP "ci-manifest-$name.xml"
+            if (Test-Path $extracted) { Remove-Item $extracted -Force }
+
+            & $mt -nologo "-inputresource:$exe;#1" "-out:$extracted"
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path $extracted)) {
+              throw "Failed to extract embedded #1 manifest from $exe (mt.exe exit $LASTEXITCODE)"
+            }
+
+            $manifestRaw = Get-Content -Raw -Path $extracted
+            if ($manifestRaw -notmatch 'level="requireAdministrator"') {
+              throw "$name embedded manifest missing requireAdministrator"
+            }
+            if ($manifestRaw -notmatch '<[^>]*dpiAwareness>PerMonitorV2</[^>]*dpiAwareness>') {
+              throw "$name embedded manifest missing PerMonitorV2"
+            }
+            if ($manifestRaw -notmatch '<[^>]*activeCodePage>UTF-8</[^>]*activeCodePage>') {
+              throw "$name embedded manifest missing activeCodePage UTF-8"
+            }
+            $verPattern = 'version="' + [regex]::Escape($expectedManifestVersion) + '"'
+            if ($manifestRaw -notmatch $verPattern) {
+              throw "$name embedded manifest version mismatch (expected $expectedManifestVersion)"
+            }
+
+            Write-Host "[OK] Verified embedded PE manifest for $name (v$expectedManifestVersion, requireAdministrator, PerMonitorV2, UTF-8)"
+            Remove-Item $extracted -Force -ErrorAction SilentlyContinue
+          }
+
+          $cliItem = Get-Item $cliExe
+          $guiItem = Get-Item $guiExe
+          $xmlItem = Get-Item $xmlFile
+
+          $cliHash = (Get-FileHash -Algorithm SHA256 -Path $cliExe).Hash.ToLowerInvariant()
+          $guiHash = (Get-FileHash -Algorithm SHA256 -Path $guiExe).Hash.ToLowerInvariant()
+          $xmlHash = (Get-FileHash -Algorithm SHA256 -Path $xmlFile).Hash.ToLowerInvariant()
+
+          $sumLines = @(
+            "$cliHash  omenmon.exe"
+            "$guiHash  omenmon-gui.exe"
+            "$xmlHash  OmenMon.xml"
+          )
+          $sumsPath = Join-Path (Get-Location) "SHA256SUMS.txt"
+          [System.IO.File]::WriteAllText(
+            $sumsPath,
+            ($sumLines -join "`n") + "`n",
+            [System.Text.UTF8Encoding]::new($false)
+          )
+          Write-Host "Generated UTF-8 (no BOM, LF) SHA256SUMS.txt:"
+          Get-Content $sumsPath
+
+          $cliMiB = "{0:N2}" -f ($cliItem.Length / 1MB)
+          $guiMiB = "{0:N2}" -f ($guiItem.Length / 1MB)
+          $xmlKiB = "{0:N1}" -f ($xmlItem.Length / 1KB)
+
+          $bt = '`'
+          $summary = @(
+            "## OmenMon CI Build Summary (v$workspaceVersion)"
+            ""
+            "| Artifact | Size | SHA-256 |"
+            "|---|---:|---|"
+            "| ${bt}omenmon.exe${bt} | $($cliItem.Length.ToString('N0')) B ($cliMiB MiB) | ${bt}$cliHash${bt} |"
+            "| ${bt}omenmon-gui.exe${bt} | $($guiItem.Length.ToString('N0')) B ($guiMiB MiB) | ${bt}$guiHash${bt} |"
+            "| ${bt}OmenMon.xml${bt} | $($xmlItem.Length.ToString('N0')) B ($xmlKiB KiB) | ${bt}$xmlHash${bt} |"
+            ""
+            "- **Embedded PE Manifest Gate (${bt}mt.exe${bt}):** PASS on ${bt}omenmon.exe${bt} & ${bt}omenmon-gui.exe${bt} (${bt}version=`"$expectedManifestVersion`"${bt}, ${bt}requireAdministrator${bt}, ${bt}PerMonitorV2${bt}, ${bt}UTF-8${bt})"
+            "- **Headless Aurora UI Snapshots:** **$($env:SCREENSHOT_COUNT)** PNGs captured and uploaded to ${bt}OmenMon-UI-Screenshots${bt}"
+          )
+          [System.IO.File]::AppendAllText(
+            $env:GITHUB_STEP_SUMMARY,
+            ($summary -join "`n") + "`n",
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+      - name: "Upload CI Binaries & Checksums"
         uses: actions/upload-artifact@v4
         with:
           name: OmenMon-CI-Binaries
@@ -86,4 +351,6 @@ jobs:
             target/release/omenmon.exe
             target/release/omenmon-gui.exe
             OmenMon.xml
+            SHA256SUMS.txt
+          retention-days: 14
           if-no-files-found: error

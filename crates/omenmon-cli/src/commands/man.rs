@@ -4,9 +4,9 @@ use crate::error::{CliError, CliResult};
 use crate::format::create_styled_table;
 use comfy_table::Cell;
 use omenmon_core::manual::{
-    all_pages, categories, find_page, search, suggest_topics, ManBlock, ManPage, FULL_MANUAL_MD,
+    FULL_MANUAL_MD, ManBlock, ManPage, all_pages, categories, find_page, search, suggest_topics,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::Write;
 
 /// Executes `omenmon man` / `omenmon -Man` entirely offline from the embedded
@@ -93,8 +93,7 @@ pub fn execute_man_command(ctx: &mut CliContext, args: &ManArgs) -> CliResult<Va
                     hits.len(),
                     if hits.len() == 1 { "" } else { "es" }
                 )?;
-                let mut table =
-                    create_styled_table(&["Topic", "Category", "Match", "Snippet"]);
+                let mut table = create_styled_table(&["Topic", "Category", "Match", "Snippet"]);
                 for hit in &hits {
                     table.add_row(vec![
                         Cell::new(&hit.topic),
@@ -104,7 +103,10 @@ pub fn execute_man_command(ctx: &mut CliContext, args: &ManArgs) -> CliResult<Va
                     ]);
                 }
                 writeln!(ctx.out, "{}", table)?;
-                writeln!(ctx.out, "\nRun 'omenmon man <topic>' to read the full page.")?;
+                writeln!(
+                    ctx.out,
+                    "\nRun 'omenmon man <topic>' to read the full page."
+                )?;
             }
         }
         return Ok(serde_json::to_value(&hits)?);
@@ -236,11 +238,8 @@ mod tests {
         let out = SharedBuffer::new();
         let err = SharedBuffer::new();
         // No BIOS, EC, WMI, or BatteryCare injected — verifies zero hardware init!
-        let mut ctx = CliContext::mock(
-            MockTaskBackend::new(),
-            Box::new(out.clone()),
-            Box::new(err),
-        );
+        let mut ctx =
+            CliContext::mock(MockTaskBackend::new(), Box::new(out.clone()), Box::new(err));
 
         let val = execute_man_command(&mut ctx, &ManArgs::default()).unwrap();
         let text = out.as_string();
@@ -273,7 +272,10 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(out.as_string().is_empty(), "JSON mode must not write text directly");
+        assert!(
+            out.as_string().is_empty(),
+            "JSON mode must not write text directly"
+        );
         assert_eq!(val["topic"], "batcare");
         assert_eq!(val["section"], "1");
         assert_eq!(val["category"], "Commands");
@@ -300,7 +302,9 @@ mod tests {
             },
         )
         .unwrap();
-        let list_arr = list_val.as_array().expect("--list --json must return array");
+        let list_arr = list_val
+            .as_array()
+            .expect("--list --json must return array");
         assert_eq!(list_arr.len(), 18);
         assert!(list_arr.iter().any(|item| item["topic"] == "man"));
 
@@ -392,14 +396,18 @@ mod tests {
         assert_eq!(err.exit_code(), 2);
         let msg = err.to_string();
         assert!(msg.contains("Unknown manual topic 'batcar'"), "msg={}", msg);
-        assert!(msg.contains("batcare"), "expected suggestion in msg={}", msg);
+        assert!(
+            msg.contains("batcare"),
+            "expected suggestion in msg={}",
+            msg
+        );
     }
 
     #[test]
     fn test_man_drift_guard_every_cli_subcommand_has_embedded_page() {
         for cmd in [
-            "bios", "ec", "ecmon", "fan", "probe", "diag", "prog", "task", "run", "cal",
-            "batcare", "gui", "man",
+            "bios", "ec", "ecmon", "fan", "probe", "diag", "prog", "task", "run", "cal", "batcare",
+            "gui", "man",
         ] {
             let page = find_page(cmd)
                 .unwrap_or_else(|| panic!("CLI subcommand '{}' missing from docs/MANUAL.md", cmd));

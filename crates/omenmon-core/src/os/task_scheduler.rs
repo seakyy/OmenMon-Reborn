@@ -3,8 +3,8 @@ use crate::hw::traits::{TaskKind, TaskSchedulerBackend, TaskStatus};
 use crate::os::wmi_event::{
     PermanentSubscriptionSpec, Win32WmiSubscriptionBackend, WmiSubscriptionBackend,
 };
-use quick_xml::events::Event;
 use quick_xml::Reader;
+use quick_xml::events::Event;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::windows::process::CommandExt;
@@ -394,12 +394,10 @@ impl Win32TaskScheduler {
         let exe = std::env::current_exe().map_err(|e| {
             OmenError::Task(format!("Failed to resolve current executable path: {}", e))
         })?;
-        Ok(Self::with_runner(
-            exe,
-            DEFAULT_TASK_FOLDER,
-            Box::new(Win32SchtasksRunner),
+        Ok(
+            Self::with_runner(exe, DEFAULT_TASK_FOLDER, Box::new(Win32SchtasksRunner))
+                .with_subscription_backend(Box::new(Win32WmiSubscriptionBackend::new())),
         )
-        .with_subscription_backend(Box::new(Win32WmiSubscriptionBackend::new())))
     }
 
     /// Creates a `Win32TaskScheduler` with explicit executable path, task folder, and command runner.
@@ -479,10 +477,7 @@ impl Win32TaskScheduler {
         let xml = build_task_xml(&spec);
         let xml_bytes = encode_task_xml_utf16le(&xml);
 
-        let stage_base = self
-            .temp_dir
-            .clone()
-            .unwrap_or_else(std::env::temp_dir);
+        let stage_base = self.temp_dir.clone().unwrap_or_else(std::env::temp_dir);
 
         // Stage inside a freshly created unique subdirectory using `create_new(true)` so a
         // pre-planted symlink or race in a shared temp directory can never hijack the XML.
@@ -1103,7 +1098,12 @@ mod tests {
         scheduler.set_enabled(TaskKind::Mux, true).unwrap();
         assert!(scheduler.has_wmi_subscription(TaskKind::Key).unwrap());
         assert!(scheduler.has_wmi_subscription(TaskKind::Mux).unwrap());
-        assert!(scheduler.query_single_status(TaskKind::Key).unwrap().enabled);
+        assert!(
+            scheduler
+                .query_single_status(TaskKind::Key)
+                .unwrap()
+                .enabled
+        );
         assert!(query_single_task_enabled(&scheduler, TaskKind::Mux));
 
         // If the permanent WMI subscription is removed externally while the task XML remains,
@@ -1115,7 +1115,12 @@ mod tests {
         assert!(!query_single_task_enabled(&scheduler, TaskKind::Key));
         // Restore subscription before normal disable flow
         scheduler.set_enabled(TaskKind::Key, true).unwrap();
-        assert!(scheduler.query_single_status(TaskKind::Key).unwrap().enabled);
+        assert!(
+            scheduler
+                .query_single_status(TaskKind::Key)
+                .unwrap()
+                .enabled
+        );
 
         // Disabling Key removes its permanent WMI subscription while keeping Mux intact
         scheduler.set_enabled(TaskKind::Key, false).unwrap();

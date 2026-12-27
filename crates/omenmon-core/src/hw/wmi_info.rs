@@ -2,13 +2,13 @@ use crate::error::{BiosError, OmenError, Result};
 use crate::hw::traits::WmiSysInfo;
 use crate::os::com::{ensure_thread_com_mta, set_wmi_proxy_blanket};
 use serde::{Deserialize, Serialize};
-use windows::core::BSTR;
-use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
-use windows::Win32::System::Variant::{VariantClear, VariantInit, VT_BSTR};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::System::Variant::{VT_BSTR, VariantClear, VariantInit};
 use windows::Win32::System::Wmi::{
-    IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator, WBEM_FLAG_FORWARD_ONLY,
-    WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_INFINITE,
+    IWbemClassObject, IWbemLocator, IWbemServices, WBEM_FLAG_FORWARD_ONLY,
+    WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_INFINITE, WbemLocator,
 };
+use windows::core::BSTR;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct BaseboardInfo {
@@ -110,15 +110,14 @@ impl WmiInfo {
             }
         }
 
-        if let Some(obj) = self.query_first(
-            "SELECT Manufacturer, Model, SystemSKUNumber FROM Win32_ComputerSystem",
-        )? {
+        if let Some(obj) = self
+            .query_first("SELECT Manufacturer, Model, SystemSKUNumber FROM Win32_ComputerSystem")?
+        {
             unsafe {
                 info.system_manufacturer =
                     get_string_property(&obj, "Manufacturer").unwrap_or_default();
                 info.system_model = get_string_property(&obj, "Model").unwrap_or_default();
-                info.system_sku =
-                    get_string_property(&obj, "SystemSKUNumber").unwrap_or_default();
+                info.system_sku = get_string_property(&obj, "SystemSKUNumber").unwrap_or_default();
             }
         }
 

@@ -1,11 +1,11 @@
-use crate::args::{parse_cli_bool, TaskArgs};
+use crate::args::{TaskArgs, parse_cli_bool};
 use crate::commands::CliContext;
 use crate::error::{CliError, CliResult};
 use crate::format::create_styled_table;
 use comfy_table::Cell;
 use omenmon_core::hw::traits::TaskKind;
 use omenmon_core::os::task_scheduler::task_name;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::Write;
 
 const ALL_TASK_KINDS: [TaskKind; 3] = [TaskKind::Gui, TaskKind::Key, TaskKind::Mux];
@@ -107,7 +107,11 @@ fn query_specific_tasks_rows(ctx: &mut CliContext, kinds: &[TaskKind]) -> CliRes
             Cell::new(format!("{:?}", kind)),
             Cell::new(sched_name),
             Cell::new(if status.exists { "Yes" } else { "No" }),
-            Cell::new(if status.enabled { "Enabled" } else { "Disabled" }),
+            Cell::new(if status.enabled {
+                "Enabled"
+            } else {
+                "Disabled"
+            }),
         ]);
         rows.push(json!({
             "kind": format!("{:?}", kind),
@@ -146,7 +150,11 @@ fn apply_task_updates_rows(
                 "Scheduled task '{}' ({:?}) {}.",
                 sched_name,
                 kind,
-                if enabled { "registered/enabled" } else { "removed/disabled" }
+                if enabled {
+                    "registered/enabled"
+                } else {
+                    "removed/disabled"
+                }
             )?;
         }
         results.push(json!({

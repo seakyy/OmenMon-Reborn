@@ -1,9 +1,9 @@
-use omenmon_core::config::models::{load_builtin_models, parse_models_from_xml};
 use omenmon_core::config::AppConfig;
+use omenmon_core::config::models::{load_builtin_models, parse_models_from_xml};
 use omenmon_core::error::{BiosError, ConfigError, EcError, OmenError};
 use omenmon_core::guards::battery::BatteryGlitchGuard;
 use omenmon_core::guards::power::AcFlickerGuard;
-use omenmon_core::hw::autocal::{parse_autocal_xml, AutoCalStore, FanOverride};
+use omenmon_core::hw::autocal::{AutoCalStore, FanOverride, parse_autocal_xml};
 use omenmon_core::hw::autodetector::AutoDetector;
 use omenmon_core::hw::bios::BiosSession;
 use omenmon_core::hw::bios_types::{
@@ -15,18 +15,20 @@ use omenmon_core::hw::ec_trace::EcTrace;
 use omenmon_core::hw::pawnio::PawnIoDriver;
 use omenmon_core::hw::platform::Platform;
 use omenmon_core::hw::preset::{
-    has_max_fan_freeze, FanRpmSource, PlatformPreset, RpmEncoding, TempPolicy,
+    FanRpmSource, PlatformPreset, RpmEncoding, TempPolicy, has_max_fan_freeze,
 };
 use omenmon_core::hw::traits::{EcIo, TaskKind, TaskSchedulerBackend};
 use omenmon_core::ipc::pipe::FanDataPipeServer;
-use omenmon_e2e::fixtures::{ec_dump_garbage, sample_fan_profile_xml, sample_xxe_xml, TempWorkspace};
+use omenmon_e2e::fixtures::{
+    TempWorkspace, ec_dump_garbage, sample_fan_profile_xml, sample_xxe_xml,
+};
 use omenmon_e2e::mocks::{
     MockBiosClient, MockBiosTransport, MockClock, MockEcIo, MockEcLockBackend, MockEcPortIo,
     MockTaskSchedulerBackend,
 };
 use omenmon_e2e::pipe::{
-    send_gui_ipc_message, unique_fan_data_pipe_name, unique_gui_ipc_pipe_name,
-    wait_for_fandata_clients, FanDataFrame, FanDataTestClient,
+    FanDataFrame, FanDataTestClient, send_gui_ipc_message, unique_fan_data_pipe_name,
+    unique_gui_ipc_pipe_name, wait_for_fandata_clients,
 };
 use omenmon_e2e::process::ProcessRunner;
 use omenmon_e2e::safety::assert_zero_bios_calls;
@@ -129,7 +131,10 @@ fn t2_005_fa01_malformed_xml_graceful_fallback() {
     let cfg = AppConfig::load_from_paths(Some(&bad_xml), None);
     assert_eq!(cfg.models.len(), 69);
     let fallback = cfg.get_preset_for_product("NON_EXISTENT_9999");
-    assert_eq!(fallback.fan_level_reg0, PlatformPreset::default_2022().fan_level_reg0);
+    assert_eq!(
+        fallback.fan_level_reg0,
+        PlatformPreset::default_2022().fan_level_reg0
+    );
 }
 
 // ============================================================================
@@ -148,13 +153,21 @@ fn t2_006_fa02_reject_numeric_and_empty_rpm_encoding() {
 
     let mut loader = AutoCalStore::new();
     assert!(!loader.load_from_path(&path, "?", &models).unwrap());
-    assert!(path.exists(), "Transient '?' must NOT delete OmenMon-AutoCal.xml");
+    assert!(
+        path.exists(),
+        "Transient '?' must NOT delete OmenMon-AutoCal.xml"
+    );
     assert!(!loader.load_from_path(&path, "", &models).unwrap());
-    assert!(path.exists(), "Empty ProductId must NOT delete OmenMon-AutoCal.xml");
+    assert!(
+        path.exists(),
+        "Empty ProductId must NOT delete OmenMon-AutoCal.xml"
+    );
 
     for bad in ["0", "123", "-1", "+2", "", "   ", "LittleEndian32"] {
         assert_eq!(RpmEncoding::parse_str(bad), None, "Must reject '{}'", bad);
-        let xml = format!(r#"<AutoCalibration ProductId="8BD4"><CpuFan offset="0xF1" mode="{bad}" /></AutoCalibration>"#);
+        let xml = format!(
+            r#"<AutoCalibration ProductId="8BD4"><CpuFan offset="0xF1" mode="{bad}" /></AutoCalibration>"#
+        );
         assert!(validate_autocal_xml(&xml).is_err());
     }
 }
@@ -171,18 +184,28 @@ fn t2_007_fa02_reject_out_of_range_autocal_offsets() {
 
     let mut loader = AutoCalStore::new();
     assert!(!loader.load_from_path(&path, "88D2", &models).unwrap());
-    assert!(!path.exists(), "Foreign ProductId must auto-delete OmenMon-AutoCal.xml");
+    assert!(
+        !path.exists(),
+        "Foreign ProductId must auto-delete OmenMon-AutoCal.xml"
+    );
 
     for bad_off in ["0x1FF", "256", "-5", "abc"] {
-        let xml = format!(r#"<AutoCalibration ProductId="8BD4"><CpuFan offset="{bad_off}" mode="LittleEndian16" /></AutoCalibration>"#);
-        assert!(validate_autocal_xml(&xml).is_err(), "Should reject offset '{}'", bad_off);
+        let xml = format!(
+            r#"<AutoCalibration ProductId="8BD4"><CpuFan offset="{bad_off}" mode="LittleEndian16" /></AutoCalibration>"#
+        );
+        assert!(
+            validate_autocal_xml(&xml).is_err(),
+            "Should reject offset '{}'",
+            bad_off
+        );
     }
 }
 
 /// E2E-T2-008 [FA-02]: Native >16B collision deletes sidecar whereas unknown board keeps >16B sidecar; XXE rejected.
 #[test]
 fn t2_008_fa02_reject_autocal_xxe() {
-    let xxe = r#"<!DOCTYPE a [<!ENTITY x "y">]><AutoCalibration ProductId="8BD4"></AutoCalibration>"#;
+    let xxe =
+        r#"<!DOCTYPE a [<!ENTITY x "y">]><AutoCalibration ProductId="8BD4"></AutoCalibration>"#;
     assert!(validate_autocal_xml(xxe).is_err());
     assert!(parse_autocal_xml(xxe).is_err());
 
@@ -196,7 +219,11 @@ fn t2_008_fa02_reject_autocal_xxe() {
     s.gpu = Some(FanOverride::new(0x60, RpmEncoding::LittleEndian16, 0));
     s.save_to_path(&native_path, "8A14").unwrap();
     let mut loader = AutoCalStore::new();
-    assert!(!loader.load_from_path(&native_path, "8A14", &models).unwrap());
+    assert!(
+        !loader
+            .load_from_path(&native_path, "8A14", &models)
+            .unwrap()
+    );
     assert!(!native_path.exists());
 
     // Unknown board 9ZZZ with >16B distance -> kept
@@ -218,7 +245,10 @@ fn t2_009_fa02_autocal_offset_boundaries_0_and_255() {
     s.save_to_path(&p_conflict, "8BD4").unwrap();
     let mut loader = AutoCalStore::new();
     assert!(!loader.load_from_path(&p_conflict, "8BD4", &models).unwrap());
-    assert!(!p_conflict.exists(), "KnownBoards disagreement must delete sidecar");
+    assert!(
+        !p_conflict.exists(),
+        "KnownBoards disagreement must delete sidecar"
+    );
 
     let xml = r#"<AutoCalibration ProductId="9ZZ1">
         <CpuFan offset="0x00" mode="LittleEndian16" />
@@ -252,7 +282,13 @@ fn t2_011_fa03_temp_policy_rejects_invalid_strings() {
     store.save_to_path(&ac_path, "8A14").unwrap();
 
     let ec = Arc::new(MockEcIo::new([0u8; 256])); // both 0x2E and 0x2F == 0
-    let plat = Platform::from_config_and_interfaces("8A14", &AppConfig::default(), None, Some(ec), Some(&ac_path));
+    let plat = Platform::from_config_and_interfaces(
+        "8A14",
+        &AppConfig::default(),
+        None,
+        Some(ec),
+        Some(&ac_path),
+    );
     assert_eq!(plat.get_fan_speeds(), (0, 0));
 
     for bad in ["", "   ", "0", "MaxOfEverything", "unknown"] {
@@ -268,7 +304,13 @@ fn t2_012_fa03_effective_max_fan_level_safe_clamping() {
     let ec = Arc::new(MockEcIo::new(regs));
     let bios = Arc::new(MockBiosClient::new("8BCD"));
     *bios.temperature.lock().unwrap() = 74;
-    let mut plat = Platform::from_config_and_interfaces("8BCD", &AppConfig::default(), Some(bios), Some(ec), None);
+    let mut plat = Platform::from_config_and_interfaces(
+        "8BCD",
+        &AppConfig::default(),
+        Some(bios),
+        Some(ec),
+        None,
+    );
     assert_eq!(plat.get_cpu_temperature(), 74);
 
     let mut p = PlatformPreset::default_2022();
@@ -285,7 +327,13 @@ fn t2_013_fa03_has_max_fan_freeze_edge_inputs() {
     regs[0x57] = 75;
     regs[0xB7] = 45;
     let ec = Arc::new(MockEcIo::new(regs));
-    let mut plat = Platform::from_config_and_interfaces("8BCD", &AppConfig::default(), None, Some(ec.clone()), None);
+    let mut plat = Platform::from_config_and_interfaces(
+        "8BCD",
+        &AppConfig::default(),
+        None,
+        Some(ec.clone()),
+        None,
+    );
     assert_eq!(plat.get_gpu_temperature(), 45);
     assert!(plat.has_observed_gpu_temperature());
 
@@ -301,9 +349,18 @@ fn t2_013_fa03_has_max_fan_freeze_edge_inputs() {
 /// E2E-T2-014 [FA-03]: FanRpmSource handles zero vs non-zero multipliers cleanly.
 #[test]
 fn t2_014_fa03_fan_rpm_source_multiplier_edge_cases() {
-    assert_eq!(FanRpmSource::new(0xB0, RpmEncoding::PeriodEncoded8, 0).effective_multiplier(), 100);
-    assert_eq!(FanRpmSource::new(0xB0, RpmEncoding::DirectMultiplier8, 1).effective_multiplier(), 1);
-    assert_eq!(FanRpmSource::new(0xB0, RpmEncoding::BiosLevelMirror, u16::MAX).effective_multiplier(), u16::MAX);
+    assert_eq!(
+        FanRpmSource::new(0xB0, RpmEncoding::PeriodEncoded8, 0).effective_multiplier(),
+        100
+    );
+    assert_eq!(
+        FanRpmSource::new(0xB0, RpmEncoding::DirectMultiplier8, 1).effective_multiplier(),
+        1
+    );
+    assert_eq!(
+        FanRpmSource::new(0xB0, RpmEncoding::BiosLevelMirror, u16::MAX).effective_multiplier(),
+        u16::MAX
+    );
 }
 
 /// E2E-T2-015 [FA-03]: AppConfig::get_preset_for_product falls back to 2022 preset on empty or "?" product ID.
@@ -433,8 +490,14 @@ fn t2_024_fa05_fan_profile_rejects_empty_levels_or_missing_program() {
 fn t2_025_fa05_capability_has_max_fan_freeze_clamps_ceiling() {
     let mut cfg = AppConfig::default();
     let p_xml = sample_fan_profile_xml("Power");
-    assert_eq!(cfg.import_fan_program_from_str(&p_xml).unwrap(), "Power (1)");
-    assert_eq!(cfg.import_fan_program_from_str(&p_xml).unwrap(), "Power (2)");
+    assert_eq!(
+        cfg.import_fan_program_from_str(&p_xml).unwrap(),
+        "Power (1)"
+    );
+    assert_eq!(
+        cfg.import_fan_program_from_str(&p_xml).unwrap(),
+        "Power (2)"
+    );
 
     let mut p = PlatformPreset::default_2022();
     p.product_id = "8BCD".into();
@@ -465,7 +528,10 @@ fn t2_027_fa06_period_encoded8_zero_guard() {
     let raw_period = ec.read_byte(0xD2).unwrap();
     assert_eq!(raw_period, 0);
     // Verify RpmEncoding::PeriodEncoded8 parses cleanly and zero check prevents divide-by-zero
-    assert_eq!(RpmEncoding::parse_str("PeriodEncoded8"), Some(RpmEncoding::PeriodEncoded8));
+    assert_eq!(
+        RpmEncoding::parse_str("PeriodEncoded8"),
+        Some(RpmEncoding::PeriodEncoded8)
+    );
 }
 
 /// E2E-T2-028 [FA-06]: Readback after failed EC write leaves original register untouched.
@@ -545,9 +611,15 @@ fn t2_034_fa07_ac_flicker_guard_suppresses_brief_flicker() {
     let t0 = Instant::now();
     let orig = guard.is_on_ac();
     assert_eq!(guard.update_state(!orig, t0), None);
-    assert_eq!(guard.update_state(!orig, t0 + Duration::from_millis(4999)), None);
+    assert_eq!(
+        guard.update_state(!orig, t0 + Duration::from_millis(4999)),
+        None
+    );
     // Revert back before 5000ms elapses
-    assert_eq!(guard.update_state(orig, t0 + Duration::from_millis(4999)), None);
+    assert_eq!(
+        guard.update_state(orig, t0 + Duration::from_millis(4999)),
+        None
+    );
     assert_eq!(guard.is_on_ac(), orig);
 }
 
@@ -596,10 +668,8 @@ fn t2_037_fa08_ec_driver_io_failure_no_phantom_trace() {
 
     // 2. Failing before the first byte commits (write #3) leaves the trace completely empty.
     let port_early = MockEcPortIo::default().with_fail_after_writes(2);
-    let ec_early = EmbeddedController::with_backends(
-        Box::new(port_early),
-        Box::new(MockEcLockBackend::new()),
-    );
+    let ec_early =
+        EmbeddedController::with_backends(Box::new(port_early), Box::new(MockEcLockBackend::new()));
     let err_early = ec_early.write_word(0x2E, 0x1234).unwrap_err();
     assert!(matches!(err_early, EcError::ExecuteFailed(_)));
     assert!(ec_early.trace_snapshot().is_empty());
@@ -669,12 +739,24 @@ fn t2_041_fa09_bios_check_return_codes_force_true_vs_false() {
         );
     }
     assert!(bios.check(3, false).is_ok());
-    assert!(matches!(bios.check(3, true), Err(BiosError::CommandUnavailable)));
+    assert!(matches!(
+        bios.check(3, true),
+        Err(BiosError::CommandUnavailable)
+    ));
     assert!(bios.check(5, false).is_ok());
-    assert!(matches!(bios.check(5, true), Err(BiosError::BufferSizeInsufficient)));
-    assert!(matches!(bios.check(-1, false), Err(BiosError::ClientException)));
+    assert!(matches!(
+        bios.check(5, true),
+        Err(BiosError::BufferSizeInsufficient)
+    ));
+    assert!(matches!(
+        bios.check(-1, false),
+        Err(BiosError::ClientException)
+    ));
     assert!(bios.check(99, false).is_ok());
-    assert!(matches!(bios.check(99, true), Err(BiosError::ErrorCode(99))));
+    assert!(matches!(
+        bios.check(99, true),
+        Err(BiosError::ErrorCode(99))
+    ));
 }
 
 /// E2E-T2-042 [FA-09]: ColorTable::from_bytes(&[]) and rc=4 on get_color_table yield zone_count=0 & no color support.
@@ -836,17 +918,27 @@ fn t2_050_fa10_rapid_100_tick_burst_integrity() {
 #[test]
 fn t2_051_fa11_cli_run_invalid_task_exit_code_4_m4_parity() {
     let runner = ProcessRunner::locate_omenmon_cli().expect("Locate omenmon.exe");
-    let out = runner.run(&["-Run", "InvalidTask"]).expect("Run -Run InvalidTask");
-    assert_eq!(out.exit_code, 4, "M4 parity expects exit code 4 for InvalidTask; stderr={}", out.stderr);
+    let out = runner
+        .run(&["-Run", "InvalidTask"])
+        .expect("Run -Run InvalidTask");
+    assert_eq!(
+        out.exit_code, 4,
+        "M4 parity expects exit code 4 for InvalidTask; stderr={}",
+        out.stderr
+    );
 }
 
 /// E2E-T2-052 [FA-11]: CLI -Task Foo=true and -Task Gui=notabool reject cleanly with non-zero exit.
 #[test]
 fn t2_052_fa11_cli_task_invalid_args_rejected() {
     let runner = ProcessRunner::locate_omenmon_cli().expect("Locate omenmon.exe");
-    let o1 = runner.run(&["-Task", "Foo=true"]).expect("Run -Task Foo=true");
+    let o1 = runner
+        .run(&["-Task", "Foo=true"])
+        .expect("Run -Task Foo=true");
     assert_ne!(o1.exit_code, 0);
-    let o2 = runner.run(&["-Task", "Gui=notabool"]).expect("Run -Task Gui=notabool");
+    let o2 = runner
+        .run(&["-Task", "Gui=notabool"])
+        .expect("Run -Task Gui=notabool");
     assert_ne!(o2.exit_code, 0);
 }
 
@@ -902,10 +994,18 @@ fn t2_056_fa12_cli_probe_serial_redaction_m4_parity() {
 #[test]
 fn t2_057_fa12_cli_unknown_verb_and_flag_rejected() {
     let runner = ProcessRunner::locate_omenmon_cli().expect("Locate omenmon.exe");
-    for args in [["--bogus-flag"].as_slice(), ["-BogusVerb"].as_slice(), ["unknown_subcmd"].as_slice()] {
+    for args in [
+        ["--bogus-flag"].as_slice(),
+        ["-BogusVerb"].as_slice(),
+        ["unknown_subcmd"].as_slice(),
+    ] {
         let out = runner.run(args).expect("Run invalid CLI args");
         assert_ne!(out.exit_code, 0, "Expected non-zero exit for {:?}", args);
-        assert!(!out.stderr.trim().is_empty(), "Expected diagnostic stderr for {:?}", args);
+        assert!(
+            !out.stderr.trim().is_empty(),
+            "Expected diagnostic stderr for {:?}",
+            args
+        );
     }
 }
 
@@ -1038,9 +1138,17 @@ fn t2_063_fa13_hal_error_propagation_non_fatal() {
 #[test]
 fn t2_064_fa13_tray_and_app_icon_headers_valid() {
     let root = omenmon_e2e::fixtures::repo_root();
-    for icon in ["Resources/Icon.ico", "Resources/IconTray.ico", "Resources/IconTrayOutline.ico"] {
+    for icon in [
+        "Resources/Icon.ico",
+        "Resources/IconTray.ico",
+        "Resources/IconTrayOutline.ico",
+    ] {
         let data = std::fs::read(root.join(icon)).expect("Read icon");
-        assert!(data.starts_with(&[0x00, 0x00, 0x01, 0x00]), "Invalid ICO signature in {}", icon);
+        assert!(
+            data.starts_with(&[0x00, 0x00, 0x01, 0x00]),
+            "Invalid ICO signature in {}",
+            icon
+        );
     }
 }
 
@@ -1103,7 +1211,10 @@ fn t2_070_fa14_temp_workspace_cleans_up_on_drop() {
         assert!(ws.file_path("probe.md").is_file());
         ws.path().to_path_buf()
     };
-    assert!(!path_copy.exists(), "TempWorkspace must clean up directory on Drop");
+    assert!(
+        !path_copy.exists(),
+        "TempWorkspace must clean up directory on Drop"
+    );
 }
 
 // ============================================================================
@@ -1120,7 +1231,8 @@ fn t2_071_fa15_8e41_repeated_writes_zero_transport_calls() {
         Arc::new(MockClock::new()),
     );
     for _ in 0..5 {
-        bios.set_gpu_power(&GpuPowerData::from_level(GpuPowerLevel::Maximum)).unwrap();
+        bios.set_gpu_power(&GpuPowerData::from_level(GpuPowerLevel::Maximum))
+            .unwrap();
         bios.set_color_table(&ColorTable::default()).unwrap();
         bios.set_fan_table(&FanTable::default()).unwrap();
     }
@@ -1168,8 +1280,16 @@ fn t2_074_fa15_cold_start_embedded_models_without_sidecar() {
 #[test]
 fn t2_075_fa15_shipped_png_signatures_valid() {
     let root = omenmon_e2e::fixtures::repo_root();
-    for png in ["Resources/Keyboard.png", "Resources/KeyboardOff.png", "Resources/Logo.png"] {
+    for png in [
+        "Resources/Keyboard.png",
+        "Resources/KeyboardOff.png",
+        "Resources/Logo.png",
+    ] {
         let bytes = std::fs::read(root.join(png)).expect("Read PNG");
-        assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]), "Bad PNG header in {}", png);
+        assert!(
+            bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+            "Bad PNG header in {}",
+            png
+        );
     }
 }

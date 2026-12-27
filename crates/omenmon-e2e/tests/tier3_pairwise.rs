@@ -1,5 +1,5 @@
-use omenmon_core::config::models::load_builtin_models;
 use omenmon_core::config::AppConfig;
+use omenmon_core::config::models::load_builtin_models;
 use omenmon_core::error::EcError;
 use omenmon_core::guards::battery::BatteryGlitchGuard;
 use omenmon_core::guards::power::AcFlickerGuard;
@@ -10,22 +10,22 @@ use omenmon_core::hw::bios_types::{
     Throttling,
 };
 use omenmon_core::hw::ec::EmbeddedController;
-use omenmon_core::hw::ec_mutex::{is_ec_lock_quiet, EcQuietGuard};
+use omenmon_core::hw::ec_mutex::{EcQuietGuard, is_ec_lock_quiet};
 use omenmon_core::hw::platform::Platform;
 use omenmon_core::hw::preset::RpmEncoding;
 use omenmon_core::hw::traits::{PowerStatusSource, TaskKind, TaskSchedulerBackend, WmiSysInfo};
 use omenmon_core::ipc::pipe::FanDataPipeServer;
 use omenmon_e2e::fixtures::{
-    ec_dump_2023_layout, read_shipped_omenmon_xml, sample_fan_profile_xml,
-    sample_legacy_omenmon_toml, TempWorkspace,
+    TempWorkspace, ec_dump_2023_layout, read_shipped_omenmon_xml, sample_fan_profile_xml,
+    sample_legacy_omenmon_toml,
 };
 use omenmon_e2e::mocks::{
     MockBiosClient, MockBiosTransport, MockClock, MockEcIo, MockEcLockBackend, MockEcPortIo,
     MockPowerStatusSource, MockTaskSchedulerBackend, MockWmiSysInfo,
 };
 use omenmon_e2e::pipe::{
-    send_gui_ipc_message, unique_fan_data_pipe_name, unique_gui_ipc_pipe_name,
-    wait_for_fandata_clients, FanDataFrame, FanDataTestClient,
+    FanDataFrame, FanDataTestClient, send_gui_ipc_message, unique_fan_data_pipe_name,
+    unique_gui_ipc_pipe_name, wait_for_fandata_clients,
 };
 use omenmon_e2e::process::ProcessRunner;
 use omenmon_e2e::safety::{assert_zero_bios_calls, run_readonly_autodetect};
@@ -97,13 +97,7 @@ fn t3_002_autocal_sidecar_platform_restart_rpm() {
     let ec = Arc::new(MockEcIo::new(regs));
     let cfg = AppConfig::default();
 
-    let plat = Platform::from_config_and_interfaces(
-        "8ZZ8",
-        &cfg,
-        None,
-        Some(ec),
-        Some(&ac_path),
-    );
+    let plat = Platform::from_config_and_interfaces("8ZZ8", &cfg, None, Some(ec), Some(&ac_path));
     assert_eq!(plat.get_fan_speeds(), (3200, 3500));
 }
 
@@ -116,7 +110,11 @@ fn t3_003_fan_program_manual_xfcd_lifecycle() {
         ..Default::default()
     };
 
-    let power = cfg.fan_programs.get("Power").expect("Power program").clone();
+    let power = cfg
+        .fan_programs
+        .get("Power")
+        .expect("Power program")
+        .clone();
     assert_eq!(power.fan_mode, FanMode::Performance);
 
     let mut regs = [0u8; 256];
@@ -134,7 +132,8 @@ fn t3_003_fan_program_manual_xfcd_lifecycle() {
         None,
     );
 
-    plat.set_fan_mode(power.fan_mode).expect("Set Performance mode");
+    plat.set_fan_mode(power.fan_mode)
+        .expect("Set Performance mode");
     assert_eq!(*bios.fan_mode.lock().unwrap(), FanMode::Performance);
 
     let cpu_temp = plat.get_cpu_temperature();
@@ -163,7 +162,8 @@ fn t3_003_fan_program_manual_xfcd_lifecycle() {
 
     // Terminate restores manual off & Default fan mode
     plat.set_manual(false).expect("Restore manual off");
-    plat.set_fan_mode(FanMode::Default).expect("Restore Default");
+    plat.set_fan_mode(FanMode::Default)
+        .expect("Restore Default");
     assert!(!plat.get_manual().unwrap());
     assert_eq!(*bios.fan_mode.lock().unwrap(), FanMode::Default);
 }
@@ -175,7 +175,8 @@ fn t3_004_fan_profile_export_edit_import_ceiling_check() {
     let export_path = ws.file_path("Power.xml");
 
     let mut cfg = AppConfig::default();
-    cfg.export_fan_program("Power", &export_path).expect("Export Power");
+    cfg.export_fan_program("Power", &export_path)
+        .expect("Export Power");
     let exported_xml = ws.read_file("Power.xml").expect("Read exported");
     let parsed = validate_fan_profile_xml(&exported_xml).expect("Valid exported profile");
     assert_eq!(parsed[0].name, "Power");
@@ -323,11 +324,17 @@ fn t3_007_platform_rpm_to_win32_fandata_pipe_end_to_end() {
     server.publish(cpu2 as i32, gpu2 as i32);
     assert_eq!(
         client.read_line_json().unwrap(),
-        FanDataFrame { cpu: 3000, gpu: 2600 }
+        FanDataFrame {
+            cpu: 3000,
+            gpu: 2600
+        }
     );
     assert_eq!(
         client.read_line_json().unwrap(),
-        FanDataFrame { cpu: 4200, gpu: 4700 }
+        FanDataFrame {
+            cpu: 4200,
+            gpu: 4700
+        }
     );
     server.stop();
 }
@@ -346,7 +353,13 @@ fn t3_008_cli_gui_help_and_ipc_control_dispatch() {
     let server = IpcServer::with_pipe_name(&pipe_name, move |cmd| {
         rx_cb.lock().unwrap().push(cmd);
     });
-    for msg in ["toggle\n", "fanmode=performance\n", "fanmax=1\n", "minimize\n", "quit\n"] {
+    for msg in [
+        "toggle\n",
+        "fanmode=performance\n",
+        "fanmax=1\n",
+        "minimize\n",
+        "quit\n",
+    ] {
         assert_eq!(send_gui_ipc_message(&pipe_name, msg).unwrap(), "OK\n");
     }
     let rx = received.lock().unwrap().clone();
@@ -454,7 +467,8 @@ fn t3_012_transcend_14_8e41_safe_session() {
 
     // All 12 protected BIOS ops must make zero BiosTransport calls
     let _ = bios.get_gpu_power().unwrap();
-    bios.set_gpu_power(&GpuPowerData::from_level(GpuPowerLevel::Maximum)).unwrap();
+    bios.set_gpu_power(&GpuPowerData::from_level(GpuPowerLevel::Maximum))
+        .unwrap();
     let _ = bios.get_fan_table().unwrap();
     bios.set_fan_table(&FanTable::default()).unwrap();
     assert_eq!(bios.get_throttling().unwrap(), Throttling::Unknown);
@@ -492,9 +506,15 @@ fn t3_013_poisoned_autocal_self_heal_pipeline() {
     s2.cpu = Some(FanOverride::new(0xB0, RpmEncoding::LittleEndian16, 0));
     s2.save_to_path(&p2, "8BD4").unwrap();
     let plat2 = Platform::from_config_and_interfaces("8BD4", &cfg, None, None, Some(&p2));
-    assert!(!p2.exists(), "KnownBoards conflict must auto-delete sidecar");
+    assert!(
+        !p2.exists(),
+        "KnownBoards conflict must auto-delete sidecar"
+    );
     assert_eq!(plat2.fan_rpm_sources[0].reg, 0x11);
-    assert_eq!(plat2.fan_rpm_sources[0].encoding, RpmEncoding::DirectMultiplier8);
+    assert_eq!(
+        plat2.fan_rpm_sources[0].encoding,
+        RpmEncoding::DirectMultiplier8
+    );
 
     // 3. Mirror collision on native 8A14 (CpuFan=0xB2 collides with native GPU=0xB2) -> auto-deleted
     let p3 = ws.file_path("p3.xml");
@@ -539,7 +559,8 @@ fn t3_014_four_zone_rgb_preserve_and_preset_cycling() {
         ],
     };
     table.zones[KbdZone::Wasd as usize] = RgbColor::new(0xFF, 0x00, 0x00);
-    bios.set_color_table(&table).expect("Write updated ColorTable");
+    bios.set_color_table(&table)
+        .expect("Write updated ColorTable");
 
     let calls = transport.calls();
     let last = calls.last().expect("Last BIOS call");
@@ -555,7 +576,9 @@ fn t3_014_four_zone_rgb_preserve_and_preset_cycling() {
 fn t3_015_legacy_toml_upgrade_curve_import_and_xml_reload() {
     let ws = TempWorkspace::new().expect("TempWorkspace");
     let xml_path = ws.file_path("OmenMon.xml");
-    let toml_path = ws.write_file("omenmon.toml", sample_legacy_omenmon_toml()).unwrap();
+    let toml_path = ws
+        .write_file("omenmon.toml", sample_legacy_omenmon_toml())
+        .unwrap();
 
     // Step 1: Boot with absent OmenMon.xml -> migrates omenmon.toml
     let mut cfg = AppConfig::load_from_paths(Some(&xml_path), Some(&toml_path));
@@ -581,10 +604,7 @@ fn t3_015_legacy_toml_upgrade_curve_import_and_xml_reload() {
 #[test]
 fn t3_016_resume_grace_mutex_timeout_and_quiet_guard() {
     let lock = MockEcLockBackend::new().with_timeout(true);
-    let ec = EmbeddedController::with_backends(
-        Box::new(MockEcPortIo::default()),
-        Box::new(lock),
-    );
+    let ec = EmbeddedController::with_backends(Box::new(MockEcPortIo::default()), Box::new(lock));
 
     ec.notify_resume(15);
     assert!(ec.is_in_resume_grace());

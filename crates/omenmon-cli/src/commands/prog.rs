@@ -6,7 +6,7 @@ use comfy_table::Cell;
 use omenmon_core::config::AppConfig;
 use omenmon_core::hw::fan_program::{FanProgramRunner, TickOutcome};
 use omenmon_core::hw::platform::Platform;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -168,7 +168,8 @@ fn split_export_spec(spec: &str) -> CliResult<(&str, &str)> {
 }
 
 fn list_programs(ctx: &mut CliContext) -> CliResult<Value> {
-    let mut table = create_styled_table(&["Program", "Role", "Fan Mode", "GPU Power", "Curve Points"]);
+    let mut table =
+        create_styled_table(&["Program", "Role", "Fan Mode", "GPU Power", "Curve Points"]);
     let mut list_json = Vec::new();
 
     for (name, prog) in &ctx.config.fan_programs {
@@ -218,10 +219,7 @@ fn list_programs(ctx: &mut CliContext) -> CliResult<Value> {
 /// Applies a single tick of the named fan program (`--once` or headless `-Run Prog`).
 pub fn activate_program(ctx: &mut CliContext, name: &str) -> CliResult<Value> {
     let matched_name = resolve_program_name(&ctx.config, name).ok_or_else(|| {
-        CliError::Config(format!(
-            "Fan program '{}' not found in configuration",
-            name
-        ))
+        CliError::Config(format!("Fan program '{}' not found in configuration", name))
     })?;
 
     let platform = ctx.build_platform();
@@ -298,10 +296,7 @@ impl Drop for ProgramTerminateGuard<'_> {
 /// `<UpdateProgramInterval>` seconds and cleanly restoring hardware defaults on Ctrl+C.
 pub fn run_program_continuous(ctx: &mut CliContext, name: &str) -> CliResult<Value> {
     let matched_name = resolve_program_name(&ctx.config, name).ok_or_else(|| {
-        CliError::Config(format!(
-            "Fan program '{}' not found in configuration",
-            name
-        ))
+        CliError::Config(format!("Fan program '{}' not found in configuration", name))
     })?;
 
     let platform = ctx.build_platform();
@@ -797,7 +792,10 @@ mod tests {
         assert_eq!(ok["transient_errors"], 1);
         assert_eq!(ok["updates"], 2);
         assert_eq!(ok["restored"], true);
-        assert!(err1.as_string().contains("transient fan program update error (1/5)"));
+        assert!(
+            err1.as_string()
+                .contains("transient fan program update error (1/5)")
+        );
 
         // 2. Reaching MAX_CONSECUTIVE_PROG_ERRORS aborts cleanly and restores hardware
         let mut regs_abort = regs;

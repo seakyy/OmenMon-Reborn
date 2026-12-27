@@ -1,0 +1,37 @@
+# Normalize line endings across Linux and Windows checkouts (including CI runners
+# with core.autocrlf=true) so rustfmt, include_str!(), and checksums stay deterministic.
+* text=auto eol=lf
+
+# Source, UI, Config, Documentation, Manifest & Workflow files -> LF
+*.rs            text eol=lf
+*.slint         text eol=lf
+*.toml          text eol=lf
+*.lock          text eol=lf
+*.md            text eol=lf
+*.yml           text eol=lf
+*.yaml          text eol=lf
+*.json          text eol=lf
+*.xml           text eol=lf
+*.manifest      text eol=lf
+*.sh            text eol=lf
+*.ps1           text eol=lf
+*.txt           text eol=lf
+.gitattributes  text eol=lf
+.gitignore      text eol=lf
+
+# Windows batch scripts require CRLF
+*.bat           text eol=crlf
+*.cmd           text eol=crlf
+
+# Binary assets — never rewrite line endings or diff as text
+*.bin           binary
+*.ttf           binary
+*.otf           binary
+*.png           binary
+*.ico           binary
+*.jpg           binary
+*.jpeg          binary
+*.zip           binary
+*.exe           binary
+*.dll           binary
+*.pfx           binary

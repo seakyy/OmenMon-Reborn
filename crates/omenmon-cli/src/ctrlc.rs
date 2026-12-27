@@ -1,11 +1,11 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use windows::core::BOOL;
 use windows::Win32::System::Console::{
-    SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT, CTRL_LOGOFF_EVENT,
-    CTRL_SHUTDOWN_EVENT,
+    CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
+    SetConsoleCtrlHandler,
 };
+use windows::core::BOOL;
 
 /// Maximum duration the Win32 console control handler waits for active `prog`/`cal`/`ecmon`
 /// teardown before returning on `CTRL_CLOSE_EVENT`, `CTRL_LOGOFF_EVENT`, or `CTRL_SHUTDOWN_EVENT`.
@@ -162,8 +162,7 @@ mod tests {
 
         for event in [CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT, CTRL_CLOSE_EVENT] {
             let flag = Arc::new(AtomicBool::new(false));
-            let ctrlc =
-                CtrlCGuard::install_with_timeout(Arc::clone(&flag), Duration::from_secs(2));
+            let ctrlc = CtrlCGuard::install_with_timeout(Arc::clone(&flag), Duration::from_secs(2));
 
             let teardown_completed = Arc::new(AtomicBool::new(false));
             let teardown_clone = Arc::clone(&teardown_completed);

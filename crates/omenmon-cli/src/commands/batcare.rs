@@ -4,9 +4,9 @@ use crate::error::{CliError, CliResult};
 use crate::format::create_styled_table;
 use comfy_table::Cell;
 use omenmon_core::hw::battery_care::{
-    legacy_get_battery_care, legacy_set_battery_care, BatteryCareLimit,
+    BatteryCareLimit, legacy_get_battery_care, legacy_set_battery_care,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::Write;
 
 fn resolve_bios_password(ctx: &mut CliContext, args: &BatcareArgs) -> CliResult<Option<String>> {
@@ -219,7 +219,9 @@ mod tests {
             Box::new(err.clone()),
         )
         .with_battery_care(Some(bc.clone()))
-        .with_stdin(Box::new(std::io::Cursor::new(b"SuperSecretStdinPw\r\n".to_vec())));
+        .with_stdin(Box::new(std::io::Cursor::new(
+            b"SuperSecretStdinPw\r\n".to_vec(),
+        )));
 
         let res = execute_batcare_command(
             &mut ctx,

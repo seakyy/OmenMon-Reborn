@@ -32,7 +32,10 @@ impl ProcessRunner {
     /// Strict safety gate: blocks any mutating EC/BIOS/Fan/Task/Prog/EcMon/Gui invocation.
     pub fn validate_args_safe(args: &[&str]) -> Result<()> {
         if args.is_empty() {
-            return Err("Blocked empty CLI invocation (defaults to live Platform::new() hardware probe)".into());
+            return Err(
+                "Blocked empty CLI invocation (defaults to live Platform::new() hardware probe)"
+                    .into(),
+            );
         }
 
         for arg in args {
@@ -62,7 +65,10 @@ impl ProcessRunner {
             )
         {
             if args[0] == "-v" {
-                return Err("Blocked bare `-v` (verbose with no subcommand executes live hardware path)".into());
+                return Err(
+                    "Blocked bare `-v` (verbose with no subcommand executes live hardware path)"
+                        .into(),
+                );
             }
             return Ok(());
         }
@@ -70,8 +76,8 @@ impl ProcessRunner {
         // 2. Any subcommand followed by `--help` or `-h` (optionally preceded by `-v`/`--verbose`)
         let known_subcommands = [
             "bios", "-bios", "ec", "-ec", "ecmon", "-ecmon", "fan", "-fan", "probe", "-probe",
-            "diag", "-diag", "gui", "-gui", "prog", "-prog", "task", "-task", "cal", "-cal",
-            "run", "-run", "batcare", "-batcare", "man", "-man",
+            "diag", "-diag", "gui", "-gui", "prog", "-prog", "task", "-task", "cal", "-cal", "run",
+            "-run", "batcare", "-batcare", "man", "-man",
         ];
         if args.len() == 2
             && known_subcommands.contains(&first.as_str())
@@ -110,7 +116,15 @@ impl ProcessRunner {
         // Reject any unexpected `-Flag` that could chain another legacy verb (e.g. `-Ec`, `-Bios`).
         if matches!(first.as_str(), "man" | "-man") {
             let allowed_man_flags = [
-                "-h", "--help", "-j", "--json", "-v", "--verbose", "--list", "--search", "--all",
+                "-h",
+                "--help",
+                "-j",
+                "--json",
+                "-v",
+                "--verbose",
+                "--list",
+                "--search",
+                "--all",
             ];
             for arg in &args[1..] {
                 let al = arg.to_ascii_lowercase();

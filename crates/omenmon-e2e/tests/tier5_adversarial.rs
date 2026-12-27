@@ -1,16 +1,16 @@
 use omenmon_core::config::models::{load_builtin_models, parse_models_from_xml};
-use omenmon_core::config::{default_message, AppConfig, FanProgramConfig, FanProgramLevelConfig};
-use omenmon_core::diag::{write_crash_log_in_dir, CRASH_LOG_MAX_FILES, REDACTED_SERIAL};
+use omenmon_core::config::{AppConfig, FanProgramConfig, FanProgramLevelConfig, default_message};
+use omenmon_core::diag::{CRASH_LOG_MAX_FILES, REDACTED_SERIAL, write_crash_log_in_dir};
 use omenmon_core::error::{EcError, EcResult, Result as CoreResult};
 use omenmon_core::guards::{
-    AcTransition, BatteryGlitchEvent, ExecutionStateBackend, PowerPolicy, ThermalPanicAction,
-    ThermalPanicGuard, ES_CONTINUOUS_FLAG, ES_SYSTEM_REQUIRED_FLAG,
+    AcTransition, BatteryGlitchEvent, ES_CONTINUOUS_FLAG, ES_SYSTEM_REQUIRED_FLAG,
+    ExecutionStateBackend, PowerPolicy, ThermalPanicAction, ThermalPanicGuard,
 };
-use omenmon_core::hw::autocal::{parse_autocal_xml, AutoCalStore};
+use omenmon_core::hw::autocal::{AutoCalStore, parse_autocal_xml};
 use omenmon_core::hw::battery_care::{
-    legacy_get_battery_care, legacy_set_battery_care, select_hp_bios_setting_value,
-    BatteryCareClient, BatteryCareLimit, BatteryCareTransport, WmiBatteryCareClient,
-    ADAPTIVE_BATTERY_EXTENDER_SETTING_NAME, BATTERY_CARE_SETTING_NAME,
+    ADAPTIVE_BATTERY_EXTENDER_SETTING_NAME, BATTERY_CARE_SETTING_NAME, BatteryCareClient,
+    BatteryCareLimit, BatteryCareTransport, WmiBatteryCareClient, legacy_get_battery_care,
+    legacy_set_battery_care, select_hp_bios_setting_value,
 };
 use omenmon_core::hw::bios::{BiosSession, BiosTransport};
 use omenmon_core::hw::bios_types::{
@@ -18,45 +18,43 @@ use omenmon_core::hw::bios_types::{
 };
 use omenmon_core::hw::ec::{EcPortIo, EcTimingConfig, EmbeddedController};
 use omenmon_core::hw::ec_diff_scanner::{
-    EcDiffScanner, ScanSample, SweepConfig, FREEZE_SAFE_TOP_PERCENT, WRITE_REGISTERS,
+    EcDiffScanner, FREEZE_SAFE_TOP_PERCENT, ScanSample, SweepConfig, WRITE_REGISTERS,
 };
 use omenmon_core::hw::ec_trace::EcTraceEntry;
 use omenmon_core::hw::fan_curve::{
-    resolve_writable_ceiling, FanCurve, FanCurveError, FanCurvePoint, LEVEL_MAX_DEFAULT,
-    LEVEL_MAX_FREEZE_SAFE,
+    FanCurve, FanCurveError, FanCurvePoint, LEVEL_MAX_DEFAULT, LEVEL_MAX_FREEZE_SAFE,
+    resolve_writable_ceiling,
 };
 use omenmon_core::hw::fan_program::FanProgramRunner;
-use omenmon_core::hw::platform::{Platform, DEFAULT_MAX_BELIEVABLE_RPM};
-use omenmon_core::hw::preset::{
-    FanRpmSource, PlatformPreset, RpmEncoding, MAX_FAN_FREEZE_BOARDS,
-};
+use omenmon_core::hw::platform::{DEFAULT_MAX_BELIEVABLE_RPM, Platform};
+use omenmon_core::hw::preset::{FanRpmSource, MAX_FAN_FREEZE_BOARDS, PlatformPreset, RpmEncoding};
 use omenmon_core::hw::traits::{EcIo, TaskKind, TaskSchedulerBackend};
 use omenmon_core::ipc::pipe::{FanDataPipeServer, MAX_PIPE_CLIENTS};
 use omenmon_core::manual;
 use omenmon_core::os::display::DisplayController;
 use omenmon_core::os::task_scheduler::{
-    build_task_xml, parse_task_enabled_from_xml, CommandOutput, SchtasksRunner, TaskDefinitionSpec,
-    Win32TaskScheduler,
+    CommandOutput, SchtasksRunner, TaskDefinitionSpec, Win32TaskScheduler, build_task_xml,
+    parse_task_enabled_from_xml,
 };
 use omenmon_core::os::wmi_event::{PermanentSubscriptionSpec, WmiSubscriptionBackend};
 use omenmon_core::split_windows_args;
-use omenmon_e2e::fixtures::{read_shipped_manifest, read_shipped_omenmon_xml, TempWorkspace};
+use omenmon_e2e::fixtures::{TempWorkspace, read_shipped_manifest, read_shipped_omenmon_xml};
 use omenmon_e2e::mocks::{
     MockBiosClient, MockBiosTransport, MockClock, MockEcIo, MockEcLockBackend, MockEcPortIo,
     MockPowerStatusSource, MockTaskSchedulerBackend, MockWmiSysInfo,
 };
 use omenmon_e2e::pipe::{
-    send_gui_ipc_message, unique_fan_data_pipe_name, unique_gui_ipc_pipe_name,
-    wait_for_fandata_clients, FanDataTestClient,
+    FanDataTestClient, send_gui_ipc_message, unique_fan_data_pipe_name, unique_gui_ipc_pipe_name,
+    wait_for_fandata_clients,
 };
 use omenmon_e2e::process::ProcessRunner;
 use omenmon_gui::actor::{ActorCommand, ActorDeps, HardwareActor};
 use omenmon_gui::help_model;
 use omenmon_gui::ipc::{IpcCommand, IpcServer};
-use omenmon_gui::state::{parse_ui_fan_mode, MonitorSnapshot, PowerEvent};
+use omenmon_gui::state::{MonitorSnapshot, PowerEvent, parse_ui_fan_mode};
 use omenmon_gui::tray::format_tray_tooltip;
 use omenmon_gui::tray_icon_gen::{
-    celsius_to_fahrenheit, format_badge_text, render_temperature_badge, DEFAULT_ICON_SIZE,
+    DEFAULT_ICON_SIZE, celsius_to_fahrenheit, format_badge_text, render_temperature_badge,
 };
 use std::collections::HashSet;
 use std::fs::OpenOptions;
@@ -350,7 +348,10 @@ fn t5_002_m3_ec_diff_scanner_freeze_safe_exclusion_and_teardown() {
         bios.ops()
     );
     // Verify RAII FanStateGuard restored prior EC & BIOS state (prior_manual=false -> auto 255/255)
-    assert_eq!(ec.get_reg(freeze_preset.manual_reg), freeze_preset.manual_value_off);
+    assert_eq!(
+        ec.get_reg(freeze_preset.manual_reg),
+        freeze_preset.manual_value_off
+    );
     assert_eq!(ec.get_reg(freeze_preset.countdown_reg), 42);
     assert_eq!(ec.get_reg(freeze_preset.fan_rate_write_reg0), 22);
     assert_eq!(ec.get_reg(freeze_preset.fan_rate_write_reg1), 24);
@@ -362,7 +363,10 @@ fn t5_002_m3_ec_diff_scanner_freeze_safe_exclusion_and_teardown() {
     let cancel = AtomicBool::new(true);
     let cancelled = scanner.run_sweep(Some(&cancel), None);
     assert!(cancelled.is_err());
-    assert_eq!(ec.get_reg(freeze_preset.manual_reg), freeze_preset.manual_value_on);
+    assert_eq!(
+        ec.get_reg(freeze_preset.manual_reg),
+        freeze_preset.manual_value_on
+    );
     assert_eq!(ec.get_reg(freeze_preset.countdown_reg), 42);
     assert_eq!(*bios.fan_levels.lock().unwrap(), (15, 17));
 
@@ -393,14 +397,21 @@ fn t5_002_m3_ec_diff_scanner_freeze_safe_exclusion_and_teardown() {
     assert!(scan.verification_used);
     assert!(scan.is_plausible());
     assert_eq!(scan.cpu_fan.as_ref().unwrap().offset, 0xB0);
-    assert_eq!(scan.cpu_fan.as_ref().unwrap().mode, RpmEncoding::LittleEndian16);
+    assert_eq!(
+        scan.cpu_fan.as_ref().unwrap().mode,
+        RpmEncoding::LittleEndian16
+    );
     assert_eq!(scan.gpu_fan.as_ref().unwrap().offset, 0xB2);
     assert!(
-        scan.all.iter().all(|c| !WRITE_REGISTERS.contains(&c.offset)),
+        scan.all
+            .iter()
+            .all(|c| !WRITE_REGISTERS.contains(&c.offset)),
         "WRITE_REGISTERS must never appear in ScanResult::all"
     );
     assert!(
-        scan.rejected_by_verification.iter().any(|c| c.offset == 0x90),
+        scan.rejected_by_verification
+            .iter()
+            .any(|c| c.offset == 0x90),
         "Non-returning monotonic counter at 0x90 must be rejected by verification"
     );
 }
@@ -523,12 +534,13 @@ fn t5_004_m3_battery_care_mock_wmi_and_legacy_0x24() {
         ("Adaptive Battery Optimizer", "*Enabled,Disabled"),
         ("Fast Boot", "*Enabled,Disabled"),
     ]));
-    let client = WmiBatteryCareClient::with_transport(Box::new(SharedBatteryTransport(
-        transport.clone(),
-    )));
+    let client =
+        WmiBatteryCareClient::with_transport(Box::new(SharedBatteryTransport(transport.clone())));
 
     // Lists only battery settings (2 of 3)
-    let battery_settings = client.list_battery_settings().expect("List battery settings");
+    let battery_settings = client
+        .list_battery_settings()
+        .expect("List battery settings");
     assert_eq!(battery_settings.len(), 2);
     assert_eq!(battery_settings[0].active_value, "80%");
 
@@ -564,10 +576,7 @@ fn t5_004_m3_battery_care_mock_wmi_and_legacy_0x24() {
     let _ = legacy_get_battery_care(&bios).expect("Legacy get");
     let expected_op = format!("send_raw(0x{:X},0x24)", BiosCmd::Default as u32);
     assert_eq!(
-        bios.ops()
-            .iter()
-            .filter(|op| *op == &expected_op)
-            .count(),
+        bios.ops().iter().filter(|op| *op == &expected_op).count(),
         2
     );
 }
@@ -575,7 +584,8 @@ fn t5_004_m3_battery_care_mock_wmi_and_legacy_0x24() {
 /// E2E-T5-005 [M3 Win32TaskScheduler]: Task Scheduler v1.2 XML structure, XML escaping, and enabled parsing.
 #[test]
 fn t5_005_m3_win32_task_scheduler_xml_and_escaping() {
-    let gui_spec = TaskDefinitionSpec::for_kind(TaskKind::Gui, r"C:\Apps & Tools\<Omen>\omenmon.exe");
+    let gui_spec =
+        TaskDefinitionSpec::for_kind(TaskKind::Gui, r"C:\Apps & Tools\<Omen>\omenmon.exe");
     let gui_xml = build_task_xml(&gui_spec);
     assert!(gui_xml.contains("<LogonTrigger>"));
     assert!(gui_xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
@@ -614,13 +624,8 @@ fn t5_006_m5_hardware_actor_scaling_4zone_rgb_and_power_events() {
             fan_data_pipe_server: false,
             ..Default::default()
         };
-        let platform = Platform::from_config_and_interfaces(
-            board_id,
-            &cfg,
-            Some(bios),
-            Some(ec),
-            None,
-        );
+        let platform =
+            Platform::from_config_and_interfaces(board_id, &cfg, Some(bios), Some(ec), None);
         ActorDeps {
             platform,
             config: cfg,
@@ -629,7 +634,10 @@ fn t5_006_m5_hardware_actor_scaling_4zone_rgb_and_power_events() {
             battery_care: None,
             display: MockDisplayController::new(165),
             task_scheduler: Some(Arc::new(MockTaskSchedulerBackend::new())),
-            wmi: Some(Arc::new(MockWmiSysInfo::with_product(board_id, "SN-SECRET-999"))),
+            wmi: Some(Arc::new(MockWmiSysInfo::with_product(
+                board_id,
+                "SN-SECRET-999",
+            ))),
             power_source: Arc::new(MockPowerStatusSource::new(true, Some(92))),
             exec_state: RecordingExecBackend::new(),
             clock: Arc::new(MockClock::new()),
@@ -671,9 +679,9 @@ fn t5_006_m5_hardware_actor_scaling_4zone_rgb_and_power_events() {
     *bios_norm.color_table.lock().unwrap() = ColorTable {
         zone_count: 3,
         zones: [
-            RgbColor::new(11, 22, 33),   // Zone 0: Right
-            RgbColor::new(44, 55, 66),   // Zone 1: Mid
-            RgbColor::new(77, 88, 99),   // Zone 2: Left
+            RgbColor::new(11, 22, 33),    // Zone 0: Right
+            RgbColor::new(44, 55, 66),    // Zone 1: Mid
+            RgbColor::new(77, 88, 99),    // Zone 2: Left
             RgbColor::new(100, 110, 120), // Zone 3: WASD
         ],
     };
@@ -775,11 +783,7 @@ fn t5_007_m5_iomon_ttf_badge_rasterization_and_extremes() {
 /// and numeric overflows are safely rejected without panics across all XML parsers.
 #[test]
 fn t5_008_adversarial_xml_xxe_truncated_and_malformed_fuzz() {
-    let deep_nested = format!(
-        "{}<OmenMon/>{}",
-        "<a>".repeat(200),
-        "</a>".repeat(200)
-    );
+    let deep_nested = format!("{}<OmenMon/>{}", "<a>".repeat(200), "</a>".repeat(200));
     let adversarial_payloads: &[&str] = &[
         "",
         "   \r\n\t  ",
@@ -799,7 +803,10 @@ fn t5_008_adversarial_xml_xxe_truncated_and_malformed_fuzz() {
     for payload in adversarial_payloads {
         // Must NEVER panic; malformed/XXE/truncated payloads return Err cleanly
         let cfg_res = AppConfig::from_xml_str(payload);
-        if payload.contains("<!DOCTYPE") || payload.trim().is_empty() || !payload.contains("</OmenMon>") {
+        if payload.contains("<!DOCTYPE")
+            || payload.trim().is_empty()
+            || !payload.contains("</OmenMon>")
+        {
             assert!(
                 cfg_res.is_err(),
                 "AppConfig::from_xml_str should reject adversarial payload: {}",
@@ -808,7 +815,10 @@ fn t5_008_adversarial_xml_xxe_truncated_and_malformed_fuzz() {
         }
 
         let models_res = parse_models_from_xml(payload);
-        if payload.contains("<!DOCTYPE") || payload.trim().is_empty() || !payload.contains("</OmenMon>") {
+        if payload.contains("<!DOCTYPE")
+            || payload.trim().is_empty()
+            || !payload.contains("</OmenMon>")
+        {
             assert!(
                 models_res.is_empty(),
                 "parse_models_from_xml should return empty map on adversarial payload"
@@ -921,8 +931,7 @@ fn t5_009_adversarial_extreme_temps_durations_and_curve_bounds() {
 fn t5_010_adversarial_concurrent_fandata_pipe_connect_disconnect_storm() {
     let pipe_name = unique_fan_data_pipe_name();
     let server = Arc::new(
-        FanDataPipeServer::with_pipe_name(&pipe_name)
-            .with_write_timeout(Duration::from_millis(25)),
+        FanDataPipeServer::with_pipe_name(&pipe_name).with_write_timeout(Duration::from_millis(25)),
     );
     server.start_listening().expect("Start FanDataPipeServer");
     server.publish(2000, 1800);
@@ -1248,7 +1257,11 @@ fn t5_012_core_tnt_opt_in_xml_roundtrip_and_ec_0xff_word_guard() {
     let mut cfg = AppConfig::default();
     for sensor in &mut cfg.temperature_sensors {
         if matches!(sensor.name.as_str(), "TNT2" | "TNT3" | "TNT4" | "TNT5") {
-            assert!(!sensor.use_flag, "{} must default to Use=false", sensor.name);
+            assert!(
+                !sensor.use_flag,
+                "{} must default to Use=false",
+                sensor.name
+            );
             sensor.use_flag = true;
         }
     }
@@ -1256,8 +1269,7 @@ fn t5_012_core_tnt_opt_in_xml_roundtrip_and_ec_0xff_word_guard() {
     let xml_text = cfg.to_xml_string().expect("Serialize OmenMon.xml");
     for name in ["TNT2", "TNT3", "TNT4", "TNT5"] {
         assert!(
-            xml_text.contains(&format!("Name=\"{}\"", name))
-                && xml_text.contains("Use=\"true\""),
+            xml_text.contains(&format!("Name=\"{}\"", name)) && xml_text.contains("Use=\"true\""),
             "Serialized XML must persist Use=\"true\" for {}",
             name
         );
@@ -1301,10 +1313,21 @@ fn t5_012_core_tnt_opt_in_xml_roundtrip_and_ec_0xff_word_guard() {
         "write_word(0xFF, 0x1234) must return EcError::InvalidRegister(0xFF, ..), got {:?}",
         write_err
     );
-    assert_eq!(lock.lock_count(), 0, "0xFF word rejection must happen before acquiring EC lock");
-    assert_eq!(port_io.write_count(), 0, "0xFF word rejection must emit zero EC port writes");
+    assert_eq!(
+        lock.lock_count(),
+        0,
+        "0xFF word rejection must happen before acquiring EC lock"
+    );
+    assert_eq!(
+        port_io.write_count(),
+        0,
+        "0xFF word rejection must emit zero EC port writes"
+    );
     let snap = port_io.regs_snapshot();
-    assert_eq!(snap[0x00], 0xAA, "EC register 0x00 must not be corrupted by 0xFF wrap");
+    assert_eq!(
+        snap[0x00], 0xAA,
+        "EC register 0x00 must not be corrupted by 0xFF wrap"
+    );
     assert_eq!(snap[0xFF], 0x55, "EC register 0xFF must remain untouched");
 }
 
@@ -1361,7 +1384,10 @@ fn t5_013_core_per_key_rgb_exclusion_and_adaptive_battery_extender() {
     )));
 
     assert_eq!(
-        client.detected_setting_name().expect("Detect setting").as_deref(),
+        client
+            .detected_setting_name()
+            .expect("Detect setting")
+            .as_deref(),
         Some(ADAPTIVE_BATTERY_EXTENDER_SETTING_NAME)
     );
     assert_eq!(
@@ -1431,7 +1457,9 @@ fn t5_014_core_task_scheduler_wmi_subscription_lifecycle() {
         );
         scheduler.set_enabled(kind, false).expect("Disable task");
         assert!(
-            !scheduler.has_wmi_subscription(kind).expect("Check sub removed"),
+            !scheduler
+                .has_wmi_subscription(kind)
+                .expect("Check sub removed"),
             "{:?} must remove its permanent WMI subscription on disable",
             kind
         );
@@ -1489,7 +1517,11 @@ fn t5_015_core_platform_fan_rates_off_max_rpm_bounds_and_atomic_locale() {
     );
 
     // 1. LE16 max_believable_rpm filter
-    assert_eq!(plat.read_fan_rpm(0), None, "LE16 > 8000 RPM must be filtered");
+    assert_eq!(
+        plat.read_fan_rpm(0),
+        None,
+        "LE16 > 8000 RPM must be filtered"
+    );
     assert_eq!(plat.read_fan_rpm(1), Some(5400));
     assert_eq!(plat.get_fan_speeds(), (0, 5400));
 
@@ -1520,9 +1552,19 @@ fn t5_015_core_platform_fan_rates_off_max_rpm_bounds_and_atomic_locale() {
         None,
     );
     plat_ec_off.set_fan_off(true).expect("Set fan off via EC");
-    assert!(plat_ec_off.get_fan_off().expect("Get fan off after EC write"));
-    plat_ec_off.set_fan_off(false).expect("Clear fan off via EC");
-    assert!(!plat_ec_off.get_fan_off().expect("Get fan off cleared via EC"));
+    assert!(
+        plat_ec_off
+            .get_fan_off()
+            .expect("Get fan off after EC write")
+    );
+    plat_ec_off
+        .set_fan_off(false)
+        .expect("Clear fan off via EC");
+    assert!(
+        !plat_ec_off
+            .get_fan_off()
+            .expect("Get fan off cleared via EC")
+    );
 
     plat.set_max_fan(true).expect("Set max fan true");
     assert!(plat.get_max_fan().expect("Get max fan"));
@@ -1688,13 +1730,8 @@ fn t5_018_gui_actor_low_ec_footprint_when_hidden_or_dashboard() {
         thermal_panic_enabled: false,
         ..Default::default()
     };
-    let platform = Platform::from_config_and_interfaces(
-        "8A4C",
-        &cfg,
-        Some(bios),
-        Some(ec.clone()),
-        None,
-    );
+    let platform =
+        Platform::from_config_and_interfaces("8A4C", &cfg, Some(bios), Some(ec.clone()), None);
     let deps = ActorDeps {
         platform,
         config: cfg,
@@ -1703,7 +1740,10 @@ fn t5_018_gui_actor_low_ec_footprint_when_hidden_or_dashboard() {
         battery_care: None,
         display: MockDisplayController::new(165),
         task_scheduler: Some(Arc::new(MockTaskSchedulerBackend::new())),
-        wmi: Some(Arc::new(MockWmiSysInfo::with_product("8A4C", "SN-HIDDEN-TEST"))),
+        wmi: Some(Arc::new(MockWmiSysInfo::with_product(
+            "8A4C",
+            "SN-HIDDEN-TEST",
+        ))),
         power_source: Arc::new(MockPowerStatusSource::new(true, Some(90))),
         exec_state: RecordingExecBackend::new(),
         clock: Arc::new(MockClock::new()),
@@ -1770,13 +1810,7 @@ fn t5_019_gui_actor_color_preset_crud_persisted_to_xml() {
 
     let ec = Arc::new(MockEcIo::new([0u8; 256]));
     let bios = Arc::new(MockBiosClient::new("8BCD"));
-    let platform = Platform::from_config_and_interfaces(
-        "8BCD",
-        &cfg,
-        Some(bios),
-        Some(ec),
-        None,
-    );
+    let platform = Platform::from_config_and_interfaces("8BCD", &cfg, Some(bios), Some(ec), None);
     let deps = ActorDeps {
         platform,
         config: cfg,
@@ -1785,7 +1819,10 @@ fn t5_019_gui_actor_color_preset_crud_persisted_to_xml() {
         battery_care: None,
         display: MockDisplayController::new(165),
         task_scheduler: Some(Arc::new(MockTaskSchedulerBackend::new())),
-        wmi: Some(Arc::new(MockWmiSysInfo::with_product("8BCD", "SN-RGB-CRUD"))),
+        wmi: Some(Arc::new(MockWmiSysInfo::with_product(
+            "8BCD",
+            "SN-RGB-CRUD",
+        ))),
         power_source: Arc::new(MockPowerStatusSource::new(true, Some(95))),
         exec_state: RecordingExecBackend::new(),
         clock: Arc::new(MockClock::new()),
@@ -1907,7 +1944,11 @@ fn t5_020_adversarial_utf8_slicing_and_integer_overflow_zero_panic() {
                 tip.chars().count(),
                 tip
             );
-            assert!(tip.ends_with("..."), "Truncated tooltip must end with '...': {:?}", tip);
+            assert!(
+                tip.ends_with("..."),
+                "Truncated tooltip must end with '...': {:?}",
+                tip
+            );
         }
     }
 }
@@ -1969,8 +2010,7 @@ fn t5_021_adversarial_ipc_stalled_client_no_deadlock_crlf_and_oversized() {
 
     // 4. Oversized >512B command (within 1024B pipe buffer) must return ERR:command too long
     let oversized = format!("fanmode={}\n", "A".repeat(700));
-    let oversized_reply =
-        send_gui_ipc_message(&pipe_name, &oversized).expect("Send >512B command");
+    let oversized_reply = send_gui_ipc_message(&pipe_name, &oversized).expect("Send >512B command");
     assert_eq!(
         oversized_reply, "ERR:command too long\n",
         "Expected ERR:command too long\\n, got {:?}",
@@ -2018,8 +2058,8 @@ fn t5_022_adversarial_fandata_pipe_max_clients_cap_and_stalled_publish() {
     assert_eq!(MAX_PIPE_CLIENTS, 16);
 
     let pipe_name = unique_fan_data_pipe_name();
-    let server = FanDataPipeServer::with_pipe_name(&pipe_name)
-        .with_write_timeout(Duration::from_millis(20));
+    let server =
+        FanDataPipeServer::with_pipe_name(&pipe_name).with_write_timeout(Duration::from_millis(20));
     server.start_listening().expect("Start FanDataPipeServer");
     server.publish(2500, 2400);
 
@@ -2079,13 +2119,8 @@ fn t5_023_gui_actor_freeze_max_release_shutdown_restore_and_reset_defaults() {
                      ec: Arc<MockEcIo>,
                      bios: Arc<MockBiosClient>|
      -> ActorDeps {
-        let platform = Platform::from_config_and_interfaces(
-            board_id,
-            &cfg,
-            Some(bios),
-            Some(ec),
-            None,
-        );
+        let platform =
+            Platform::from_config_and_interfaces(board_id, &cfg, Some(bios), Some(ec), None);
         ActorDeps {
             platform,
             config: cfg,
@@ -2094,7 +2129,10 @@ fn t5_023_gui_actor_freeze_max_release_shutdown_restore_and_reset_defaults() {
             battery_care: None,
             display: MockDisplayController::new(165),
             task_scheduler: Some(Arc::new(MockTaskSchedulerBackend::new())),
-            wmi: Some(Arc::new(MockWmiSysInfo::with_product(board_id, "SN-SAFETY"))),
+            wmi: Some(Arc::new(MockWmiSysInfo::with_product(
+                board_id,
+                "SN-SAFETY",
+            ))),
             power_source: Arc::new(MockPowerStatusSource::new(true, Some(95))),
             exec_state: RecordingExecBackend::new(),
             clock: Arc::new(MockClock::new()),
@@ -2137,7 +2175,11 @@ fn t5_023_gui_actor_freeze_max_release_shutdown_restore_and_reset_defaults() {
         let snap_off = wait_snapshot(&rx);
         assert!(!snap_off.is_fan_max);
         assert_eq!(*bios.fan_levels.lock().unwrap(), (0xFF, 0xFF));
-        assert_eq!(ec.get_reg(0x62), 0x00, "Manual mode must be released (0x00)");
+        assert_eq!(
+            ec.get_reg(0x62),
+            0x00,
+            "Manual mode must be released (0x00)"
+        );
         actor.shutdown();
     }
 
@@ -2258,7 +2300,8 @@ fn t5_023_gui_actor_freeze_max_release_shutdown_restore_and_reset_defaults() {
             }
         }
         assert_eq!(cfg.models.len(), 69);
-        cfg.save_to_path(&xml_path).expect("Seed custom OmenMon.xml");
+        cfg.save_to_path(&xml_path)
+            .expect("Seed custom OmenMon.xml");
 
         let ec = Arc::new(MockEcIo::new([0u8; 256]));
         let bios = Arc::new(MockBiosClient::new("8A4C"));
@@ -2323,7 +2366,9 @@ fn t5_024_core_autocal_singlefan_corrupt_self_heal_ec_retry1_and_rpm_caps() {
             "SingleFan {} must mirror CPU override onto GPU",
             board
         );
-        store.save_to_path(&sidecar, board).expect("Save SingleFan sidecar");
+        store
+            .save_to_path(&sidecar, board)
+            .expect("Save SingleFan sidecar");
 
         let mut reloaded = AutoCalStore::new();
         let loaded = reloaded
@@ -2345,10 +2390,17 @@ fn t5_024_core_autocal_singlefan_corrupt_self_heal_ec_retry1_and_rpm_caps() {
 
     // 2. Corrupt OmenMon-AutoCal.xml (truncated XML & invalid UTF-8 bytes) self-heals gracefully
     let corrupt_xml = ws
-        .write_file("corrupt-autocal.xml", "<AutoCalibration ProductId=\"8BCD\"><CpuFan")
+        .write_file(
+            "corrupt-autocal.xml",
+            "<AutoCalibration ProductId=\"8BCD\"><CpuFan",
+        )
         .expect("Write corrupt XML");
     let mut heal_store = AutoCalStore::new();
-    assert!(!heal_store.load_from_path(&corrupt_xml, "8BCD", &models).unwrap());
+    assert!(
+        !heal_store
+            .load_from_path(&corrupt_xml, "8BCD", &models)
+            .unwrap()
+    );
     assert!(
         !corrupt_xml.exists(),
         "Corrupt XML AutoCal sidecar must be auto-removed for self-healing"
@@ -2356,7 +2408,11 @@ fn t5_024_core_autocal_singlefan_corrupt_self_heal_ec_retry1_and_rpm_caps() {
 
     let invalid_utf8 = ws.file_path("invalid-utf8-autocal.xml");
     std::fs::write(&invalid_utf8, [0xFFu8, 0xFE, 0x00, 0x80]).expect("Write invalid UTF-8");
-    assert!(!heal_store.load_from_path(&invalid_utf8, "8BCD", &models).unwrap());
+    assert!(
+        !heal_store
+            .load_from_path(&invalid_utf8, "8BCD", &models)
+            .unwrap()
+    );
     assert!(
         !invalid_utf8.exists(),
         "Non-UTF-8 AutoCal sidecar must be auto-removed for self-healing"
@@ -2376,7 +2432,9 @@ fn t5_024_core_autocal_singlefan_corrupt_self_heal_ec_retry1_and_rpm_caps() {
         ec_timing,
     );
     assert_eq!(
-        ec_ctrl.read_word(0xB0).expect("EcRetryLimit=1 read_word must succeed"),
+        ec_ctrl
+            .read_word(0xB0)
+            .expect("EcRetryLimit=1 read_word must succeed"),
         0x1234
     );
 
@@ -2428,10 +2486,7 @@ fn t5_025_core_runner_partial_restore_split_args_crash_rotation_and_manifest() {
     let fail_flag = Arc::clone(&fail_set_fan_level);
     let transport = Arc::new(MockBiosTransport::new());
     transport.set_handler(move |cmd, cmd_type, _in_data, out_size| {
-        if cmd == BiosCmd::Default as u32
-            && cmd_type == 0x2E
-            && fail_flag.load(Ordering::SeqCst)
-        {
+        if cmd == BiosCmd::Default as u32 && cmd_type == 0x2E && fail_flag.load(Ordering::SeqCst) {
             return Ok((3, vec![])); // CommandUnavailable during restore step 1
         }
         if cmd == BiosCmd::Default as u32 && cmd_type == 0x10 {
@@ -2474,10 +2529,14 @@ fn t5_025_core_runner_partial_restore_split_args_crash_rotation_and_manifest() {
         },
     );
 
-    let plat = Platform::from_config_and_interfaces("8BCD", &cfg, Some(bios), Some(ec.clone()), None);
+    let plat =
+        Platform::from_config_and_interfaces("8BCD", &cfg, Some(bios), Some(ec.clone()), None);
     let mut runner = FanProgramRunner::new(cfg, clock);
     assert!(runner.run(&plat, "TestProg", false).expect("Start program"));
-    assert_eq!(ec.get_reg(plat.preset.manual_reg), plat.preset.manual_value_on);
+    assert_eq!(
+        ec.get_reg(plat.preset.manual_reg),
+        plat.preset.manual_value_on
+    );
 
     // Inject failure on set_fan_level(0xFF, 0xFF) right before terminate()
     transport.clear_calls();
@@ -2487,7 +2546,10 @@ fn t5_025_core_runner_partial_restore_split_args_crash_rotation_and_manifest() {
         term_res.is_err(),
         "terminate() should surface the injected set_fan_level error"
     );
-    assert!(!runner.is_enabled(), "Runner must still transition to disabled");
+    assert!(
+        !runner.is_enabled(),
+        "Runner must still transition to disabled"
+    );
     assert_eq!(
         ec.get_reg(plat.preset.manual_reg),
         plat.preset.manual_value_off,
@@ -2514,7 +2576,10 @@ fn t5_025_core_runner_partial_restore_split_args_crash_rotation_and_manifest() {
     let shipped_xml = read_shipped_omenmon_xml().expect("Read shipped OmenMon.xml");
     let shipped_cfg = AppConfig::from_xml_str(&shipped_xml).expect("Parse shipped OmenMon.xml");
     let exec_args = shipped_cfg.key_custom_action.exec_args.trim();
-    assert!(!exec_args.is_empty(), "Shipped KeyCustomAction.ExecArgs must be non-empty");
+    assert!(
+        !exec_args.is_empty(),
+        "Shipped KeyCustomAction.ExecArgs must be non-empty"
+    );
     let split = split_windows_args(exec_args);
     assert!(
         split.len() >= 8,
@@ -2524,7 +2589,10 @@ fn t5_025_core_runner_partial_restore_split_args_crash_rotation_and_manifest() {
     assert_eq!(split[0], "/c");
     assert_eq!(split[1], "start");
     assert_eq!(split[2], "/min");
-    assert_eq!(split[3], "", "Empty quoted title \"\" must be preserved as empty arg");
+    assert_eq!(
+        split[3], "",
+        "Empty quoted title \"\" must be preserved as empty arg"
+    );
     assert_eq!(split[4], "powershell");
     assert_eq!(split[5], "-WindowStyle");
     assert_eq!(split[6], "Hidden");
@@ -2656,6 +2724,7 @@ fn t5_026_manual_core_and_gui_help_model_parity() {
 
     let full_md = help_model::full_manual_markdown();
     assert_eq!(full_md, manual::FULL_MANUAL_MD);
+    let normalized_full_md = manual::normalize_line_endings(full_md);
     for page in pages {
         let blocks = help_model::build_help_blocks(page);
         assert!(
@@ -2671,7 +2740,12 @@ fn t5_026_manual_core_and_gui_help_model_parity() {
             page.topic
         );
         assert!(
-            full_md.contains(page.markdown.as_str()),
+            !page.markdown.contains('\r'),
+            "Topic '{}' raw markdown must be LF-normalized",
+            page.topic
+        );
+        assert!(
+            normalized_full_md.contains(page.markdown.as_str()),
             "Topic '{}' raw markdown must match canonical docs/MANUAL.md",
             page.topic
         );
@@ -2700,7 +2774,11 @@ fn t5_027_cli_subprocess_man_manual_suite() {
     let bios_json_out = runner
         .run(&["-Man", "bios", "--json"])
         .expect("Run omenmon -Man bios --json");
-    assert_eq!(bios_json_out.exit_code, 0, "stderr={}", bios_json_out.stderr);
+    assert_eq!(
+        bios_json_out.exit_code, 0,
+        "stderr={}",
+        bios_json_out.stderr
+    );
     let bios_val: serde_json::Value =
         serde_json::from_str(&bios_json_out.stdout).expect("Valid JSON from -Man bios --json");
     assert_eq!(bios_val["topic"], "bios");
@@ -2739,12 +2817,16 @@ fn t5_027_cli_subprocess_man_manual_suite() {
     assert!(!search_hits.as_array().unwrap().is_empty());
 
     // 6. `man --all` -> matches canonical embedded FULL_MANUAL_MD
-    let all_out = runner.run(&["man", "--all"]).expect("Run omenmon man --all");
+    let all_out = runner
+        .run(&["man", "--all"])
+        .expect("Run omenmon man --all");
     assert_eq!(all_out.exit_code, 0, "stderr={}", all_out.stderr);
     assert_eq!(all_out.stdout.trim(), manual::FULL_MANUAL_MD.trim());
 
     // 7. `man batcar` -> exit code 2 with `batcare` typo suggestion
-    let typo_out = runner.run(&["man", "batcar"]).expect("Run omenmon man batcar");
+    let typo_out = runner
+        .run(&["man", "batcar"])
+        .expect("Run omenmon man batcar");
     assert_eq!(
         typo_out.exit_code, 2,
         "Unknown topic must exit 2 (stdout={:?}, stderr={:?})",

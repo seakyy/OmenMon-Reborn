@@ -1,29 +1,29 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use omenmon_core::config::{AppConfig, FanProgramConfig, FanProgramLevelConfig};
-use omenmon_core::hw::battery_care::{BatteryCareLimit, ADAPTIVE_BATTERY_EXTENDER_SETTING_NAME};
+use omenmon_core::hw::battery_care::{ADAPTIVE_BATTERY_EXTENDER_SETTING_NAME, BatteryCareLimit};
 use omenmon_core::hw::bios_types::{AdapterStatus, FanMode, GpuPowerLevel, RgbColor, Throttling};
 use omenmon_core::hw::ec_trace::EcTraceOp;
 use omenmon_core::hw::traits::TaskKind;
 use omenmon_core::os::display::is_process_elevated;
 use omenmon_core::os::single_instance::SingleInstanceLock;
 use omenmon_core::write_crash_log;
-use omenmon_gui::actor::{copy_text_to_clipboard, ActorCommand, HardwareActor};
+use omenmon_gui::actor::{ActorCommand, HardwareActor, copy_text_to_clipboard};
 use omenmon_gui::help_model;
-use omenmon_gui::ipc::{send_ipc_command_with_retry, IpcCommand, IpcServer, IPC_PIPE_NAME};
+use omenmon_gui::ipc::{IPC_PIPE_NAME, IpcCommand, IpcServer, send_ipc_command_with_retry};
 use omenmon_gui::slint_ui::{CurvePointItem, EcByteCell, EcTraceRow, MainWindow, SensorItem};
 use omenmon_gui::state::{
-    format_color_table_hex, friendly_sensor_label, parse_color_preset, MonitorSnapshot,
-    PowerEvent, SettingsUpdate, UiAction,
+    MonitorSnapshot, PowerEvent, SettingsUpdate, UiAction, format_color_table_hex,
+    friendly_sensor_label, parse_color_preset,
 };
 use omenmon_gui::tray::{SystemTray, TrayAction, TraySettingToggle};
 use omenmon_gui::tray_icon_gen::celsius_to_fahrenheit;
 #[cfg(not(debug_assertions))]
-use omenmon_gui::win32_ui::{default_gui_log_path, RotatingLogWriter};
+use omenmon_gui::win32_ui::{RotatingLogWriter, default_gui_log_path};
 use omenmon_gui::win32_ui::{
-    apply_dark_titlebar, find_current_thread_main_hwnd, get_window_rect, is_valid_hwnd,
-    is_window_minimized, pick_open_file, pick_save_file, restore_window_rect, trim_working_set,
-    TrayBalloonNotifier,
+    TrayBalloonNotifier, apply_dark_titlebar, find_current_thread_main_hwnd, get_window_rect,
+    is_valid_hwnd, is_window_minimized, pick_open_file, pick_save_file, restore_window_rect,
+    trim_working_set,
 };
 use slint::{CloseRequestResponse, Color, ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
@@ -34,16 +34,16 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, IsIconic,
-    IsWindowVisible, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-    SetWindowPos, ShowWindow, TranslateMessage, HWND_NOTOPMOST, HWND_TOPMOST, MSG, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SW_RESTORE, SW_SHOW, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY,
-    WM_ENDSESSION, WM_POWERBROADCAST, WM_QUERYENDSESSION, WNDCLASSW, WS_OVERLAPPED,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_NOTOPMOST,
+    HWND_TOPMOST, IsIconic, IsWindowVisible, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetWindowPos,
+    ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_ENDSESSION,
+    WM_POWERBROADCAST, WM_QUERYENDSESSION, WNDCLASSW, WS_OVERLAPPED,
 };
+use windows::core::w;
 
 const PBT_APMSUSPEND: usize = 0x0004;
 const PBT_APMRESUMESUSPEND: usize = 0x0007;
@@ -282,33 +282,93 @@ impl CurveEditorState {
                 "Quiet",
                 "Minimum",
                 vec![
-                    FanProgramLevelConfig { temperature: 0, cpu_level: c(0), gpu_level: c(0) },
-                    FanProgramLevelConfig { temperature: 50, cpu_level: c(16), gpu_level: c(14) },
-                    FanProgramLevelConfig { temperature: 65, cpu_level: c(24), gpu_level: c(22) },
-                    FanProgramLevelConfig { temperature: 78, cpu_level: c(34), gpu_level: c(32) },
-                    FanProgramLevelConfig { temperature: 88, cpu_level: c(46), gpu_level: c(44) },
+                    FanProgramLevelConfig {
+                        temperature: 0,
+                        cpu_level: c(0),
+                        gpu_level: c(0),
+                    },
+                    FanProgramLevelConfig {
+                        temperature: 50,
+                        cpu_level: c(16),
+                        gpu_level: c(14),
+                    },
+                    FanProgramLevelConfig {
+                        temperature: 65,
+                        cpu_level: c(24),
+                        gpu_level: c(22),
+                    },
+                    FanProgramLevelConfig {
+                        temperature: 78,
+                        cpu_level: c(34),
+                        gpu_level: c(32),
+                    },
+                    FanProgramLevelConfig {
+                        temperature: 88,
+                        cpu_level: c(46),
+                        gpu_level: c(44),
+                    },
                 ],
             ),
             "performance" => (
                 "Performance",
                 "Maximum",
                 vec![
-                    FanProgramLevelConfig { temperature: 0, cpu_level: c(18), gpu_level: c(16) },
-                    FanProgramLevelConfig { temperature: 45, cpu_level: c(28), gpu_level: c(26) },
-                    FanProgramLevelConfig { temperature: 60, cpu_level: c(38), gpu_level: c(36) },
-                    FanProgramLevelConfig { temperature: 72, cpu_level: c(48), gpu_level: c(46) },
-                    FanProgramLevelConfig { temperature: 82, cpu_level: ceiling, gpu_level: ceiling },
+                    FanProgramLevelConfig {
+                        temperature: 0,
+                        cpu_level: c(18),
+                        gpu_level: c(16),
+                    },
+                    FanProgramLevelConfig {
+                        temperature: 45,
+                        cpu_level: c(28),
+                        gpu_level: c(26),
+                    },
+                    FanProgramLevelConfig {
+                        temperature: 60,
+                        cpu_level: c(38),
+                        gpu_level: c(36),
+                    },
+                    FanProgramLevelConfig {
+                        temperature: 72,
+                        cpu_level: c(48),
+                        gpu_level: c(46),
+                    },
+                    FanProgramLevelConfig {
+                        temperature: 82,
+                        cpu_level: ceiling,
+                        gpu_level: ceiling,
+                    },
                 ],
             ),
             _ => (
                 "Default",
                 "Medium",
                 vec![
-                    FanProgramLevelConfig { temperature: 0, cpu_level: c(12), gpu_level: c(10) },
-                    FanProgramLevelConfig { temperature: 50, cpu_level: c(22), gpu_level: c(20) },
-                    FanProgramLevelConfig { temperature: 65, cpu_level: c(34), gpu_level: c(32) },
-                    FanProgramLevelConfig { temperature: 78, cpu_level: c(44), gpu_level: c(42) },
-                    FanProgramLevelConfig { temperature: 88, cpu_level: ceiling, gpu_level: ceiling },
+                    FanProgramLevelConfig {
+                        temperature: 0,
+                        cpu_level: c(12),
+                        gpu_level: c(10),
+                    },
+                    FanProgramLevelConfig {
+                        temperature: 50,
+                        cpu_level: c(22),
+                        gpu_level: c(20),
+                    },
+                    FanProgramLevelConfig {
+                        temperature: 65,
+                        cpu_level: c(34),
+                        gpu_level: c(32),
+                    },
+                    FanProgramLevelConfig {
+                        temperature: 78,
+                        cpu_level: c(44),
+                        gpu_level: c(42),
+                    },
+                    FanProgramLevelConfig {
+                        temperature: 88,
+                        cpu_level: ceiling,
+                        gpu_level: ceiling,
+                    },
                 ],
             ),
         };
@@ -321,7 +381,14 @@ impl CurveEditorState {
         self.push_points_to_ui(window);
     }
 
-    fn begin_drag(&mut self, pen_is_gpu: bool, temp_c: u8, level: u8, ceiling: u8, window: &MainWindow) {
+    fn begin_drag(
+        &mut self,
+        pen_is_gpu: bool,
+        temp_c: u8,
+        level: u8,
+        ceiling: u8,
+        window: &MainWindow,
+    ) {
         let clamped_temp = temp_c.min(99);
         if self.points.is_empty() {
             self.points.push(FanProgramLevelConfig {
@@ -342,7 +409,14 @@ impl CurveEditorState {
         self.drag_canvas(pen_is_gpu, temp_c, level, ceiling, window);
     }
 
-    fn drag_canvas(&mut self, pen_is_gpu: bool, temp_c: u8, level: u8, ceiling: u8, window: &MainWindow) {
+    fn drag_canvas(
+        &mut self,
+        pen_is_gpu: bool,
+        temp_c: u8,
+        level: u8,
+        ceiling: u8,
+        window: &MainWindow,
+    ) {
         let clamped_temp = temp_c.min(99);
         let clamped_lvl = level.min(ceiling);
         if self.points.is_empty() {
@@ -450,11 +524,7 @@ fn sync_string_list_model(
     set_model: impl FnOnce(ModelRc<SharedString>),
 ) {
     if existing.row_count() == names.len()
-        && (0..names.len()).all(|i| {
-            existing
-                .row_data(i)
-                .is_some_and(|s| s.as_str() == names[i])
-        })
+        && (0..names.len()).all(|i| existing.row_data(i).is_some_and(|s| s.as_str() == names[i]))
     {
         return;
     }
@@ -894,11 +964,8 @@ fn init_default_ui_paths(w: &MainWindow, base_dir: &Path) {
     );
     w.set_profile_xml_path(profile_path.to_string_lossy().into_owned().into());
 
-    let diag_path = resolve_relative_ui_path(
-        w.get_diag_save_path().as_str(),
-        base_dir,
-        "OmenMon-Diag.md",
-    );
+    let diag_path =
+        resolve_relative_ui_path(w.get_diag_save_path().as_str(), base_dir, "OmenMon-Diag.md");
     w.set_diag_save_path(diag_path.to_string_lossy().into_owned().into());
 }
 
@@ -1188,12 +1255,20 @@ fn apply_snapshot_to_ui(
     });
     if history_advanced || rpm_scale_changed {
         if history_advanced {
-            let cpu_t: Vec<u16> = snap.cpu_temp_history.iter().map(|&v| u16::from(v)).collect();
+            let cpu_t: Vec<u16> = snap
+                .cpu_temp_history
+                .iter()
+                .map(|&v| u16::from(v))
+                .collect();
             let (cl, cf) = build_sparkline_paths(&cpu_t, 20.0, 100.0, 400.0, 30.0);
             w.set_cpu_temp_spark_line(cl.into());
             w.set_cpu_temp_spark_fill(cf.into());
 
-            let gpu_t: Vec<u16> = snap.gpu_temp_history.iter().map(|&v| u16::from(v)).collect();
+            let gpu_t: Vec<u16> = snap
+                .gpu_temp_history
+                .iter()
+                .map(|&v| u16::from(v))
+                .collect();
             let (gl, gf) = build_sparkline_paths(&gpu_t, 20.0, 100.0, 400.0, 30.0);
             w.set_gpu_temp_spark_line(gl.into());
             w.set_gpu_temp_spark_fill(gf.into());
@@ -1372,7 +1447,8 @@ fn apply_snapshot_to_ui(
     }) {
         w.set_battery_care_available(snap.battery_care_available);
         let setting_label = snap.battery_care_setting_name.clone().unwrap_or_default();
-        let is_abe_only = setting_label.eq_ignore_ascii_case(ADAPTIVE_BATTERY_EXTENDER_SETTING_NAME);
+        let is_abe_only =
+            setting_label.eq_ignore_ascii_case(ADAPTIVE_BATTERY_EXTENDER_SETTING_NAME);
         w.set_battery_care_setting_name(setting_label.into());
         w.set_is_adaptive_extender_only(is_abe_only);
         w.set_battery_care_str(
@@ -1568,7 +1644,9 @@ fn apply_snapshot_to_ui(
         w.set_ui_update_interval_ms(snap.config.update_monitor_interval_ms as i32);
         w.set_ui_update_interval_text(format!("{}", snap.config.update_monitor_interval_ms).into());
         w.set_advanced_mode(snap.config.advanced_mode);
-        w.set_battery_glitch_drop_pct(format!("{}", snap.config.battery_glitch_drop_percent).into());
+        w.set_battery_glitch_drop_pct(
+            format!("{}", snap.config.battery_glitch_drop_percent).into(),
+        );
         w.set_battery_glitch_hold_ms(format!("{}", snap.config.battery_glitch_hold_ms).into());
         w.set_ac_flicker_hold_ms(format!("{}", snap.config.ac_flicker_hold_ms).into());
         let panic_temp_display = if use_f {
@@ -1660,10 +1738,7 @@ fn apply_snapshot_to_ui(
     }
 
     // First-show Unknown Model Auto-Detect prompt
-    if snap.unknown_model
-        && WINDOW_VISIBLE.with(|v| *v.borrow())
-        && w.get_active_dialog() == 0
-    {
+    if snap.unknown_model && WINDOW_VISIBLE.with(|v| *v.borrow()) && w.get_active_dialog() == 0 {
         let should_prompt = UNKNOWN_MODEL_PROMPTED.with(|p| {
             let mut flag = p.borrow_mut();
             if !*flag {
@@ -1762,9 +1837,7 @@ fn collect_settings_from_ui(w: &MainWindow, base: &AppConfig) -> Result<Settings
         .as_str()
         .trim()
         .parse::<u8>()
-        .map_err(|_| {
-            "Battery Glitch drop threshold must be a whole number (1–99%).".to_string()
-        })?;
+        .map_err(|_| "Battery Glitch drop threshold must be a whole number (1–99%).".to_string())?;
     if !(1..=99).contains(&drop_pct) {
         return Err("Battery Glitch drop threshold must be between 1 and 99%.".to_string());
     }
@@ -1829,9 +1902,7 @@ fn collect_settings_from_ui(w: &MainWindow, base: &AppConfig) -> Result<Settings
             .as_str()
             .trim()
             .parse::<u8>()
-            .map_err(|_| {
-                "Thermal Panic trigger must be a whole number (60–105 °C).".to_string()
-            })?;
+            .map_err(|_| "Thermal Panic trigger must be a whole number (60–105 °C).".to_string())?;
         if !(60..=105).contains(&panic_c) {
             return Err("Thermal Panic trigger must be between 60 and 105 °C.".to_string());
         }
@@ -2004,9 +2075,7 @@ fn main() -> anyhow::Result<()> {
                 // Clear scheduled flag BEFORE draining so any snapshot published right after
                 // `take()` schedules a fresh UI wakeup (race-free, zero lost updates).
                 scheduled.store(false, Ordering::Release);
-                while let Some(snapshot) =
-                    slot.lock().unwrap_or_else(|e| e.into_inner()).take()
-                {
+                while let Some(snapshot) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
                     let prev_snap = HAS_APPLIED_FIRST_SNAPSHOT.with(|applied| {
                         let mut flag = applied.borrow_mut();
                         if *flag {
@@ -2452,10 +2521,26 @@ fn main() -> anyhow::Result<()> {
                 fan_mode: FanMode::Default,
                 gpu_power: GpuPowerLevel::Medium,
                 levels: vec![
-                    FanProgramLevelConfig { temperature: 0, cpu_level: 15.min(ceiling), gpu_level: 15.min(ceiling) },
-                    FanProgramLevelConfig { temperature: 55, cpu_level: 28.min(ceiling), gpu_level: 28.min(ceiling) },
-                    FanProgramLevelConfig { temperature: 70, cpu_level: 40.min(ceiling), gpu_level: 40.min(ceiling) },
-                    FanProgramLevelConfig { temperature: 85, cpu_level: ceiling, gpu_level: ceiling },
+                    FanProgramLevelConfig {
+                        temperature: 0,
+                        cpu_level: 15.min(ceiling),
+                        gpu_level: 15.min(ceiling),
+                    },
+                    FanProgramLevelConfig {
+                        temperature: 55,
+                        cpu_level: 28.min(ceiling),
+                        gpu_level: 28.min(ceiling),
+                    },
+                    FanProgramLevelConfig {
+                        temperature: 70,
+                        cpu_level: 40.min(ceiling),
+                        gpu_level: 40.min(ceiling),
+                    },
+                    FanProgramLevelConfig {
+                        temperature: 85,
+                        cpu_level: ceiling,
+                        gpu_level: ceiling,
+                    },
                 ],
             };
             CURVE_STATE.with(|cs| cs.borrow_mut().pending_select_name = Some(trimmed.to_string()));
@@ -2772,7 +2857,10 @@ fn main() -> anyhow::Result<()> {
                 } else {
                     Some(password.to_string())
                 };
-                let _ = tx.send(ActorCommand::SetBatteryCare { limit, password: pw });
+                let _ = tx.send(ActorCommand::SetBatteryCare {
+                    limit,
+                    password: pw,
+                });
             }
         });
     }
@@ -2893,9 +2981,10 @@ fn main() -> anyhow::Result<()> {
         let weak = main_window.as_weak();
         let tx = actor_tx.clone();
         main_window.on_ec_write_hex(move |reg_hex, val_hex| {
-            if let (Some(reg), Some(val)) =
-                (parse_hex_u8(reg_hex.as_str()), parse_hex_u8(val_hex.as_str()))
-            {
+            if let (Some(reg), Some(val)) = (
+                parse_hex_u8(reg_hex.as_str()),
+                parse_hex_u8(val_hex.as_str()),
+            ) {
                 let _ = tx.send(ActorCommand::EcWriteByte { reg, val });
             } else if let Some(w) = weak.upgrade() {
                 show_toast_and_balloon(
@@ -3257,9 +3346,9 @@ fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use slint::PhysicalSize;
     use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
     use slint::platform::{Platform, PlatformError, WindowAdapter};
-    use slint::PhysicalSize;
 
     struct BinTestPlatform;
     impl Platform for BinTestPlatform {
@@ -3277,7 +3366,10 @@ mod tests {
 
     #[test]
     fn test_parse_start_flags_supports_minimize_toggle_and_run_gui() {
-        assert_eq!(parse_start_flags(&["omenmon-gui.exe".into()]), (false, false));
+        assert_eq!(
+            parse_start_flags(&["omenmon-gui.exe".into()]),
+            (false, false)
+        );
         assert_eq!(
             parse_start_flags(&["omenmon-gui.exe".into(), "--minimize".into()]),
             (true, false)
@@ -3301,10 +3393,26 @@ mod tests {
                 fan_mode: FanMode::Performance,
                 gpu_power: GpuPowerLevel::Maximum,
                 levels: vec![
-                    FanProgramLevelConfig { temperature: 0, cpu_level: 10, gpu_level: 10 },
-                    FanProgramLevelConfig { temperature: 45, cpu_level: 20, gpu_level: 20 },
-                    FanProgramLevelConfig { temperature: 75, cpu_level: 40, gpu_level: 40 },
-                    FanProgramLevelConfig { temperature: 85, cpu_level: 50, gpu_level: 50 },
+                    FanProgramLevelConfig {
+                        temperature: 0,
+                        cpu_level: 10,
+                        gpu_level: 10,
+                    },
+                    FanProgramLevelConfig {
+                        temperature: 45,
+                        cpu_level: 20,
+                        gpu_level: 20,
+                    },
+                    FanProgramLevelConfig {
+                        temperature: 75,
+                        cpu_level: 40,
+                        gpu_level: 40,
+                    },
+                    FanProgramLevelConfig {
+                        temperature: 85,
+                        cpu_level: 50,
+                        gpu_level: 50,
+                    },
                 ],
             }],
             ..Default::default()
@@ -3352,8 +3460,16 @@ mod tests {
                 fan_mode: FanMode::Performance,
                 gpu_power: GpuPowerLevel::Maximum,
                 levels: vec![
-                    FanProgramLevelConfig { temperature: 0, cpu_level: 12, gpu_level: 12 },
-                    FanProgramLevelConfig { temperature: 70, cpu_level: 40, gpu_level: 40 },
+                    FanProgramLevelConfig {
+                        temperature: 0,
+                        cpu_level: 12,
+                        gpu_level: 12,
+                    },
+                    FanProgramLevelConfig {
+                        temperature: 70,
+                        cpu_level: 40,
+                        gpu_level: 40,
+                    },
                 ],
             }],
             ..Default::default()
@@ -3368,9 +3484,21 @@ mod tests {
             fan_mode: FanMode::Cool,
             gpu_power: GpuPowerLevel::Minimum,
             levels: vec![
-                FanProgramLevelConfig { temperature: 0, cpu_level: 5, gpu_level: 5 },
-                FanProgramLevelConfig { temperature: 60, cpu_level: 25, gpu_level: 25 },
-                FanProgramLevelConfig { temperature: 80, cpu_level: 50, gpu_level: 50 },
+                FanProgramLevelConfig {
+                    temperature: 0,
+                    cpu_level: 5,
+                    gpu_level: 5,
+                },
+                FanProgramLevelConfig {
+                    temperature: 60,
+                    cpu_level: 25,
+                    gpu_level: 25,
+                },
+                FanProgramLevelConfig {
+                    temperature: 80,
+                    cpu_level: 50,
+                    gpu_level: 50,
+                },
             ],
         }];
         w.set_curve_dirty(false);
@@ -3461,13 +3589,22 @@ mod tests {
             .downcast_ref::<VecModel<SensorItem>>()
             .unwrap() as *const VecModel<SensorItem>;
         assert_eq!(sensor_ptr_before, sensor_ptr_after);
-        assert_eq!(sensor_rc_after.row_data(0).unwrap().temp_str.as_str(), "64°C");
+        assert_eq!(
+            sensor_rc_after.row_data(0).unwrap().temp_str.as_str(),
+            "64°C"
+        );
     }
 
     #[test]
     fn test_build_sparkline_paths_bounds_and_short_input() {
-        assert_eq!(build_sparkline_paths(&[], 20.0, 100.0, 200.0, 30.0), (String::new(), String::new()));
-        assert_eq!(build_sparkline_paths(&[55], 20.0, 100.0, 200.0, 30.0), (String::new(), String::new()));
+        assert_eq!(
+            build_sparkline_paths(&[], 20.0, 100.0, 200.0, 30.0),
+            (String::new(), String::new())
+        );
+        assert_eq!(
+            build_sparkline_paths(&[55], 20.0, 100.0, 200.0, 30.0),
+            (String::new(), String::new())
+        );
 
         let (line, fill) = build_sparkline_paths(&[20, 60, 100], 20.0, 100.0, 400.0, 30.0);
         assert!(line.starts_with("M 0.0 28.0"));
@@ -3501,7 +3638,7 @@ mod tests {
         w.set_battery_glitch_drop_pct("30".into());
         w.set_use_fahrenheit(true);
         w.set_thermal_panic_temp("194".into()); // 90 °C
-        w.set_thermal_panic_hyst("9".into());   // 5 °C delta
+        w.set_thermal_panic_hyst("9".into()); // 5 °C delta
         let patch = collect_settings_from_ui(&w, &base).expect("valid Fahrenheit settings");
         assert_eq!(patch.thermal_panic_temperature, 90);
         assert_eq!(patch.thermal_panic_hysteresis, 5);
@@ -3557,7 +3694,10 @@ mod tests {
         apply_snapshot_to_ui(&w, Some(&prev), &snap, &cs, &tx);
 
         assert!(!w.get_memory_xmp_enabled(), "Failed XMP toggle must revert");
-        assert!(w.get_backlight_enabled(), "Failed backlight toggle must revert");
+        assert!(
+            w.get_backlight_enabled(),
+            "Failed backlight toggle must revert"
+        );
         assert!(!w.get_task_gui_enabled(), "Failed task toggle must revert");
         assert!(!w.get_hex_dirty(), "rgb_sync_seq bump must clear hex_dirty");
         assert_eq!(

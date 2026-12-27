@@ -1,15 +1,15 @@
 use crate::error::{EcError, EcResult};
 use crate::os::security::{OwnedSecurityAttributes, SDDL_EC_MUTEX};
 use std::cell::Cell;
-use windows::core::w;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Storage::FileSystem::SYNCHRONIZE;
 use windows::Win32::System::Threading::{
-    CreateMutexW, OpenMutexW, ReleaseMutex, WaitForSingleObject, MUTEX_MODIFY_STATE,
-    SYNCHRONIZATION_ACCESS_RIGHTS,
+    CreateMutexW, MUTEX_MODIFY_STATE, OpenMutexW, ReleaseMutex, SYNCHRONIZATION_ACCESS_RIGHTS,
+    WaitForSingleObject,
 };
+use windows::core::w;
 
 thread_local! {
     static EC_LOCK_QUIET: Cell<bool> = const { Cell::new(false) };
@@ -90,7 +90,9 @@ impl EcMutex {
 
             let handle = handle.map_err(|e| EcError::MutexOpenFailed(e.to_string()))?;
             if handle.is_invalid() {
-                return Err(EcError::MutexOpenFailed("CreateMutexW returned invalid handle".into()));
+                return Err(EcError::MutexOpenFailed(
+                    "CreateMutexW returned invalid handle".into(),
+                ));
             }
 
             Ok(Self { handle })
@@ -176,7 +178,9 @@ mod tests {
             let _guard = client.lock(500).expect("client lock");
         }
         {
-            let _guard = creator.lock(500).expect("creator lock after client release");
+            let _guard = creator
+                .lock(500)
+                .expect("creator lock after client release");
         }
     }
 }

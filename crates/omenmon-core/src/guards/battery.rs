@@ -1,9 +1,11 @@
 use crate::config::AppConfig;
 use crate::guards::{
-    is_full_power_confirmed, ExecutionStateBackend, Win32ExecutionStateBackend,
-    ES_CONTINUOUS_FLAG, ES_SYSTEM_REQUIRED_FLAG,
+    ES_CONTINUOUS_FLAG, ES_SYSTEM_REQUIRED_FLAG, ExecutionStateBackend, Win32ExecutionStateBackend,
+    is_full_power_confirmed,
 };
-use crate::hw::traits::{BiosClient, Clock, PowerStatusSource, SystemClock, Win32PowerStatusSource};
+use crate::hw::traits::{
+    BiosClient, Clock, PowerStatusSource, SystemClock, Win32PowerStatusSource,
+};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
@@ -291,13 +293,12 @@ impl BatteryGlitchGuard {
 
             // Only query BIOS/charging cross-check outside flicker hold AND while the guard
             // is actively engaged (never spam BIOS while plainly running on battery).
-            let still_on_ac_other = if !flicker_hold_active
-                && (self.prior_percent.is_some() || self.is_held_at(now))
-            {
-                is_full_power_confirmed(&status, self.bios.as_deref())
-            } else {
-                false
-            };
+            let still_on_ac_other =
+                if !flicker_hold_active && (self.prior_percent.is_some() || self.is_held_at(now)) {
+                    is_full_power_confirmed(&status, self.bios.as_deref())
+                } else {
+                    false
+                };
 
             if flicker_hold_active || still_on_ac_other {
                 effectively_on_ac = true;
@@ -768,7 +769,10 @@ mod tests {
         );
         assert!(guard.is_held());
         assert_eq!(guard.prior_percent(), Some(95));
-        assert_eq!(exec.calls(), vec![ES_CONTINUOUS_FLAG | ES_SYSTEM_REQUIRED_FLAG]);
+        assert_eq!(
+            exec.calls(),
+            vec![ES_CONTINUOUS_FLAG | ES_SYSTEM_REQUIRED_FLAG]
+        );
 
         // 5s later: still glitched at 3% -> extends hold window without re-calling Win32
         clock.advance(Duration::from_secs(5));
@@ -814,8 +818,7 @@ mod tests {
             ..Default::default()
         };
 
-        let mut guard =
-            BatteryGlitchGuard::with_backends(cfg.clone(), power, clock, exec.clone());
+        let mut guard = BatteryGlitchGuard::with_backends(cfg.clone(), power, clock, exec.clone());
 
         // Failure on OS call must NOT advance hold_always_latched bookkeeping
         assert_eq!(guard.tick(), BatteryGlitchEvent::None);
@@ -872,17 +875,27 @@ mod tests {
             ..Default::default()
         };
 
-        let mut guard =
-            BatteryGlitchGuard::with_backends(cfg.clone(), power.clone(), clock.clone(), exec.clone());
+        let mut guard = BatteryGlitchGuard::with_backends(
+            cfg.clone(),
+            power.clone(),
+            clock.clone(),
+            exec.clone(),
+        );
 
         assert_eq!(guard.tick(), BatteryGlitchEvent::None);
         clock.advance(Duration::from_secs(1));
         power.set(true, Some(5), 0);
-        assert!(matches!(guard.tick(), BatteryGlitchEvent::GlitchAsserted { .. }));
+        assert!(matches!(
+            guard.tick(),
+            BatteryGlitchEvent::GlitchAsserted { .. }
+        ));
 
         // Sustained glitch at 55s still extends
         clock.advance(Duration::from_secs(54));
-        assert!(matches!(guard.tick(), BatteryGlitchEvent::GlitchAsserted { .. }));
+        assert!(matches!(
+            guard.tick(),
+            BatteryGlitchEvent::GlitchAsserted { .. }
+        ));
 
         // Past 60s from last healthy tick -> safety timeout clears prior_percent
         clock.advance(Duration::from_secs(7));
@@ -897,11 +910,17 @@ mod tests {
         guard.tick();
         clock.advance(Duration::from_secs(1));
         power.set(true, Some(5), 0);
-        assert!(matches!(guard.tick(), BatteryGlitchEvent::GlitchAsserted { .. }));
+        assert!(matches!(
+            guard.tick(),
+            BatteryGlitchEvent::GlitchAsserted { .. }
+        ));
 
         clock.advance(Duration::from_secs(120));
         // Hold expired after 10s, so it re-asserts because disable_timeout kept glitch active
-        assert!(matches!(guard.tick(), BatteryGlitchEvent::GlitchAsserted { .. }));
+        assert!(matches!(
+            guard.tick(),
+            BatteryGlitchEvent::GlitchAsserted { .. }
+        ));
         assert_eq!(guard.prior_percent(), Some(90));
     }
 
@@ -926,14 +945,20 @@ mod tests {
         // Simultaneous AC flicker (ac_online=false) + battery torn read (95% -> 4%)
         clock.advance(Duration::from_secs(1));
         power.set(false, Some(4), 0);
-        assert!(matches!(guard.tick(), BatteryGlitchEvent::GlitchAsserted { .. }));
+        assert!(matches!(
+            guard.tick(),
+            BatteryGlitchEvent::GlitchAsserted { .. }
+        ));
         assert!(guard.is_held());
         // Inside flicker hold window -> BIOS was NOT queried
         assert_eq!(bios.adapter_calls(), 0);
 
         // After 11s (past flicker hold), BIOS smart-adapter still confirms AC -> keeps wake-lock
         clock.advance(Duration::from_secs(11));
-        assert!(matches!(guard.tick(), BatteryGlitchEvent::GlitchExtended { .. }));
+        assert!(matches!(
+            guard.tick(),
+            BatteryGlitchEvent::GlitchExtended { .. }
+        ));
         assert_eq!(bios.adapter_calls(), 1);
         assert!(guard.is_held());
 

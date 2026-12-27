@@ -1,11 +1,13 @@
 use crate::config::AppConfig;
-use crate::hw::autocal::{find_known_board, AutoCalStore, FanOverride, AUTOCAL_FILENAME};
+use crate::hw::autocal::{AUTOCAL_FILENAME, AutoCalStore, FanOverride, find_known_board};
 use crate::hw::autodetector::AutoDetector;
-use crate::hw::bios_types::{AdapterStatus, FanType, GpuMode, GpuPowerData, KbdType, SystemData, Throttling};
+use crate::hw::bios_types::{
+    AdapterStatus, FanType, GpuMode, GpuPowerData, KbdType, SystemData, Throttling,
+};
 use crate::hw::ec_trace::{EcTraceEntry, EcTraceOp};
 use crate::hw::pawnio::PawnIoDriver;
 use crate::hw::platform::Platform;
-use crate::hw::preset::{has_max_fan_freeze, is_transcend_14, FanRpmSource, PlatformPreset};
+use crate::hw::preset::{FanRpmSource, PlatformPreset, has_max_fan_freeze, is_transcend_14};
 use crate::hw::traits::{BiosClient, Clock, EcIo, SystemClock, WmiSysInfo};
 use crate::hw::wmi_info::{BaseboardInfo, SystemMetaInfo};
 use crate::os::display::is_process_elevated;
@@ -13,12 +15,12 @@ use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use windows::core::PCWSTR;
 use windows::Win32::Foundation::SYSTEMTIME;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::core::PCWSTR;
 
 /// Placeholder substituted for `serial_number` whenever `ProbeOptions::include_serial` is `false`.
 pub const REDACTED_SERIAL: &str = "[REDACTED]";
@@ -311,7 +313,9 @@ impl ProbeReport {
 
         if let Some(wmi_src) = wmi {
             match wmi_src.get_baseboard() {
-                Ok(bb) => baseboard = Some(BaseboardReport::from_baseboard(bb, opts.include_serial)),
+                Ok(bb) => {
+                    baseboard = Some(BaseboardReport::from_baseboard(bb, opts.include_serial))
+                }
                 Err(e) => baseboard_error = Some(e.to_string()),
             }
             match wmi_src.get_system_info() {
@@ -432,7 +436,11 @@ impl ProbeReport {
             let _ = writeln!(md);
             let _ = writeln!(md, "| Field | Value |");
             let _ = writeln!(md, "|-------|-------|");
-            let _ = writeln!(md, "| System | `{} {}` |", sys.system_manufacturer, sys.system_model);
+            let _ = writeln!(
+                md,
+                "| System | `{} {}` |",
+                sys.system_manufacturer, sys.system_model
+            );
             let _ = writeln!(md, "| SKU | `{}` |", sys.system_sku);
             let _ = writeln!(
                 md,
@@ -620,7 +628,10 @@ impl ProbeReport {
             let _ = writeln!(md, "## EC Registers — Delta (registers that changed)");
             let _ = writeln!(md);
             if self.ec.diff.is_empty() {
-                let _ = writeln!(md, "_No registers changed between Snapshot 1 and Snapshot 2._");
+                let _ = writeln!(
+                    md,
+                    "_No registers changed between Snapshot 1 and Snapshot 2._"
+                );
             } else {
                 let _ = writeln!(md, "| Register | Name | Snap1 | Snap2 |");
                 let _ = writeln!(md, "|----------|------|-------|-------|");
@@ -796,10 +807,18 @@ impl DiagReport {
         let _ = writeln!(md);
         let _ = writeln!(md, "| Field | Value |");
         let _ = writeln!(md, "|-------|-------|");
-        let _ = writeln!(md, "| OmenMon version | `v{}` |", self.environment.omenmon_version);
+        let _ = writeln!(
+            md,
+            "| OmenMon version | `v{}` |",
+            self.environment.omenmon_version
+        );
         let _ = writeln!(md, "| Process arch | `{}` |", self.environment.process_arch);
         let _ = writeln!(md, "| OS family | `{}` |", self.environment.os_family);
-        let _ = writeln!(md, "| Elevated (Admin) | `{}` |", self.environment.is_elevated);
+        let _ = writeln!(
+            md,
+            "| Elevated (Admin) | `{}` |",
+            self.environment.is_elevated
+        );
         if let Some(ref sys) = self.environment.system_info {
             let _ = writeln!(
                 md,
@@ -813,7 +832,11 @@ impl DiagReport {
         // Kernel Driver (PawnIO) & HVCI
         let _ = writeln!(md, "## Kernel Driver (PawnIO) & HVCI");
         let _ = writeln!(md);
-        let _ = writeln!(md, "- **EC available:** `{}`", self.driver_status.ec_available);
+        let _ = writeln!(
+            md,
+            "- **EC available:** `{}`",
+            self.driver_status.ec_available
+        );
         let _ = writeln!(
             md,
             "- **PawnIO version:** `{}`",
@@ -1143,12 +1166,7 @@ fn rotate_crash_logs(dir: &Path, max_files: usize) {
 pub fn default_diag_filename() -> String {
     let st = local_system_time();
     format_diag_filename(
-        st.wYear,
-        st.wMonth,
-        st.wDay,
-        st.wHour,
-        st.wMinute,
-        st.wSecond,
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
     )
 }
 
@@ -1187,7 +1205,9 @@ pub fn format_pawnio_version(version: u32) -> String {
 /// Safely attempts to query `PawnIoDriver::pawnio_version()`. Returns `None` if PawnIO is
 /// unavailable or the process is not elevated.
 pub fn query_pawnio_version() -> Option<u32> {
-    PawnIoDriver::open().ok().and_then(|drv| drv.pawnio_version().ok())
+    PawnIoDriver::open()
+        .ok()
+        .and_then(|drv| drv.pawnio_version().ok())
 }
 
 /// Reads the Windows HVCI (Memory Integrity) registry toggle (read-only HKLM query).
@@ -1700,22 +1720,48 @@ mod tests {
         fn last_warning(&self) -> Option<String> {
             self.warning.clone()
         }
-        fn get_temperature(&self) -> BiosResult<u8> { Ok(62) }
-        fn get_fan_count(&self) -> BiosResult<u8> { Ok(2) }
-        fn get_fan_level(&self) -> BiosResult<(u8, u8)> { Ok((28, 30)) }
-        fn set_fan_level(&self, _fan1: u8, _fan2: u8) -> BiosResult<()> { Ok(()) }
-        fn set_fan_mode(&self, _mode: FanMode) -> BiosResult<()> { Ok(()) }
-        fn get_max_fan(&self) -> BiosResult<bool> { Ok(false) }
-        fn set_max_fan(&self, _enable: bool) -> BiosResult<()> { Ok(()) }
-        fn get_fan_table(&self) -> BiosResult<FanTable> { Ok(FanTable::default()) }
-        fn set_fan_table(&self, _table: &FanTable) -> BiosResult<()> { Ok(()) }
-        fn get_fan_type(&self) -> BiosResult<u8> { Ok(0x21) }
+        fn get_temperature(&self) -> BiosResult<u8> {
+            Ok(62)
+        }
+        fn get_fan_count(&self) -> BiosResult<u8> {
+            Ok(2)
+        }
+        fn get_fan_level(&self) -> BiosResult<(u8, u8)> {
+            Ok((28, 30))
+        }
+        fn set_fan_level(&self, _fan1: u8, _fan2: u8) -> BiosResult<()> {
+            Ok(())
+        }
+        fn set_fan_mode(&self, _mode: FanMode) -> BiosResult<()> {
+            Ok(())
+        }
+        fn get_max_fan(&self) -> BiosResult<bool> {
+            Ok(false)
+        }
+        fn set_max_fan(&self, _enable: bool) -> BiosResult<()> {
+            Ok(())
+        }
+        fn get_fan_table(&self) -> BiosResult<FanTable> {
+            Ok(FanTable::default())
+        }
+        fn set_fan_table(&self, _table: &FanTable) -> BiosResult<()> {
+            Ok(())
+        }
+        fn get_fan_type(&self) -> BiosResult<u8> {
+            Ok(0x21)
+        }
         fn get_gpu_power(&self) -> BiosResult<GpuPowerData> {
             Ok(GpuPowerData::from_level(GpuPowerLevel::Maximum))
         }
-        fn set_gpu_power(&self, _power: &GpuPowerData) -> BiosResult<()> { Ok(()) }
-        fn get_gpu_mode(&self) -> BiosResult<GpuMode> { Ok(GpuMode::Hybrid) }
-        fn set_gpu_mode(&self, _mode: GpuMode) -> BiosResult<()> { Ok(()) }
+        fn set_gpu_power(&self, _power: &GpuPowerData) -> BiosResult<()> {
+            Ok(())
+        }
+        fn get_gpu_mode(&self) -> BiosResult<GpuMode> {
+            Ok(GpuMode::Hybrid)
+        }
+        fn set_gpu_mode(&self, _mode: GpuMode) -> BiosResult<()> {
+            Ok(())
+        }
         fn get_system_data(&self) -> BiosResult<SystemData> {
             Ok(SystemData {
                 thermal_policy: 1,
@@ -1724,24 +1770,60 @@ mod tests {
                 ..Default::default()
             })
         }
-        fn get_adapter(&self) -> BiosResult<AdapterStatus> { Ok(AdapterStatus::MeetsRequirement) }
-        fn get_born_date(&self) -> BiosResult<String> { Ok("20250115".into()) }
-        fn get_kbd_type(&self) -> BiosResult<KbdType> { Ok(KbdType::WithNumPad) }
-        fn has_backlight(&self) -> BiosResult<bool> { Ok(true) }
-        fn get_backlight(&self) -> BiosResult<Backlight> { Ok(Backlight::On) }
-        fn set_backlight(&self, _val: Backlight) -> BiosResult<()> { Ok(()) }
-        fn has_kbd_color_support(&self) -> BiosResult<bool> { Ok(true) }
-        fn get_color_table(&self) -> BiosResult<ColorTable> { Ok(ColorTable::default()) }
-        fn set_color_table(&self, _table: &ColorTable) -> BiosResult<()> { Ok(()) }
-        fn get_anim_table(&self) -> BiosResult<AnimTable> { Ok(AnimTable::default()) }
-        fn set_anim_table(&self, _table: &AnimTable) -> BiosResult<()> { Ok(()) }
-        fn set_cpu_power(&self, _power: &CpuPowerData) -> BiosResult<()> { Ok(()) }
-        fn has_overclock(&self) -> BiosResult<u8> { Ok(1) }
-        fn has_memory_overclock(&self) -> BiosResult<u8> { Ok(0) }
-        fn set_memory_xmp(&self, _enable: bool) -> BiosResult<()> { Ok(()) }
-        fn has_undervolt_bios(&self) -> BiosResult<u8> { Ok(0) }
-        fn get_throttling(&self) -> BiosResult<Throttling> { Ok(Throttling::Default) }
-        fn set_idle(&self, _on: bool) -> BiosResult<()> { Ok(()) }
+        fn get_adapter(&self) -> BiosResult<AdapterStatus> {
+            Ok(AdapterStatus::MeetsRequirement)
+        }
+        fn get_born_date(&self) -> BiosResult<String> {
+            Ok("20250115".into())
+        }
+        fn get_kbd_type(&self) -> BiosResult<KbdType> {
+            Ok(KbdType::WithNumPad)
+        }
+        fn has_backlight(&self) -> BiosResult<bool> {
+            Ok(true)
+        }
+        fn get_backlight(&self) -> BiosResult<Backlight> {
+            Ok(Backlight::On)
+        }
+        fn set_backlight(&self, _val: Backlight) -> BiosResult<()> {
+            Ok(())
+        }
+        fn has_kbd_color_support(&self) -> BiosResult<bool> {
+            Ok(true)
+        }
+        fn get_color_table(&self) -> BiosResult<ColorTable> {
+            Ok(ColorTable::default())
+        }
+        fn set_color_table(&self, _table: &ColorTable) -> BiosResult<()> {
+            Ok(())
+        }
+        fn get_anim_table(&self) -> BiosResult<AnimTable> {
+            Ok(AnimTable::default())
+        }
+        fn set_anim_table(&self, _table: &AnimTable) -> BiosResult<()> {
+            Ok(())
+        }
+        fn set_cpu_power(&self, _power: &CpuPowerData) -> BiosResult<()> {
+            Ok(())
+        }
+        fn has_overclock(&self) -> BiosResult<u8> {
+            Ok(1)
+        }
+        fn has_memory_overclock(&self) -> BiosResult<u8> {
+            Ok(0)
+        }
+        fn set_memory_xmp(&self, _enable: bool) -> BiosResult<()> {
+            Ok(())
+        }
+        fn has_undervolt_bios(&self) -> BiosResult<u8> {
+            Ok(0)
+        }
+        fn get_throttling(&self) -> BiosResult<Throttling> {
+            Ok(Throttling::Default)
+        }
+        fn set_idle(&self, _on: bool) -> BiosResult<()> {
+            Ok(())
+        }
     }
 
     struct MockEcSequence {
@@ -1762,8 +1844,12 @@ mod tests {
                 d[reg.wrapping_add(1) as usize],
             ]))
         }
-        fn write_byte(&self, _reg: u8, _val: u8) -> EcResult<()> { Ok(()) }
-        fn write_word(&self, _reg: u8, _val: u16) -> EcResult<()> { Ok(()) }
+        fn write_byte(&self, _reg: u8, _val: u8) -> EcResult<()> {
+            Ok(())
+        }
+        fn write_word(&self, _reg: u8, _val: u16) -> EcResult<()> {
+            Ok(())
+        }
         fn dump(&self) -> EcResult<[u8; 256]> {
             let idx = self.dump_idx.fetch_add(1, Ordering::SeqCst);
             Ok(self.dumps[idx.min(self.dumps.len() - 1)])
@@ -1771,7 +1857,9 @@ mod tests {
         fn trace_snapshot(&self) -> Vec<EcTraceEntry> {
             self.trace.clone()
         }
-        fn is_in_resume_grace(&self) -> bool { false }
+        fn is_in_resume_grace(&self) -> bool {
+            false
+        }
         fn notify_resume(&self, _secs: u64) {}
         fn lock_timeout_count(&self) -> u64 {
             self.lock_timeouts
@@ -1853,22 +1941,29 @@ mod tests {
             include_ec_diff: true,
             ec_diff_duration_ms: 5_000,
         };
-        let report = ProbeReport::build_with_env(
-            None,
-            Some(&ec),
-            None,
-            None,
-            &cfg,
-            opts,
-            None,
-            &clock,
-        );
+        let report =
+            ProbeReport::build_with_env(None, Some(&ec), None, None, &cfg, opts, None, &clock);
 
         assert!(report.ec.available);
-        assert_eq!(*clock.sleeps.lock().unwrap(), vec![Duration::from_millis(5_000)]);
+        assert_eq!(
+            *clock.sleeps.lock().unwrap(),
+            vec![Duration::from_millis(5_000)]
+        );
         assert_eq!(report.ec.diff.len(), 3);
-        assert!(report.ec.diff.iter().any(|d| d.register == 0x57 && d.name == "CPUT" && d.before == 52 && d.after == 58));
-        assert!(report.ec.diff.iter().any(|d| d.register == 0xB7 && d.name == "GPTM" && d.before == 0 && d.after == 61));
+        assert!(
+            report
+                .ec
+                .diff
+                .iter()
+                .any(|d| d.register == 0x57 && d.name == "CPUT" && d.before == 52 && d.after == 58)
+        );
+        assert!(
+            report
+                .ec
+                .diff
+                .iter()
+                .any(|d| d.register == 0xB7 && d.name == "GPTM" && d.before == 0 && d.after == 61)
+        );
 
         let md = report.to_markdown();
         assert!(md.contains("EC Registers — Snapshot 1"));
@@ -2053,12 +2148,14 @@ mod tests {
             &clock,
         );
         assert!(!probe.preset_resolution.in_xml_db);
-        assert!(probe
-            .preset_resolution
-            .auto_detected_layout
-            .as_deref()
-            .unwrap_or("")
-            .contains("2023+"));
+        assert!(
+            probe
+                .preset_resolution
+                .auto_detected_layout
+                .as_deref()
+                .unwrap_or("")
+                .contains("2023+")
+        );
         assert_eq!(probe.preset_resolution.preset.fan_level_reg0, 0x11);
         assert_eq!(
             probe.baseboard.as_ref().unwrap().serial_number,
@@ -2087,7 +2184,11 @@ mod tests {
             &clock,
         );
         assert_eq!(
-            diag_default.probe.preset_resolution.autocal_sidecar_path.as_deref(),
+            diag_default
+                .probe
+                .preset_resolution
+                .autocal_sidecar_path
+                .as_deref(),
             Some("OmenMon-AutoCal.xml")
         );
         assert_eq!(
@@ -2117,7 +2218,11 @@ mod tests {
             &clock,
         );
         assert_eq!(
-            diag_full.probe.preset_resolution.autocal_sidecar_path.as_deref(),
+            diag_full
+                .probe
+                .preset_resolution
+                .autocal_sidecar_path
+                .as_deref(),
             Some(r"C:\Users\alice\Desktop\OmenMon\OmenMon-AutoCal.xml")
         );
         assert_eq!(
@@ -2165,16 +2270,34 @@ mod tests {
     fn test_diag_env_options_reuses_cached_ec_pawnio_version() {
         struct CachedVerEc;
         impl EcIo for CachedVerEc {
-            fn read_byte(&self, _reg: u8) -> crate::error::EcResult<u8> { Ok(0) }
-            fn read_word(&self, _reg: u8) -> crate::error::EcResult<u16> { Ok(0) }
-            fn write_byte(&self, _reg: u8, _val: u8) -> crate::error::EcResult<()> { Ok(()) }
-            fn write_word(&self, _reg: u8, _val: u16) -> crate::error::EcResult<()> { Ok(()) }
-            fn dump(&self) -> crate::error::EcResult<[u8; 256]> { Ok([0u8; 256]) }
-            fn trace_snapshot(&self) -> Vec<EcTraceEntry> { Vec::new() }
-            fn is_in_resume_grace(&self) -> bool { false }
+            fn read_byte(&self, _reg: u8) -> crate::error::EcResult<u8> {
+                Ok(0)
+            }
+            fn read_word(&self, _reg: u8) -> crate::error::EcResult<u16> {
+                Ok(0)
+            }
+            fn write_byte(&self, _reg: u8, _val: u8) -> crate::error::EcResult<()> {
+                Ok(())
+            }
+            fn write_word(&self, _reg: u8, _val: u16) -> crate::error::EcResult<()> {
+                Ok(())
+            }
+            fn dump(&self) -> crate::error::EcResult<[u8; 256]> {
+                Ok([0u8; 256])
+            }
+            fn trace_snapshot(&self) -> Vec<EcTraceEntry> {
+                Vec::new()
+            }
+            fn is_in_resume_grace(&self) -> bool {
+                false
+            }
             fn notify_resume(&self, _secs: u64) {}
-            fn lock_timeout_count(&self) -> u64 { 0 }
-            fn pawnio_version(&self) -> Option<u32> { Some(0x0002_0103) }
+            fn lock_timeout_count(&self) -> u64 {
+                0
+            }
+            fn pawnio_version(&self) -> Option<u32> {
+                Some(0x0002_0103)
+            }
         }
 
         let ec = CachedVerEc;

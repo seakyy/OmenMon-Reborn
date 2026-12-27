@@ -34,7 +34,11 @@ impl AutoDetector {
         // Layout B — 2023+ (Victus/Omen 16 2023+): FanLevel at 0x11/0x12
         // CPUT at 0x57 is 0xFF or 0x0F (firmware string overlap) and level at 0x11 is plausible
         if (cput == 0xFF || cput == 0x0F) && level_2023_plausible {
-            return Some(Self::from_template(product_id, default_2023, "2023+ layout"));
+            return Some(Self::from_template(
+                product_id,
+                default_2023,
+                "2023+ layout",
+            ));
         }
 
         // Layout C — CPUT ambiguous: disambiguate on which setpoint register is plausible
@@ -127,7 +131,7 @@ mod tests {
     fn test_detect_2023_layout() {
         let mut dump = [0u8; 256];
         dump[0x57] = 0xFF; // CPUT overlapping firmware string
-        dump[0x11] = 18;   // FanLevel at 0x11 <= 55
+        dump[0x11] = 18; // FanLevel at 0x11 <= 55
 
         let detected = AutoDetector::detect_heuristic(&dump, "8B00");
         assert!(detected.is_some());
@@ -140,9 +144,9 @@ mod tests {
     #[test]
     fn test_detect_ambiguous_cput_fallback() {
         let mut dump = [0u8; 256];
-        dump[0x57] = 110;  // Implausible CPUT > 95°C
-        dump[0x34] = 25;   // 2022 level plausible
-        dump[0x11] = 90;   // 2023 level implausible (>55)
+        dump[0x57] = 110; // Implausible CPUT > 95°C
+        dump[0x34] = 25; // 2022 level plausible
+        dump[0x11] = 90; // 2023 level implausible (>55)
 
         let detected = AutoDetector::detect_heuristic(&dump, "8999");
         assert!(detected.is_some());
@@ -153,12 +157,15 @@ mod tests {
     #[test]
     fn test_reject_garbage_dump() {
         let mut dump = [0u8; 256];
-        dump[0x57] = 0;   // Inactive sensor
+        dump[0x57] = 0; // Inactive sensor
         dump[0x34] = 100; // Implausible level
         dump[0x11] = 100; // Implausible level
 
         let detected = AutoDetector::detect_heuristic(&dump, "8999");
-        assert!(detected.is_none(), "Garbage EC dump should not produce a match");
+        assert!(
+            detected.is_none(),
+            "Garbage EC dump should not produce a match"
+        );
     }
 
     #[test]
@@ -260,7 +267,9 @@ mod tests {
         assert!(save_path.exists());
 
         let reloaded = AppConfig::load_from_path(&save_path).unwrap();
-        let model = reloaded.find_model("9a01").expect("saved model must reload");
+        let model = reloaded
+            .find_model("9a01")
+            .expect("saved model must reload");
         assert_eq!(model.fan_level_reg0, 0x11);
     }
 }
