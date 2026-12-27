@@ -35,17 +35,17 @@ OmenMon Reborn provides fine-grained control over HP cooling profiles, custom fa
 
 ## Key Features & Highlights
 
-- **Pure Native Rust**: Compiled natively to Windows x64 (`omenmon.exe` and `omenmon-gui.exe`) with `[profile.release] overflow-checks = true`, zero `.NET Framework` runtime dependency, and zero outbound network telemetry.
-- **Dual Interface, Chainable CLI & Offline `man` Pages**:
+- **Pure Native Rust (Edition 2024)**: Compiled natively to Windows x64 (`omenmon.exe` ~2.34 MiB and `omenmon-gui.exe` ~18.11 MiB) with `[profile.release] overflow-checks = true`, thin LTO, zero `.NET Framework` runtime dependency, zero outbound network telemetry, and **555 passing automated tests** (0 clippy warnings).
+- **Dual Interface, Slint 1.18 Software Renderer & Offline `man` Pages**:
   - Full-featured **Command-Line Interface** (`omenmon.exe`) supporting both modern subcommands and legacy chainable `-Verb` syntax (`-Bios`, `-Ec`, `-EcMon`, `-Fan`, `-Prog`, `-Task`, `-Run`, `-Probe`, `-Diag`, `-Cal`, `-Gui`, `-BatCare`, `-Man`), plus `--json` output and C# v1.6.2 exit codes (`0`–`4`).
-  - Simplified Aurora dark **Graphical User Interface** (`omenmon-gui.exe`) built with Slint, grouped `CONTROL`/`SYSTEM` sidebar (`Advanced Mode` gate for EC Inspector), plain-language labels, global dismissible warning banner, Win32 DWM dark titlebar, dedicated COM-MTA `HardwareActor`, dynamic `IoMon.ttf` temperature tray badge, and built-in **Help & Manual** (`F1`) tab backed by `docs/MANUAL.md`.
-- **Hardened Named-Pipe IPC & Telemetry**:
-  - CLI commands communicate with the running GUI over `\\.\pipe\OmenMon_GUI_IPC` using `PIPE_REJECT_REMOTE_CLIENTS`, `SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS`, bounded overlapped I/O (zero `FlushFileBuffers` deadlock), and sanitized single-line `ERR:` replies.
-  - External monitor tools (DeltaT, HWiNFO, scripts) can read live fan RPMs over `\\.\pipe\OmenMon_FanData` (`{"cpu":<rpm>,"gpu":<rpm>}\n`, capped at `MAX_PIPE_CLIENTS = 16` with lock-free overlapped broadcast) without contending on the EC mutex.
+  - Aurora dark **Graphical User Interface** (`omenmon-gui.exe`) built on **Slint 1.18 software-only rendering** (`renderer-software` + `backend-winit` — zero OpenGL/Direct3D context, so opening the GUI never wakes a sleeping discrete GPU), with centralized Aurora `Theme`, custom `AuroraSlider`, Lucide stroke vector icons, `IoMon.ttf` figures, 60-second 1-Hz sparklines, `XFCD` countdown & BIOS Adapter/Throttling strip, Linked/Independent CPU & GPU manual fan sliders, 6-row vector 4-zone keyboard grid, live `UpdateMonitorIntervalMs` (`100–5000 ms`, default `250 ms`), grouped `CONTROL`/`SYSTEM` sidebar (`Advanced Mode` gate for EC Inspector & collapsed Experimental `AnimTable 0x07`), `SLINT_DESTROY_WINDOW_ON_HIDE=1` + `EmptyWorkingSet` RAM trim on tray hide, Win32 DWM dark titlebar, dedicated COM-MTA `HardwareActor`, 3-digit `>= 100 °C` dynamic `IoMon.ttf` tray badge, and built-in **Help & Manual** (`F1`) tab backed by `docs/MANUAL.md`.
+- **Win32 SDDL-Hardened Named-Pipe IPC & Telemetry**:
+  - CLI commands communicate with the running GUI over `\\.\pipe\OmenMon_GUI_IPC` protected by `SDDL_ADMIN_ONLY_PIPE` (strictly Administrators & SYSTEM when elevated), `PIPE_REJECT_REMOTE_CLIENTS`, `SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS`, bounded overlapped I/O (zero `FlushFileBuffers` deadlock), and sanitized single-line `ERR:` replies.
+  - External monitor tools (DeltaT, HWiNFO, scripts) can read live fan RPMs over `\\.\pipe\OmenMon_FanData` (`{"cpu":<rpm>,"gpu":<rpm>}\n`, `SDDL_FAN_DATA_PIPE` granting Authenticated Users read-only `GENERIC_READ`, capped at `MAX_PIPE_CLIENTS = 16` with lock-free overlapped broadcast) without contending on the `Global\Access_EC` mutex (`SDDL_EC_MUTEX`).
 - **Enterprise Reliability & Lifecycle Safety**:
   - Global panic hook writes PII-safe, timestamped `OmenMon-crash-YYYYMMDD-HHMMSS.log` (10-file rotation) and attempts emergency fan restoration; release GUI logs rotate automatically at `%LOCALAPPDATA%\OmenMon\logs\omenmon-gui.log`.
-  - Hidden top-level `WM_POWERBROADCAST` / `WM_QUERYENDSESSION` / `WM_ENDSESSION` listener in GUI and `CTRL_LOGOFF_EVENT` / `CTRL_SHUTDOWN_EVENT` handler in CLI guarantee graceful fan restoration on sleep, logoff, and reboot.
-  - Hardened `OmenMon.manifest` declares `assemblyIdentity` `2.0.0.0`, `PerMonitorV2` (`true/pm`), `longPathAware`, and `UTF-8` active code page; trusted DLL/exe resolution prevents untrusted `PATH` hijacking.
+  - Hidden top-level `WM_POWERBROADCAST` / `WM_QUERYENDSESSION` / `WM_ENDSESSION` listener in GUI and `CTRL_LOGOFF_EVENT` / `CTRL_SHUTDOWN_EVENT` handler in CLI guarantee graceful fan restoration (`release_manual_fan_control()`) on sleep, logoff, and reboot; WMI BIOS transport and `WmiEventMultiplexer` automatically reconnect after transient COM errors or system resume.
+  - Hardened `OmenMon.manifest` declares `assemblyIdentity` `2.0.0.0`, `PerMonitorV2` (`true/pm`), `longPathAware`, and `UTF-8` active code page; trusted DLL/exe resolution prevents untrusted `PATH` hijacking; Task Scheduler uses UTF-16LE XML and launches sibling `omenmon-gui.exe --minimize` cleanly at logon without flashing a console window.
 - **PawnIO Kernel Integration**: Low-level port I/O (`0x62`/`0x66`) via the Microsoft-signed PawnIO kernel driver and embedded `LpcACPIEC.bin` module, with torn-read protection, `Global\Access_EC` synchronization, and graduated ACPI backoff loops.
 - **Hardware Safety Guards**: Built-in `HasMaxFanFreeze` 23-board ceiling (`54` max writable level), `8E41` Transcend 14 freeze-call skips, `TNT2–TNT5` sensor exclusion by default, `BatteryGlitchGuard`, `AcFlickerGuard`, `ThermalPanicGuard`, `DisplayOffKeepAwakeGuard`, and 15-second wake-from-sleep EC grace window.
 - **69 Confirmed HP Models + 61 KnownBoards**: Automatic detection across HP OMEN 15/16/17, OMEN MAX 16, Transcend 14/16, and Victus 15/16 laptops, backed by read-only `AutoDetector` and freeze-safe `Auto-Calibration`.
@@ -63,11 +63,20 @@ OmenMon Reborn provides fine-grained control over HP cooling profiles, custom fa
   - **Development / debug builds** omit `requireAdministrator` so `cargo test` and read-only BIOS/probe inspection can run unprivileged in dev/CI environments (falling back gracefully with clear PawnIO / elevation hints when EC access is unavailable).
 
 ### Binary & Configuration Layout
-- `omenmon.exe` — Command-line interface.
-- `omenmon-gui.exe` — Slint desktop GUI and System Tray application.
+- `omenmon.exe` (~2.34 MiB release) — Command-line interface (invoking with no args wakes or launches sibling `omenmon-gui.exe`, or prints `omenmon fan` status if `--json` is passed or the GUI binary is absent).
+- `omenmon-gui.exe` (~18.11 MiB release) — Slint 1.18 software-rendered desktop GUI and System Tray application (`--minimize` / `-m` starts hidden in tray; `--toggle` / `-t` toggles window visibility).
 - `OmenMon.xml` *(optional sidecar next to the binaries)* — Shared configuration, custom fan programs, color presets, locale overrides, and 69-model database. Both binaries embed the default `OmenMon.xml` as fallback and write edits atomically side-by-side.
 - `LpcACPIEC.bin` *(embedded in the binaries; optional sidecar override)* — Signed PawnIO ACPI EC module (`Resources/LpcACPIEC.bin` in source). You do **not** need to ship a separate `LpcACPIEC.bin` unless overriding the embedded module with a newer PawnIO.Modules release.
 - `OmenMon-AutoCal.xml` *(generated automatically if you run Auto-Calibration)* — Persisted tachometer offset sidecar with self-healing mismatch detection.
+
+### Building from Source (Optional)
+- **Prerequisites**: Rust stable toolchain (**Rust edition 2024**), Visual Studio 2022+ C++ Build Tools (MSVC x64 + Windows 10/11 SDK), and `Resources/LpcACPIEC.bin` present in the repo. No OpenGL or GPU SDKs are needed (Slint 1.18 runs in CPU `renderer-software` mode).
+```powershell
+cargo build --locked -p omenmon-cli              # Fresh debug CLI required before E2E
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked --no-fail-fast   # 555 passed, 0 failed, 3 ignored
+cargo build --release --locked --workspace       # Release binaries with embedded UAC manifest
+```
 
 ---
 
@@ -245,13 +254,13 @@ Exit codes match C# OmenMon v1.6.2 conventions:
 
 ## GUI & System Tray Reference (`omenmon-gui.exe`)
 
-The GUI uses a simplified Aurora dark theme with a grouped `CONTROL` / `SYSTEM` sidebar, native Win32 DWM dark titlebar, global dismissible warning banner across all tabs, `F1` for **Help & Manual**, `Esc` (blurs inputs / closes dialogs first, then hides to tray and trims standby RAM via `EmptyWorkingSet`), and an event-driven dynamic `IoMon.ttf` temperature tray badge. All hardware I/O runs off the UI thread inside a dedicated COM-MTA `HardwareActor`, and a hidden top-level Win32 window handles `WM_POWERBROADCAST` and `WM_QUERYENDSESSION`/`WM_ENDSESSION` so fans always restore cleanly on sleep, logoff, or reboot.
+The GUI uses an Aurora dark theme rendered with **Slint 1.18 software-only rendering** (no OpenGL/dGPU wake-up), a grouped `CONTROL` / `SYSTEM` sidebar with Lucide vector icons, native Win32 DWM dark titlebar, bottom-right OSD toasts and global dismissible warning banner across all tabs, `F1` for **Help & Manual**, `Esc` (blurs inputs / closes dialogs first, then hides to tray, destroys the native HWND via `SLINT_DESTROY_WINDOW_ON_HIDE=1`, trims standby RAM via `EmptyWorkingSet`, and restores window position on show), and an event-driven dynamic `IoMon.ttf` temperature tray badge (supporting 3-digit `>= 100 °C` readings, `Fan Max (Safe 98%)` labeling, `CheckMenuItem` active Color Presets, a capability-aware `Battery Care` submenu, and native tray reboot balloons on GPU MUX mode changes). All hardware I/O runs off the UI thread inside a dedicated COM-MTA `HardwareActor`, and a hidden top-level Win32 window handles `WM_POWERBROADCAST` and `WM_QUERYENDSESSION`/`WM_ENDSESSION` so fans always restore cleanly on sleep, logoff, or reboot.
 
 ### Dashboard View
-- **Plain-Language Gauges & 9 Sensors**: Real-time CPU (`MaxOfCputAndWmi`), GPU (strict `GPTM` latch — displays parked/N/A when dGPU sleeps), and all 9 configured sensors (`CPUT`, `GPTM`, `BIOS`, `RTMP`, `TMP1`, and opt-in `TNT2–TNT5`) with clear labels and active-state pills.
-- **Fan Tachometers**: Live RPM readouts and fan level indicators across all 4 HP RPM encodings (uniformly capped at `8000` RPM to reject garbage reads).
-- **Cooling Profiles & Safety**: One-click switching (`Default`, `Performance`, `Cool`, `Quiet`, `Max Fans`, `Fan Off`) plus ceiling-scaled manual fan slider (`0–100%` scaled safely to `0..=54` on freeze boards or `0..=55` otherwise). Enabling `Max Fans` on a `HasMaxFanFreeze` board displays an explicit safety confirmation modal first, and turning it off cleanly releases manual level `54` back to automatic firmware control.
-- **Unknown Model Banner**: Offers read-only `AutoDetector` probing on first launch when a board is not yet in `OmenMon.xml`.
+- **Aurora StatCards, 60s Sparklines & 9 Sensors**: Real-time `IoMon.ttf` figures and 60-second 1-Hz sparklines (with dynamic RPM headroom scaling) for CPU (`MaxOfCputAndWmi`), GPU (strict `GPTM` latch — displays parked/N/A when dGPU sleeps without waking it), CPU Fan RPM, and GPU Fan RPM, plus all 9 configured sensors (`CPUT`, `GPTM`, `BIOS`, `RTMP`, `TMP1`, and opt-in `TNT2–TNT5`) with clear labels and active-state pills.
+- **Status Strip**: Active cooling pill, Power source, active Guards summary, live `XFCD` countdown (`Countdown: <N>s`), BIOS `Adapter` pill, and `THROTTLING` danger badge.
+- **Cooling Profiles & Linked/Independent Manual Sliders**: One-click switching (`Default`, `Performance`, `Cool`, `Quiet`, `Max Fans`, `Fan Off`) plus **Linked (`CPU+GPU`)** and **Independent (`CPU / GPU`)** `AuroraSlider` controls (`0–100%` scaled safely to `0..=54` on freeze boards or `0..=55` otherwise) with automatic `XFCD` countdown maintenance. Enabling `Max Fans` on a `HasMaxFanFreeze` board displays an explicit safety confirmation modal first, and turning it off cleanly releases manual level `54` back to automatic firmware control.
+- **Unknown Model Banner**: Offers read-only `AutoDetector` probing on first launch (reloading sensors and `AutoCalStore` live) when a board is not yet in `OmenMon.xml`.
 
 ### Interactive 2D Fan Curve Editor
 - **Interactive 2D Step-Curve Canvas & 1-Click Templates**: Click or drag directly on the curve chart to edit temperature/level setpoints, or apply 1-click **Quiet**, **Balanced**, **Performance**, or **Reset** curve templates, with live CPU/GPU temperature indicators synced to the numeric table.
@@ -259,22 +268,23 @@ The GUI uses a simplified Aurora dark theme with a grouped `CONTROL` / `SYSTEM` 
 
 ### Power Limits, GPU MUX, Display & Battery Care
 - **CPU Power Limits**: Coupled PL1 (sustained) and PL4 (peak) power sliders (`PL1 <= PL4` enforced before applying) and Memory XMP / Idle controls.
-- **GPU Mode & Power**: Switch between `Hybrid`, `Discrete`, and `Optimus` (with `Restart System` confirmation helper and `Reload Color Settings` WCS refresh) and GPU TGP (`Minimum`, `Medium`, `Maximum`).
-- **Display Controls**: High/Low refresh rate switcher and `Turn Display Off` (with `DisplayOffKeepAwake` protection on Modern Standby).
-- **Battery Care**: Automatically detects `Battery Care Function` (`50%`/`80%`/`100%`) or `Adaptive Battery Extender` (`Enable`/`Disable`, guarding unsupported `50%`), with optional BIOS password support.
+- **GPU Mode & Power**: Switch between `Hybrid`, `Discrete`, and `Optimus` (emitting a reboot-required OSD/tray balloon notice, plus `Restart System` confirmation helper and `Reload Color Settings` WCS refresh) and GPU TGP (`Minimum`, `Medium`, `Maximum`).
+- **Display Controls**: Clickable `Detected:` refresh-rate quick-pick chips (directly setting active display Hz), High/Low auto-switch refresh presets, and `Turn Display Off` (with `DisplayOffKeepAwake` protection on Modern Standby).
+- **Battery Care**: Automatically detects `Battery Care Function` (`50%`/`80%`/`100%`) or `Adaptive Battery Extender` (`Enable`/`Disable`, guarding unsupported `50%`), accessible from both the Power & GPU tab and the system tray `Battery Care` submenu, with optional BIOS password support.
 
 ### 4-Zone RGB Keyboard Lighting
-- **Visual 4-Zone Keyboard Preview**: Live interactive preview (`WASD | Left | Mid | Right`) mapped cleanly to HP canonical zone order (`0=Right, 1=Mid, 2=Left, 3=WASD`), with live swatch preview and **Apply to Zone** / **Apply to All Zones** actions.
-- **Per-Zone & Hex Input**: Adjust individual zones without overwriting untouched zones, apply direct `RRGGBB:RRGGBB:RRGGBB:RRGGBB` hex strings, toggle backlight (read-then-toggle), and **Save / Delete** custom Color Presets persisted to `OmenMon.xml` (dynamically rebuilding the tray submenu).
+- **6-Row Vector Keyboard Grid**: Live clickable 6-row vector keycap preview (`WASD | Left | Mid | Right`) mapped cleanly to HP canonical zone order (`0=Right, 1=Mid, 2=Left, 3=WASD`), with tinted RGB `AuroraSlider`s and **Apply to Zone** / **Apply to All Zones** actions.
+- **Per-Zone & Hex Input**: Adjust individual zones without overwriting untouched zones, apply direct `RRGGBB:RRGGBB:RRGGBB:RRGGBB` hex strings, toggle backlight (read-then-toggle), and **Save / Delete** custom Color Presets (with a two-step inline `Confirm Delete` / `Cancel` safety guard) persisted to `OmenMon.xml` (dynamically rebuilding the tray `CheckMenuItem` submenu).
+- **Experimental Firmware Effects (`AnimTable 0x07`)**: Collapsed by default and gated behind **Advanced Mode** with an explicit warning and readback verification, since most HP 4-zone BIOS firmwares ignore `AnimTable (0x07)` brightness and animation commands.
 - **Hardware Capability Guard**: Cleanly disables 4-zone ACPI controls and tray RGB presets on unsupported hardware (e.g., `PerKeyRgb` USB keyboards or Transcend 14 `8E41`).
 
 ### EC Register Inspector (Advanced Mode)
 - **Advanced Mode Gate**: Hidden from the `SYSTEM` sidebar by default to prevent accidental EC writes; toggle **Advanced Mode** in Settings to reveal the EC Register Inspector (`ADV` pill).
-- **Live 16x16 Hex Matrix**: Displays all 256 EC registers (`0x00`–`0xFF`) with clickable cell inspection, changed-byte highlighting, validated hex byte read/write, and live 1024-entry `EcTrace` log.
-- **Low-EC-Footprint Polling**: Full 256-byte `ec.dump()` only runs while the window is visible on the EC Registers tab (or when Refresh is clicked), preventing unnecessary EC traffic when minimized to tray.
+- **Live 16x16 Hex Matrix & Pause Live Dump**: Displays all 256 EC registers (`0x00`–`0xFF`) with 1 Hz throttled live polling, a **Pause Live Dump** / **Resume Live Dump** toggle, selected-cell highlighting, changed-byte highlighting, validated hex byte read/write, and live `EcTrace` log.
+- **Low-EC-Footprint Polling**: Full 256-byte `ec.dump()` only runs while the window is visible on the EC Registers tab and unpaused (or when Refresh is clicked), preventing unnecessary EC traffic when minimized to tray.
 
 ### Settings, OMEN Key & Safety Guards
-- Categorized plain-language controls for **AutoConfig**, AC/Battery default fan programs (`FanProgramDefault` / `FanProgramDefaultAlt`), High/Low refresh rate presets, **Battery-Glitch Guard**, **AC-Flicker Guard**, **Thermal Panic Guard**, **DisplayOffKeepAwake**, **BIOS Heartbeat Pause on Battery**, **FanData Named Pipe Server**, **°C / °F units**, exclusive 4-way **OMEN Key** action picker, **Dynamic Tray Icon**, **Advanced Mode**, **Windows Task Scheduler (`Gui`, `Key`, `Mux`)**, and **Reset to Safe Defaults** (which restores safe bounds and flags while preserving all 69 models in `OmenMon.xml`).
+- Categorized plain-language controls for **UI Update Interval** (`<UpdateMonitorIntervalMs>`, `100–5000 ms`, default `250 ms` — live 3-tier telemetry refresh without restart), **AutoConfig**, AC/Battery default fan programs (`FanProgramDefault` / `FanProgramDefaultAlt`), High/Low refresh rate presets, **Battery-Glitch Guard**, **AC-Flicker Guard**, **Thermal Panic Guard** (`°F`-aware labels), **DisplayOffKeepAwake**, **BIOS Heartbeat Pause on Battery**, **FanData Named Pipe Server**, **°C / °F units**, exclusive 4-way **OMEN Key** action picker, **Dynamic Tray Icon**, **Advanced Mode**, **Windows Task Scheduler (`Gui`, `Key`, `Mux`)**, and **Reset to Safe Defaults** (which restores safe bounds and flags while preserving all 69 models in `OmenMon.xml`). Switch toggles save immediately (`save-toggle-settings`) without clobbering half-typed numeric inputs, while numeric thresholds validate explicitly on Apply/Save.
 
 ### Help & Reference Manual (`F1`)
 - Built directly on the same embedded `docs/MANUAL.md` source as `omenmon man`, providing instant full-text search, a categorized 18-topic sidebar (`Overview`, `Commands`, `Reference`), Linux `man`-style `NAME`/`SYNOPSIS`/`DESCRIPTION`/`SAFETY` sections, cross-linked `SEE ALSO` chips, and **1-click Copy** buttons on every CLI example and raw Markdown page.

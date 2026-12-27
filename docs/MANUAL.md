@@ -15,7 +15,7 @@ omenmon
 
 ## DESCRIPTION
 
-**OmenMon Reborn** is a lightweight, native Rust hardware monitoring and control tool for HP Omen and HP Victus laptops on Windows. It replaces bulky OEM suites with direct HP BIOS WMI (`hpqBIntM`) and PawnIO Embedded Controller (EC) control, built-in firmware freeze guards, a Slint desktop GUI, and a scriptable CLI.
+**OmenMon Reborn** is a lightweight, native Rust hardware monitoring and control tool for HP Omen and HP Victus laptops on Windows. It replaces bulky OEM suites with direct HP BIOS WMI (`hpqBIntM`) and PawnIO Embedded Controller (EC) control, built-in firmware freeze guards, a Slint 1.18 software-rendered desktop GUI (zero OpenGL/dGPU wake-up), and a scriptable CLI.
 
 Running `omenmon` with no arguments wakes an already-running GUI window via named-pipe IPC or launches sibling `omenmon-gui.exe`. When `--json` is passed or the GUI binary is absent, it prints live fan and temperature status (`omenmon fan`).
 
@@ -141,7 +141,7 @@ You may pass modern `--flag` options, positional `Key=Value` assignments, or sin
 - `--gpupower <level>` — Set GPU TGP / Dynamic Boost level (`min`, `med`, `max`).
 - `--backlight <bool>` — Turn keyboard backlight on or off (`on`/`off`, `true`/`false`).
 - `--color <spec>` — Set 4-zone RGB colors using a preset name from `OmenMon.xml` (`_` matches spaces), a single 6-digit `RRGGBB` for all zones, or 4 colon-separated zones `Right:Mid:Left:WASD` (`RRGGBB:RRGGBB:RRGGBB:RRGGBB`).
-- `--anim <hex>` — Write keyboard animation table as raw hex bytes (up to 128 bytes).
+- `--anim <hex>` — Write keyboard animation table (`AnimTable`, command `0x07`) as raw hex bytes (up to 128 bytes). Note: most HP 4-zone BIOS firmwares ignore `AnimTable 0x07` writes and provide no animation/brightness readback; in the GUI these controls live inside a collapsed Experimental card gated behind `AdvancedMode`.
 - `--pl1 <watts>` — Set sustained CPU Power Limit 1 (`0..=255` W).
 - `--pl4 <watts>` — Set peak instantaneous CPU Power Limit 4 (`0..=255` W).
 - `--plgpu <watts>` — Set CPU power limit when discrete GPU is active (`0..=255` W).
@@ -193,7 +193,7 @@ omenmon -Bios temp gpumode --json
 
 ## SAFETY
 
-> On all 23 `HasMaxFanFreeze` boards, `--fanmax true` is blocked by default because HP firmware can lock the EC fan controller until hard reboot; use manual level `54` instead, or pass `--force` at your own risk. On Omen Transcend 14 (`8E41`), 4-zone RGB writes are disabled to prevent firmware freezes.
+> On all 23 `HasMaxFanFreeze` boards, `--fanmax true` is blocked by default because HP firmware can lock the EC fan controller until hard reboot; use manual level `54` instead, or pass `--force` at your own risk. On Omen Transcend 14 (`8E41`), 4-zone RGB color table writes and GPU power overrides are disabled to prevent firmware freezes while safe BIOS queries (backlight, GPU mode, max fan, adapter, throttling) remain active.
 
 ## EXIT STATUS
 
@@ -229,7 +229,7 @@ Displays a live cooling summary combining BIOS WMI and Embedded Controller (EC) 
 
 Temperatures respect `<TemperatureUseFahrenheit>` in `OmenMon.xml`. When the discrete GPU is sleeping/parked (`GPTM == 0` unobserved), GPU temperature cleanly displays `N/A`.
 
-Any control flags supplied are applied first, followed by the refreshed status readout.
+Any control flags supplied are applied first, followed by the refreshed status readout. In the GUI **Dashboard**, manual speed overrides support both **Linked: CPU+GPU** and **Independent: CPU / GPU** sliders with live 60-second sparklines, `XFCD` countdown maintenance, and BIOS adapter/throttling badges. Releasing manual control cleanly clears `OMCC`/`XFCD` (and skips raw `0xFF` EC setpoint writes when `FanLevelUseEc` is enabled).
 
 ## OPTIONS
 
@@ -310,7 +310,7 @@ Provides direct, mutex-synchronized (`Global\Access_EC`) access to the 256-byte 
 
 Running `omenmon ec` with no positional arguments prints a formatted 16×16 hexadecimal dump of all 256 bytes (or a `dump` + `hex` array with `--json`).
 
-Positional arguments may combine reads and writes in a single invocation, using hexadecimal (`0x57`), binary (`0b110`), decimal (`87`), or canonical HP register names (`CPUT`, `GPTM`, `RPM1`, `OMCC`, etc.).
+Positional arguments may combine reads and writes in a single invocation, using hexadecimal (`0x57`), binary (`0b110`), decimal (`87`), or canonical HP register names (`CPUT`, `GPTM`, `RPM1`, `OMCC`, etc.). In the GUI, enabling `AdvancedMode` reveals the **EC Register Inspector** tab with a 1 Hz throttled 16×16 live hex map, **Pause Live Dump** / **Resume Live Dump** control, cell selection, and guarded byte writes.
 
 ## OPTIONS
 
@@ -830,7 +830,7 @@ omenmon -Task [<Gui|Key|Mux>[=<bool>] ...]
 
 Manages three elevated (`HighestAvailable`) Windows Task Scheduler entries and associated permanent WMI event subscriptions so OmenMon starts cleanly at logon without UAC prompts and responds to hardware events in the background:
 
-- **Gui** — Launches OmenMon minimized to the system tray at user sign-in (`-Run Gui`).
+- **Gui** — Registers an elevated UTF-16LE Task Scheduler v1.2 logon task launching sibling `omenmon-gui.exe --minimize` directly when present (preventing console window flashes, falling back to `-Run Gui`).
 - **Key** — Registers a permanent WMI event subscription for the dedicated physical OMEN keyboard key (`-Run Key`).
 - **Mux** — Registers a permanent WMI event subscription for NVIDIA Advanced Optimus `InternalMuxState` changes (`-Run Mux`).
 
@@ -977,6 +977,15 @@ omenmon -Gui [show|hide|minimize|toggle|quit|fanmode=<M>|fanmax=<0|1>]
 
 Sends a command to an already-running `omenmon-gui.exe` instance over the local Win32 duplex named pipe `\\.\pipe\OmenMon_GUI_IPC` (retrying briefly if the pipe is busy). If the GUI is not running and the command is not `hide` or `quit`, OmenMon locates and launches sibling `omenmon-gui.exe` detached.
 
+### GUI Views & Controls (`omenmon-gui.exe`)
+
+- **Slint 1.18 Software Renderer & Tray**: Renders purely on CPU (`renderer-software` + `backend-winit`) with zero OpenGL/Direct3D context so opening the GUI never wakes a sleeping discrete GPU. Hiding to tray destroys the native window (`SLINT_DESTROY_WINDOW_ON_HIDE=1`), trims standby RAM (`EmptyWorkingSet`), and restores window position on show. The system tray includes a capability-aware **Battery Care** submenu (`80%`, `50%`, `100% / Off`), `CheckMenuItem` active Color Presets, and native reboot-required balloons on GPU MUX changes.
+- **Dashboard**: Live `IoMon` telemetry readouts with 60-second 1-Hz sparklines and dynamic fan RPM progress headroom, active cooling summary strip with `XFCD` countdown (`Countdown: <N>s`), BIOS `Adapter` status pill, and `THROTTLING` danger badge, 1-click cooling modes/programs, and **Linked (`CPU+GPU`) / Independent (`CPU / GPU`)** manual fan sliders clamped to the board's safe writable ceiling (`54` or `55`).
+- **Power & GPU**: Clickable `Detected:` display refresh-rate quick-pick chips alongside AC/Battery refresh presets, CPU PL1/PL4 sliders, capability-gated Memory XMP, GPU MUX/power controls (with reboot-required notification), and Battery Care / Adaptive Battery Extender.
+- **Lighting**: 6-row vector 4-zone keyboard grid (`WASD | Left | Mid | Right` mapped to HP canonical zones `3/2/1/0`), per-zone RGB sliders and presets with two-step `Confirm Delete` / `Cancel` protection, plus a collapsed-by-default **Experimental Firmware Effects (`AnimTable 0x07`)** card gated behind `AdvancedMode` with a firmware readback warning (most HP 4-zone firmwares ignore `AnimTable 0x07`).
+- **EC Inspector (`AdvancedMode`)**: 1 Hz throttled live 16×16 EC hex map with **Pause Live Dump** / **Resume Live Dump**, selected-cell highlighting, guarded raw byte read/write, and 24-row recent EC trace log.
+- **Settings & Paths**: Live **UI Update Interval** (`<UpdateMonitorIntervalMs>`, `100–5000 ms`, default `250 ms`), **Advanced Mode** (`<AdvancedMode>`), decoupled switch saves (toggling switches persists immediately without overwriting in-progress numeric edits, while numeric inputs validate explicitly on Apply/Save), `°F`-aware Thermal Panic & Fan Curve inputs, absolute app-directory default export/diagnostic paths (`OmenMonFanProfile.xml`, `OmenMon-Diag.md`), and `Reset to Safe Defaults`.
+
 ## OPTIONS
 
 - `--show`, `-Show` — Bring the GUI window to the foreground (default when no flags given).
@@ -1020,7 +1029,7 @@ omenmon gui --quit
 
 ## SAFETY
 
-> The GUI IPC pipe rejects remote network clients (`PIPE_REJECT_REMOTE_CLIENTS`) and uses anonymous client impersonation flags. Sending `--quit` triggers graceful fan-program teardown before exiting.
+> The GUI IPC pipe (`\\.\pipe\OmenMon_GUI_IPC`) enforces an explicit Win32 SDDL DACL (`SDDL_ADMIN_ONLY_PIPE`: Administrators & SYSTEM only when elevated), rejects remote network clients (`PIPE_REJECT_REMOTE_CLIENTS`), and uses `SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS` on the CLI client. Sending `--quit` triggers graceful fan-program teardown and manual fan release before exiting.
 
 ## EXIT STATUS
 
@@ -1143,9 +1152,9 @@ On 23 known HP motherboard IDs (`8C30`, `8D07`, `8BAD`, `8E35`, `8C77`, `88F4`, 
 - **CLI**: Refuses `fan --max true` / `bios --fanmax true` unless `--force` is passed.
 - **Auto-Calibration**: Caps the top sweep step at `95%` (Level 54) rather than `100%`.
 
-### 2. Omen Transcend 14 (`8E41`) Keyboard Safety
+### 2. Omen Transcend 14 (`8E41`) Safe BIOS Startup
 
-4-zone BIOS RGB color writes are disabled automatically on board `8E41` because HP's legacy 4-zone color table command can freeze Transcend 14 firmware.
+On board `8E41`, OmenMon gates 4-zone BIOS RGB color table calls, GPU power overrides, and known SMM-freeze BIOS queries (`GetFanTable`, `SetFanTable`, overclock/undervolt probes) to prevent firmware hangs while still safely reading keyboard backlight, GPU mode, Max Fan state, system data, AC adapter status, throttling flags, and memory overclock capability.
 
 ### 3. Runtime Power & Thermal Guards (`OmenMon.xml`)
 
@@ -1268,19 +1277,19 @@ OmenMon is portable by default and keeps its XML configuration and sidecar files
 
 ### Files & Registry Paths
 
-- **`OmenMon.xml`** — Main configuration file storing runtime safety guards, `<FanPrograms>`, `<ColorPresets>`, `<TemperatureSensors>` (`Use` toggles), OMEN Key actions, UI/tray preferences, refresh-rate presets, EC timing settings, and the built-in HP motherboard `<Models>` database.
+- **`OmenMon.xml`** — Main configuration file storing runtime safety guards, `<FanPrograms>`, `<ColorPresets>`, `<Temperature>` sensors (`Use` toggles), OMEN Key actions, live polling cadence (`<UpdateMonitorIntervalMs>`, `100–5000 ms`, default `250 ms`), `<AdvancedMode>`, UI/tray preferences, refresh-rate presets, EC timing settings, and the built-in 69-model HP motherboard `<Models>` database.
 - **`OmenMon-AutoCal.xml`** — Per-board fan tachometer register overrides produced by `omenmon cal` or the GUI Auto-Calibration Wizard. Validated on load; corrupt sidecars self-heal gracefully without blocking startup.
 - **`<OmenMonFanProfile>` XML files** — Standalone fan curve files imported/exported via `omenmon prog import|export` or the GUI `Fan Curves` tab.
 - **`OmenMon-crash-YYYYMMDD-HHMMSS.log`** — PII-safe panic/crash logs created automatically by the GUI panic hook (rotated to keep at most 10 files) and summarized in `omenmon diag`.
 - **`OmenMon-Probe-YYYYMMDD.md` / `OmenMon-Diag-YYYYMMDD-HHMMSS.md`** — Default output filenames for `probe --save` and `diag --save`.
 - **`HKCU\Software\OmenMon\BootLocks`** — Volatile registry keys (`REG_OPTION_VOLATILE`) automatically cleared by Windows on reboot, used by `run Mux` (`OmenMon-Mux`).
 
-### Win32 Named Pipes & Synchronization Objects
+### Win32 Named Pipes & Synchronization Objects (SDDL DACL Permissions)
 
-- **`\\.\pipe\OmenMon_GUI_IPC`** — Local duplex command pipe (`PIPE_REJECT_REMOTE_CLIENTS`) owned by `omenmon-gui.exe` for `show`, `hide`, `minimize`, `toggle`, `quit`, `key`, `fanmode=<M>`, and `fanmax=<0|1>`.
-- **`\\.\pipe\OmenMon_FanData`** — Local outbound fan telemetry pipe (`FanDataPipeServer`) publishing live CPU/GPU RPM for third-party tools (such as DeltaT) without competing for EC port access.
-- **`Global\Access_EC`** — Cross-application Win32 mutex synchronizing direct EC port I/O with other monitoring utilities (HWiNFO, LibreHardwareMonitor, etc.).
-- **`Global\OmenMonGui` / `Global\OmenMonCli`** — Single-instance mutexes.
+- **`\\.\pipe\OmenMon_GUI_IPC`** — Local duplex command pipe (`PIPE_REJECT_REMOTE_CLIENTS`) owned by `omenmon-gui.exe` for `show`, `hide`, `minimize`, `toggle`, `quit`, `key`, `fanmode=<M>`, and `fanmax=<0|1>`. Secured by `SDDL_ADMIN_ONLY_PIPE` (`D:(A;;GA;;;BA)(A;;GA;;;SY)` when elevated — strictly **Administrators & SYSTEM only**, blocking non-elevated processes from triggering privileged hardware or custom-action commands).
+- **`\\.\pipe\OmenMon_FanData`** — Local outbound fan telemetry pipe (`FanDataPipeServer`, `PIPE_REJECT_REMOTE_CLIENTS`, `MAX_PIPE_CLIENTS = 16`) publishing live CPU/GPU RPM JSON lines for third-party tools (such as DeltaT or overlays) without competing for EC port access. Secured by `SDDL_FAN_DATA_PIPE` (`D:(A;;GA;;;BA)(A;;GA;;;SY)(A;;GR;;;AU)` — **Administrators & SYSTEM full control; Authenticated Users read-only `GENERIC_READ`**).
+- **`Global\Access_EC`** — Cross-application Win32 mutex synchronizing direct EC port I/O with other monitoring utilities (HWiNFO, LibreHardwareMonitor, etc.). Secured by `SDDL_EC_MUTEX` (`D:(A;;GA;;;BA)(A;;GA;;;SY)(A;;0x001F0001;;;WD)` — **Administrators & SYSTEM full control; Everyone `MUTEX_ALL_ACCESS`**) with `OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE)` fallback.
+- **`Global\OmenMonGui` / `Global\OmenMonCli`** — Single-instance Win32 mutexes (with `Local\` fallback).
 
 ## EXAMPLES
 
@@ -1346,7 +1355,7 @@ Quick solutions for the most common setup and hardware issues on HP Omen and HP 
 
 ### 3. GPU Temperature Reads `N/A` or "Asleep"
 
-- **Cause**: Normal power-saving behavior! In Hybrid / Optimus graphics mode, the discrete NVIDIA/AMD GPU powers down (D3cold) when idle. OmenMon intentionally does **not** wake your dGPU just to poll temperature.
+- **Cause**: Normal power-saving behavior! In Hybrid / Optimus graphics mode, the discrete NVIDIA/AMD GPU powers down (D3cold) when idle. Both OmenMon's polling and `omenmon-gui.exe` (which uses Slint 1.18's pure CPU software renderer with zero OpenGL/Direct3D context) intentionally avoid waking your dGPU.
 - **Fix**: No action needed — GPU temperature appears automatically as soon as a 3D app or game wakes the dGPU.
 
 ### 4. Fan RPM Reads `0` or Unrealistic Values on a New/Unknown Model
@@ -1362,7 +1371,7 @@ Quick solutions for the most common setup and hardware issues on HP Omen and HP 
 ### 6. 4-Zone Keyboard RGB Controls Are Disabled
 
 - **Cause**: Your laptop has a Per-Key RGB keyboard (controlled via USB HID rather than BIOS WMI), single-color white backlight, or is an Omen Transcend 14 (`8E41`, blocked for firmware safety).
-- **Fix**: Backlight ON/OFF still works if supported by BIOS; Per-Key RGB keyboards require a HID-based controller (e.g. OpenRGB).
+- **Fix**: Backlight ON/OFF still works if supported by BIOS; Per-Key RGB keyboards require a HID-based controller (e.g. OpenRGB). Note also that most HP 4-zone BIOS firmwares ignore `AnimTable (0x07)` brightness/animation writes, so those controls are collapsed under **Experimental Firmware Effects (`AnimTable 0x07`)** behind `AdvancedMode` with readback verification warnings.
 
 ### 7. Battery Care `50%` Is Disabled or Update Fails (`Access denied`)
 

@@ -1,484 +1,291 @@
-# OmenMon-Reborn — Release Runbook
+# OmenMon-Reborn v2.0.0 — Release Runbook
 
-A concrete, copy-paste-able checklist for cutting a release. Written for
-the maintainer (seakyy), assumes a Windows machine with Git Bash + Visual
-Studio 2022 installed in the usual places.
+A concrete, copy-paste-able checklist for cutting a Rust v2.0.0+ release. Written for the maintainer (`seakyy`) on Windows 10/11 x64 with Rust stable + Visual Studio 2022+ C++ Build Tools installed.
 
-The first time you read this, do the whole flow on a *throwaway pre-release
-tag* (e.g. `v1.4.0-rc1`) so any rough edges in the automation show up before
-they bite a real release.
+The first time you run through this flow on a new branch, test on a pre-release tag (e.g. `v2.0.0-rc1`) or trigger `.github/workflows/release.yml` manually via `workflow_dispatch` so any rough edges show up before a public release.
 
 ---
 
-## TL;DR — every release, in order
+## TL;DR — Every Release, in Order
 
-```bash
-# 1. Bump version
-#    Edit: All/Version.cs  (1.4.0.0 → 1.5.0.0, plus the informational string)
-#    Edit: wiki/Home.md    (current release line)
-#    Edit: CHANGELOG.md    (move "Unreleased" to a new "## [X.Y.Z-reborn] - YYYY-MM-DD" block)
+```powershell
+# 1. Bump version & promote changelog
+#    Edit: Cargo.toml         ([workspace.package] version = "2.X.Y")
+#    Edit: OmenMon.manifest   (<a1:assemblyIdentity version="2.X.Y.0" .../>)
+#    Edit: CHANGELOG.md       (promote "## [Unreleased]" to "## [2.X.Y] - YYYY-MM-DD")
+#    Edit: docs/MANUAL.md     (update header version if major/minor changed)
 
-# 2. Build locally (Release config)
-"/c/Program Files/Microsoft Visual Studio/2022/Enterprise/MSBuild/Current/Bin/MSBuild.exe" \
-  -m -noLogo -restore -p:Configuration=Release -t:Rebuild OmenMon.sln
+# 2. Build debug CLI first (mandatory before E2E ProcessRunner tests!)
+cargo build --locked -p omenmon-cli
 
-# 3. Run the tests
-"/c/Program Files/dotnet/dotnet" test Tests/OmenMon.Tests/OmenMon.Tests.csproj \
-  -c Release --nologo --no-build
+# 3. Run zero-warning Clippy gate & full workspace test suite (550+ tests)
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked --no-fail-fast
 
-# 4. Compute SHA256 of the shipped binary (paste into release notes)
-"/c/Program Files/Git/usr/bin/sha256sum.exe" Bin/OmenMon.exe
+# 4. Optional: export & visually inspect all 21 software-rendered GUI screenshots
+$env:OMENMON_SNAPSHOT_DIR = "$env:TEMP\omenmon-snapshots"
+cargo test --locked -p omenmon-gui --lib test_software_renderer_all_7_tabs_and_min_width_render_cleanly -- --nocapture
 
-# 5. Commit version bump + changelog, push
+# 5. Build optimized release binaries (embeds OmenMon.manifest with requireAdministrator)
+cargo build --release --locked --workspace
+
+# 6. Verify release outputs & inspect local SHA-256 hashes
+Get-Item target\release\omenmon.exe, target\release\omenmon-gui.exe, OmenMon.xml | Select-Object Name, Length
+Get-FileHash -Algorithm SHA256 target\release\omenmon.exe, target\release\omenmon-gui.exe
+
+# 7. Commit version bump + changelog & push
 git add -A
-git commit -m "Release v1.5.0"
-git push origin master
+git commit -m "Release v2.0.0"
+git push origin main
 
-# 6. Tag and push the tag — fires release.yml automatically
-git tag v1.5.0
-git push origin v1.5.0
+# 8. Tag and push the tag — fires .github/workflows/release.yml automatically
+git tag v2.0.0
+git push origin v2.0.0
 
-# 7. GitHub Actions automatically compiles, tests, zips, generates SHA256,
-#    and publishes the release with OmenMon.exe & zip attached.
+# 9. GitHub Actions automatically runs Stage 1 (Test & Lint), Stage 2 (Build & Optional Sign),
+#    and Stage 3 (Package OmenMon-v2.0.0-Release.zip, SHA256SUMS.txt, publish GitHub Release).
 ```
 
-That's the whole flow. The rest of this doc is the **why** and the **what if**.
+That's the whole flow. The rest of this document explains the **why**, the workflow architecture, and the **what if**.
 
 ---
 
-## Prerequisites (one-time)
+## Prerequisites (One-Time)
 
-You need these installed once:
+Install once on your Windows x64 build machine:
 
-- **Visual Studio 2022** (Enterprise / Professional / Community — any edition).
-  Confirm MSBuild lives at:
-  `C:\Program Files\Microsoft Visual Studio\2022\<edition>\MSBuild\Current\Bin\MSBuild.exe`
-- **.NET 8 SDK** for `dotnet test`.
-  Confirm with `dotnet --version` → should print `8.0.x`.
-- **Git Bash** (or any sh-compatible shell) for the snippets above.
-  Comes with Git for Windows.
-- **PawnIO** installed from <https://pawnio.eu/> for runtime testing.
-- **`gh` CLI** authenticated against the repo (`gh auth login`) **only if** you
-  want to manage releases from the command line. Not required — the GitHub
-  web UI works fine.
+- **Rust stable toolchain** supporting **Rust edition 2024** with `clippy`:
+  ```powershell
+  rustup update stable
+  rustup component add clippy
+  rustc --version
+  ```
+- **Visual Studio 2022+ C++ Build Tools** (MSVC x64 toolset + Windows 10/11 SDK for `link.exe`, Win32 import libraries, and `rc.exe` used by `winresource`).
+- **No GPU / OpenGL SDKs required**: `omenmon-gui` compiles Slint 1.18 with `renderer-software` + `backend-winit` (`default-features = false`).
+- **PawnIO** installed from <https://pawnio.eu/> for live hardware smoke testing on an HP laptop.
+- **`gh` CLI** (optional) if managing releases from the terminal; GitHub Actions handles publication automatically via `GITHUB_TOKEN`.
 
-Verify the EmbeddedResource exists before any Release build:
+Verify the signed PawnIO module exists before any Release build:
 
-```bash
-ls -la Resources/LpcACPIEC.bin
+```powershell
+Test-Path Resources\LpcACPIEC.bin
+Get-Item Resources\LpcACPIEC.bin | Select-Object Name, Length
 ```
 
-If it's missing the Release build will fail with a clear error pointing to
-`Resources/PAWN_BUILD.md`. Don't try to work around the error — fix the
-missing file.
+Both `.github/workflows/ci.yml` and `.github/workflows/release.yml` fail fast if `Resources\LpcACPIEC.bin` is missing, because `omenmon-core` embeds it via `include_bytes!`. See `Resources/PAWN_BUILD.md` for details.
 
 ---
 
-## Step 1 — Version bump
+## Step 1 — Version Bump & Changelog
 
-Three files need to know about the new version. Keep them in sync.
+Keep these files in sync:
 
-### `All/Version.cs`
-
-```csharp
-[assembly: AssemblyVersion("1.5.0.0")]
-[assembly: AssemblyFileVersion("1.5.0.0")]
-[assembly: AssemblyInformationalVersion("1.5.0-reborn")]
+### `Cargo.toml`
+```toml
+[workspace.package]
+version = "2.0.0"
+edition = "2024"
 ```
+All four workspace crates (`omenmon-core`, `omenmon-cli`, `omenmon-gui`, `omenmon-e2e`) inherit `version.workspace = true`, and `winresource` stamps Windows `VERSIONINFO` metadata on `omenmon.exe` and `omenmon-gui.exe` from Cargo's package version.
 
-The CI workflow can override `AssemblyVersion` from the build inputs but the
-local `Rebuild` you do in step 2 uses these defaults. Keep them honest.
-
-> **Note:** In CI the `AddVersion` target in `OmenMon.csproj` rewrites this
-> file before compile. The split is deliberate:
->
-> - `AssemblyVersion` keeps only the first three segments (X.Y.Z, .NET pads
->   to X.Y.Z.0). Stable — changing it would break assembly binding.
-> - `AssemblyFileVersion` gets the full four segments, where the 4th is the
->   `BUILD_NUMBER` repo variable (auto-incremented by `build_bump.yml` via
->   `VARIABLE_WRITE_TOKEN`).
->
-> So a shipped binary's *file* version reads as `X.Y.Z.<build#>` (e.g.
-> `1.5.0.42`) in Windows file properties / `Get-FileHash` output, while its
-> *assembly* version stays at `X.Y.Z.0`. The first three segments are what
-> you bump here; the fourth is just a CI counter on `AssemblyFileVersion`.
-
-### `wiki/Home.md`
-
-```markdown
-Fork maintained by [@seakyy](...). Current release: **v1.5.0-reborn** (YYYY-MM-DD).
+### `OmenMon.manifest`
+```xml
+<a1:assemblyIdentity version="2.0.0.0" processorArchitecture="*" name="OmenMon" type="win32"/>
 ```
+`crates/omenmon-cli/build.rs` and `crates/omenmon-gui/build.rs` embed `OmenMon.manifest` (which declares `requireAdministrator`, `PerMonitorV2`, `longPathAware=true`, and `activeCodePage=UTF-8`) **only in `--release` builds** so debug builds and `cargo test` run unprivileged.
 
 ### `CHANGELOG.md`
-
-Promote your `## [Unreleased]` section to a real version header:
+Promote `## [Unreleased]` to a real version section:
 
 ```markdown
-## [1.5.0-reborn] - 2026-MM-DD
+## [2.0.0] - 2026-12-27
 
 > Short one-paragraph summary.
 
-### Fixed
-- ...
 ### Added
 - ...
-### Changed
-- ...
-### Removed
+### Fixed
 - ...
 ```
 
-The `## [X.Y.Z-reborn]` header is what `draft-release.yml` greps for. **Match
-the version exactly** — `1.5.0` and `1.5.0-reborn` are both accepted by the
-extractor, but `v1.5.0` (with the `v` prefix) is not.
+`.github/workflows/release.yml` extracts release notes from `CHANGELOG.md` using `awk`:
+- For tag `v2.0.0` (`VERSION="2.0.0"`), it matches either `## [2.0.0]` or `## [2.0.0-reborn]` and copies everything until the next `## ` heading.
+- **Do not** include a `v` inside the brackets (`## [v2.0.0]` will not match).
 
 ---
 
-## Step 2 — Build locally
+## Step 2 — Local Build, Lint, Test & Visual Gate
 
-```bash
-"/c/Program Files/Microsoft Visual Studio/2022/Enterprise/MSBuild/Current/Bin/MSBuild.exe" \
-  -m -noLogo -restore -p:Configuration=Release -t:Rebuild OmenMon.sln
-```
-
-Two things to check in the output:
-
-- `Build succeeded.` with **0 Warning(s), 0 Error(s)**. Don't ship a build
-  with warnings; future-you won't be able to tell new warnings from old ones.
-- The line `OmenMon -> ...\Bin\OmenMon.exe` actually appears. Confirms the
-  embedded resource picked up `Resources/LpcACPIEC.bin` and the binary made
-  it to `Bin/`.
-
-If you see `error MSB3030` about a missing `Resources/LpcACPIEC.bin`, that's
-not a bug in the build — it's the Release-time safety check refusing to
-ship without the signed Pawn module. Fetch the latest blob from
-[PawnIO.Modules releases](https://github.com/namazso/PawnIO.Modules/releases),
-drop it into `Resources/`, and rebuild.
-
----
-
-## Step 3 — Run the tests
-
-```bash
-"/c/Program Files/dotnet/dotnet" test Tests/OmenMon.Tests/OmenMon.Tests.csproj \
-  -c Release --nologo --no-build
-```
-
-Expected output: **`Passed!  - Failed: 0, Passed: 17, Skipped: 0`** (or
-higher as more model entries are added).
-
-If any test fails, **don't tag**. The model database is what users on
-unfamiliar hardware depend on; a broken entry causes nonsense readouts that
-look like a crash to a non-technical user. Fix the offending `<Model>`
-entry in `OmenMon.xml` first.
-
-The test project is .NET 8 SDK-style; the main project is .NET Framework 4.8.
-That mismatch is intentional and supported — `dotnet test` builds and runs
-the test project independently, the .exe you ship is untouched.
-
----
-
-## Step 4 — SHA256 checksum
-
-**As of v1.4.1 the release CI generates `SHA256SUMS.txt` automatically**
-when a GitHub release is published. The
-`.github/workflows/release.yml` job runs `sha256sum` over the zipped
-artifact (and the inner `OmenMon.exe` if present in the bundle) and
-uploads the result as a release asset alongside the .zip. Users can
-then verify with:
+Run the exact commands CI runs:
 
 ```powershell
-# Windows / PowerShell
-Get-FileHash -Algorithm SHA256 .\OmenMon-v1.4.1-reborn-Release.zip
+# 1. Build fresh debug CLI before E2E (required by omenmon-e2e ProcessRunner & t5_027)
+cargo build --locked -p omenmon-cli
+
+# 2. Zero-warning Clippy lint across all workspace targets
+cargo clippy --workspace --all-targets --locked -- -D warnings
+
+# 3. Full automated workspace suite (555 passed, 0 failed, 3 live-hardware ignored)
+cargo test --workspace --locked --no-fail-fast
+
+# 4. Release binaries (thin LTO, opt-level="z", codegen-units=1, strip="symbols", overflow-checks=true)
+cargo build --release --locked --workspace
 ```
 
+Check four things before tagging:
+
+1. **Clippy exits `0` with 0 warnings.** Never ship with warnings.
+2. **All runnable tests pass (`0` failures).** Current v2.0.0 baseline: **555 passed, 0 failed, 3 ignored** (`omenmon-core` 207, `omenmon-cli` 80, `omenmon-gui` 58 [`lib` 49 + `bin` 9], `omenmon-e2e` 210).
+   - If you edited `docs/MANUAL.md`, make sure Step 1 (`cargo build --locked -p omenmon-cli`) ran **after** your edit so `t5_027_cli_subprocess_man_manual_suite` tests the newly embedded manual.
+3. **Optional live-hardware tests** (on an elevated HP Omen/Victus laptop):
+   ```powershell
+   cargo test -p omenmon-core -- --ignored --nocapture
+   ```
+4. **Optional 21-screenshot visual verification (`OMENMON_SNAPSHOT_DIR`)**:
+   ```powershell
+   $env:OMENMON_SNAPSHOT_DIR = "$env:TEMP\omenmon-snapshots"
+   cargo test --locked -p omenmon-gui --lib test_software_renderer_all_7_tabs_and_min_width_render_cleanly -- --nocapture
+   ```
+   Exports `tab0_dashboard.png`..`tab6_help.png` (`1100×720`), `narrow_tab0.png`..`narrow_tab6.png` (`880×600`), and `dialog0.png`..`dialog6.png` (`1100×720`) via headless `MinimalSoftwareWindow`.
+5. **Release outputs exist and sizes look sane**:
+   - `target\release\omenmon.exe` (~2.34 MiB / `2,454,528` bytes)
+   - `target\release\omenmon-gui.exe` (~18.11 MiB / `18,986,496` bytes)
+   - `OmenMon.xml` present at repository root.
+
+---
+
+## Step 3 — CI & Release Workflow Map
+
+### `.github/workflows/ci.yml` (`OmenMon CI`)
+- **Triggers:** Pushes to `master`, `main`, `release/*`, `v2.0.0*`; pull requests to `master` / `main`; `workflow_dispatch`.
+- **Runner:** `windows-2022` with `dtolnay/rust-toolchain@stable` (`clippy`) and `Swatinem/rust-cache@v2`.
+- **Steps:**
+  1. Verifies `Resources\LpcACPIEC.bin` exists.
+  2. `cargo build --locked -p omenmon-cli`
+  3. `cargo clippy --workspace --all-targets --locked -- -D warnings`
+  4. `cargo test --workspace --locked --no-fail-fast`
+  5. `cargo build --release --locked --workspace`
+  6. Verifies `target\release\omenmon.exe`, `target\release\omenmon-gui.exe`, and `OmenMon.xml`.
+  7. Uploads `OmenMon-CI-Binaries` artifact.
+
+### `.github/workflows/release.yml` (`OmenMon Release`)
+- **Triggers:** Push of any `v*` tag (`git push origin v2.0.0`) or manual `workflow_dispatch` with `tag_name` input.
+- **Stage 1 — `test-and-lint` (`windows-2022`):**
+  - Runs `cargo build --locked -p omenmon-cli`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `cargo test --workspace --locked --no-fail-fast`. Blocks release if any lint or test fails.
+- **Stage 2 — `build-release` (`windows-2022`, `needs: test-and-lint`):**
+  - Verifies `Resources\LpcACPIEC.bin` and runs `cargo build --release --locked --workspace`.
+  - If repository secret `CODE_SIGN_CERT` (base64-encoded `.pfx`) is configured, decodes it and Authenticode-signs `target\release\omenmon.exe` and `target\release\omenmon-gui.exe` using Windows Kits 10 `signtool.exe` (`/fd sha256 /td sha256 /tr http://timestamp.digicert.com/`).
+  - Uploads `release-binaries` artifact (`omenmon.exe`, `omenmon-gui.exe`, `OmenMon.xml`).
+- **Stage 3 — `package-and-release` (`windows-2022`, `needs: [test-and-lint, build-release]`):**
+  - Extracts the matching version section from `CHANGELOG.md` into `release-notes.md`.
+  - Stages and zips `OmenMon-<tag>-Release.zip` containing:
+    - `omenmon.exe`, `omenmon-gui.exe`, `OmenMon.xml`
+    - `README.md`, `get-started.md`, `CHANGELOG.md`, `ARCHITECTURE.md`, `LICENSE.md`, `SECURITY.md`
+    - `docs\MANUAL.md`
+  - Generates `SHA256SUMS.txt` containing SHA-256 digests for `OmenMon-<tag>-Release.zip`, `omenmon.exe`, and `omenmon-gui.exe`.
+  - Publishes or updates (`--clobber`) the GitHub Release via `gh release create` / `gh release edit` with `OmenMon-<tag>-Release.zip`, `omenmon.exe`, `omenmon-gui.exe`, and `SHA256SUMS.txt` attached.
+
+---
+
+## Step 4 — Tagging, Re-Running & Rollback
+
+```powershell
+git tag v2.0.0
+git push origin v2.0.0
+```
+
+- **Re-running a release idempotently:** Trigger **Actions -> OmenMon Release -> Run workflow** and enter `v2.0.0`. Stage 3 detects an existing release via `gh release view` and updates its notes and assets (`--clobber`) without creating duplicates.
+- **Deleting a bad tag (last resort):**
+  ```powershell
+  git tag -d v2.0.0
+  git push origin :refs/tags/v2.0.0
+  ```
+  Then remove the GitHub Release from the Releases UI.
+
+### Verifying Release Checksums
+Users verify downloads against the CI-generated `SHA256SUMS.txt`:
+```powershell
+Get-FileHash -Algorithm SHA256 .\OmenMon-v2.0.0-Release.zip, .\omenmon.exe, .\omenmon-gui.exe
+```
 ```bash
-# Linux / WSL / Git Bash
 sha256sum -c SHA256SUMS.txt
 ```
 
-> **A new build always produces a new hash.** The AssemblyFileVersion is
-> stamped per build (BUILD_NUMBER comes from the workflow's environment),
-> so even a no-op rebuild of the same commit will produce a different
-> binary. Never reuse a SHA-256 across releases — the CI-generated
-> `SHA256SUMS.txt` is the single source of truth for each release.
+---
 
-### Manual hash (only if publishing without CI)
+## Step 5 — Post-Release Housekeeping
 
-If for some reason you publish the .zip directly without going through
-the `release: published` workflow, compute the hash locally and paste
-it under a `## SHA256 checksums` section in the release notes:
+1. **Pin major/security releases** on the GitHub Releases page (`... -> Pin release`).
+2. **Comment & close resolved issues** with the release tag so affected users know to re-test.
+3. **Ensure `## [Unreleased]` remains at the top of `CHANGELOG.md`** for the next development cycle.
 
-```bash
-"/c/Program Files/Git/usr/bin/sha256sum.exe" OmenMon.zip
-```
+---
+
+## Module Rotation (PawnIO `LpcACPIEC.bin`)
+
+The PawnIO module ships as an unmodified Microsoft-signed binary from upstream. When `PawnIO.Modules` publishes an update:
 
 ```powershell
-Get-FileHash .\OmenMon.zip -Algorithm SHA256
-```
+# 1. Download release_X_Y_Z.zip from https://github.com/namazso/PawnIO.Modules/releases
+#    and extract LpcACPIEC.bin.
 
-Do this **after** the build and **before** uploading — anything you do to
-the file between (re-signing, repacking) invalidates the digest.
+# 2. Replace the embedded copy
+Copy-Item C:\path\to\LpcACPIEC.bin Resources\LpcACPIEC.bin -Force
+Get-Item Resources\LpcACPIEC.bin | Select-Object Name, Length   # expect roughly 2-3 KB
 
----
+# 3. Rebuild & run verification
+cargo build --locked -p omenmon-cli
+cargo test --workspace --locked --no-fail-fast
+cargo build --release --locked --workspace
 
-## Step 5 — Commit and push the version bump
+# 4. Smoke-test on elevated HP hardware
+.\target\release\omenmon.exe diag   # verify PawnIO driver opens cleanly
 
-```bash
-git add -A
-git status                                    # sanity check the diff
-git commit -m "Release v1.5.0"
-git push origin master
-```
-
-Push to `master`, not the working branch — the tag in step 6 will be cut
-from this commit. If you've been working on a `v1.5.0` branch the way you
-did for v1.4.0, merge it into `master` first (or set the tag at the merge
-commit when you push).
-
----
-
-## Step 6 — Tag and trigger the draft
-
-```bash
-git tag v1.5.0
-git push origin v1.5.0
-```
-
-What happens automatically:
-
-1. `.github/workflows/draft-release.yml` fires on the `v*.*.*` tag push.
-2. It `awk`-greps `CHANGELOG.md` for `## [1.5.0]` or `## [1.5.0-reborn]`
-   and copies everything until the next `## ` header.
-3. It calls `gh release create v1.5.0 --draft --notes-file ...` which
-   creates an editable draft release with your CHANGELOG section as the body.
-4. Open <https://github.com/seakyy/OmenMon-Reborn/releases>; the draft sits
-   at the top with a "Draft" badge.
-
-**If you tagged wrong**, fix it without deleting the tag — re-run the
-workflow manually:
-
-- Actions tab → "OmenMon Draft Release" → Run workflow → type `1.5.0`.
-- The workflow is idempotent: it sees the existing draft and refreshes its
-  body instead of creating a duplicate.
-
-**If you need to nuke the tag entirely** (last resort, e.g. you tagged the
-wrong commit):
-
-```bash
-git tag -d v1.5.0
-git push origin :refs/tags/v1.5.0          # delete remote tag
-# Then delete the GitHub draft manually on the Releases page.
-```
-
----
-
-## Step 7 — Edit the draft and publish
-
-In the GitHub Releases UI:
-
-1. **Verify the auto-extracted notes are correct.** The workflow grabs
-   from the first `## [version]` line to the next `## ` line — if your
-   CHANGELOG has unusual nesting, scan for missing chunks.
-2. **Attach binaries.** Drag `Bin/OmenMon.exe` into the "Attach binaries"
-   box at the bottom. Optionally also attach a `.zip` if you've prepared
-   one (the `release.yml` workflow will build one after publish anyway, so
-   this is purely so the download is available immediately).
-3. **Paste the SHA256 line** at the bottom of the body.
-4. **Don't check "Set as a pre-release"** unless this is genuinely a
-   release candidate. End-users only see "Latest" downloads by default.
-5. **Click "Publish release"**.
-
-The moment you click Publish, `release.yml` fires. It:
-
-- Re-runs the build with the published tag as `AssemblyVersion`.
-- Zips the result with a versioned filename like `OmenMon-v1.5.0-Release.zip`.
-- Uploads the zip as a release asset alongside your manually-attached .exe.
-
-Refresh the release page after a minute or two — you should see the zip
-appear next to the .exe.
-
----
-
-## Step 8 — Post-release housekeeping
-
-Things to do after publishing, in rough order of urgency:
-
-1. **Pin the release to the top of the repo.** Releases page → click the
-   "..." menu on your release → "Pin release". Especially important for
-   security-flavoured releases (v1.4.0 was one).
-2. **Reply on every issue the release closes** with a short note:
-   > Fixed in v1.5.0 — please grab the latest build and reply if anything's
-   > still off. Closing.
-   Then close them. The `Closes #N` lines in the PR body auto-close on
-   merge but a comment is friendlier than a silent close.
-3. **For security releases especially: reply on the canonical "this bug is
-   reported again" thread** (e.g. #1 for the Defender issue) so users
-   landing there from Google immediately see the resolution.
-4. **Bump `## [Unreleased]` back into `CHANGELOG.md`** at the top so the
-   next development cycle has somewhere to write to:
-   ```markdown
-   ## [Unreleased]
-
-   ## [1.5.0-reborn] - 2026-MM-DD
-   ...
-   ```
-5. **Tweet / Discord-announce** if that's your style. Otherwise just
-   trust the GitHub release feed.
-
----
-
-## Module rotation (PawnIO `LpcACPIEC.bin`)
-
-The PawnIO module ships as a signed binary that's redistributed unmodified
-from upstream. When namazso publishes a new version, here's how to update
-ours:
-
-```bash
-# 1. Grab the latest release zip from PawnIO.Modules
-#    https://github.com/namazso/PawnIO.Modules/releases
-#    Download release_X_Y_Z.zip and extract LpcACPIEC.bin from it.
-
-# 2. Replace our embedded copy
-cp /path/to/extracted/LpcACPIEC.bin Resources/LpcACPIEC.bin
-
-# 3. Sanity-check the file is reasonably-sized (signed AMX blob)
-ls -la Resources/LpcACPIEC.bin            # expect roughly 2-3 KB
-
-# 4. Rebuild and run OmenMon locally
-"/c/Program Files/Microsoft Visual Studio/2022/Enterprise/MSBuild/Current/Bin/MSBuild.exe" \
-  -m -noLogo -restore -p:Configuration=Release -t:Rebuild OmenMon.csproj
-
-# 5. Verify the new build loads it
-./Bin/OmenMon.exe -Diag    # check the "Kernel Driver (PawnIO)" section shows IsOpen: True
-
-# 6. Commit
+# 5. Commit
 git add Resources/LpcACPIEC.bin
-git commit -m "Rotate LpcACPIEC.bin to release_X_Y_Z"
+git commit -m "chore(driver): rotate LpcACPIEC.bin to release_X_Y_Z"
 ```
 
-If a rotation breaks something (e.g. signature verification fails because
-PawnIO updated their pinned keys but the user's installed driver is older),
-the `OmenMon-crash-*.log` and `-Diag` reports will show a `pawnio_load
-returned 0x...` line and your bug-report process is fast. See
-`Resources/PAWN_BUILD.md` for the long-form rationale.
+See `Resources/PAWN_BUILD.md` for signing and compatibility details.
 
 ---
 
-## Diagnostic toolkit (use this when triaging issues)
+## Diagnostic Toolkit (Triaging User Issues)
 
-When a user reports a bug, ask them to run **one** of these:
+Ask users reporting hardware or UI issues to run **one** of:
+- **`omenmon.exe diag --save`** — writes serial-redacted `OmenMon-Diag-YYYYMMDD-HHMMSS.md` next to the binary.
+- **GUI top bar -> Diagnostics -> Copy / Save** — identical bundle (with opt-in `Include Serial` unchecked by default).
 
-- **`OmenMon.exe -Diag`** — writes `OmenMon-Diag-yyyy-mm-dd-HHmmss.md` next
-  to the executable, contents are pasteable into a GitHub issue.
-- **Tray menu → "Copy Diagnostic Info"** — same content, straight to the
-  clipboard. Use for less technical users.
-
-What you get back (and what to look for):
-
-| Section | Look for |
-|---|---|
-| Environment | OmenMon version (are they actually on the latest?), OS bitness |
-| Kernel Driver (PawnIO) | `IsOpen: True`? if False, PawnIO isn't installed correctly |
-| Model Database Match | Native preset or "no native preset"? — that tells you whether they need a model entry added |
-| Auto-Calibration Override | HasCpu / HasGpu flags + sidecar XML — confirms whether the wizard ran and what it found |
-| Recent EC Activity | Ring buffer of EC ops, useful for intermittent bugs (#49-style spikes) |
-| Crash Logs | List of `OmenMon-crash-*.log` files — **ask them to attach these too** |
-| Hardware Probe | The classic `-Probe` dump, same content as before |
-
-**Crash logs (`OmenMon-crash-*.log`) are not auto-attached** — the user
-has to manually drag-drop them into the issue. Always ask, because they
-contain the full exception + diag bundle in one file and that's typically
-the smoking gun.
-
-If the install directory is read-only (Program Files install without
-elevation), crash logs land in
-`%LOCALAPPDATA%\OmenMon-Reborn\` instead. Tell the user to check there.
+Key sections to inspect:
+- **Environment & Elevation:** OmenMon version, OS build, Administrator status, PawnIO DLL/driver status.
+- **Model Resolution & AutoCal:** Native `<Model>` match vs `AutoDetector` vs `default_2022()`, plus `KnownBoards` / `OmenMon-AutoCal.xml` state.
+- **Well-Known Registers & EC Trace:** Plausibility warnings and recent `EcTrace` operations.
+- **Crash & Runtime Logs:** Timestamped `OmenMon-crash-YYYYMMDD-HHMMSS.log` (beside the binary or under `%LOCALAPPDATA%\OmenMon\logs\`, 10-file rotation, PII-redacted) and rotating GUI log at `%LOCALAPPDATA%\OmenMon\logs\omenmon-gui.log` (2 MiB rotation).
 
 ---
 
-## Things that go wrong (and what to do)
+## Troubleshooting Release Issues
 
-### Tag pushed but no draft appeared
-
-- Check Actions tab → "OmenMon Draft Release" → did the workflow run?
-- If it ran red: open the failed run, read the log. Most likely cause:
-  the CHANGELOG section couldn't be found (version mismatch between tag
-  and CHANGELOG header). Fix CHANGELOG, then re-run the workflow manually
-  (Actions → Run workflow → type the version).
-- If it didn't run at all: did you push the tag? `git push origin v1.5.0`
-  is **not** the same as `git push origin master`. Tags need their own push.
-
-### `MSB3030 — Missing required file: Resources/LpcACPIEC.bin`
-
-Working as intended. Release builds refuse to ship without the signed
-Pawn module. Pull the latest from PawnIO.Modules releases (see "Module
-rotation" above), drop it into `Resources/`, rebuild.
-
-### `pawnio_load returned 0x80070057` at runtime
-
-Bad blob. The user's `LpcACPIEC.bin` (either side-by-side override or
-embedded) is missing, corrupt, or signed with a key the installed
-`PawnIO.sys` doesn't trust. Most often: their PawnIO install is older
-than the module rotation. Tell them to update PawnIO from
-<https://pawnio.eu/>.
-
-### Defender re-flags the .exe
-
-If users start reporting Defender warnings again after a v1.4.0+
-release:
-
-1. Confirm they're on the **new** version, not a stale v1.3.x. The
-   informational version is shown in the tray's "About" dialog and at
-   the top of `-Diag` output.
-2. If they're on the new version and still flagged, it's likely an
-   Anthropic / heuristic false positive on `OmenMon.exe` itself (the
-   PawnIO driver is signed and not the cause). Submit the binary to
-   <https://www.microsoft.com/wdsi/filesubmission> as a false-positive
-   report. They typically respond within 48 h.
-
-### Tests fail in CI but pass locally (or vice versa)
-
-`Tests/OmenMon.Tests` walks parent directories to find `OmenMon.xml`. If
-CI runs from a different working directory than locally, the test walk
-might miss the XML. Reproduce by deleting `Bin/OmenMon.xml` locally and
-running tests again; if that breaks them, that's the cause.
+- **Release workflow did not trigger:** Confirm you pushed the tag itself (`git push origin v2.0.0`), not only the branch.
+- **Release notes fell back to generic text:** Verify `CHANGELOG.md` contains `## [2.0.0]` or `## [2.0.0-reborn]` (without `v`).
+- **`Resources\LpcACPIEC.bin missing!` error:** Restore the signed blob from `PawnIO.Modules` releases before building.
+- **`t5_027_cli_subprocess_man_manual_suite` fails after editing `docs/MANUAL.md`:** Run `cargo build --locked -p omenmon-cli` first so `target\debug\omenmon.exe` embeds the updated `docs/MANUAL.md`.
+- **Windows Defender false positive on a new release:** Submit the affected release binary (`omenmon.exe` or `omenmon-gui.exe`) to <https://www.microsoft.com/wdsi/filesubmission> as a false positive (typically cleared within 48 hours). See `SECURITY.md`.
 
 ---
 
-## Numbering convention
+## Release Checklist
 
-`MAJOR.MINOR.PATCH-reborn`:
-
-- **MAJOR** — kernel-driver-class or fork-defining change. PawnIO migration
-  was 1.4.0 because it changed the install model entirely.
-- **MINOR** — new user-visible features or non-trivial fixes. Hysteresis,
-  per-app fan profiles, new BIOS surfaces. Typical cadence: every few weeks.
-- **PATCH** — pure fix release with no new functionality. Cut ad-hoc when
-  a regression is bad enough to warrant it; don't wait for the next minor.
-
-The `-reborn` suffix stays for the lifetime of the fork. Don't drop it
-just because the version got bigger.
-
----
-
-## Checklist (rip this out and tape it next to your monitor)
-
-```
-[ ] Version bumped in All/Version.cs, wiki/Home.md, CHANGELOG.md
-[ ] `## [Unreleased]` section promoted to a real version header in CHANGELOG
-[ ] Build clean: 0 warnings, 0 errors, Release config
-[ ] Tests pass: 17/17 in OmenMon.Tests
-[ ] SHA256 computed and copied
-[ ] Master commit pushed
-[ ] Tag pushed: git tag vX.Y.Z && git push origin vX.Y.Z
-[ ] Draft release created (verify in GitHub UI)
-[ ] Notes look right
-[ ] OmenMon.exe attached
-[ ] SHA256 pasted at bottom of notes
-[ ] Published
-[ ] release.yml ran and uploaded the zip
-[ ] Closed issues commented on and closed
-[ ] Pinned (for security/major releases)
-[ ] Re-added `## [Unreleased]` to CHANGELOG for the next cycle
+```text
+[ ] Version updated in Cargo.toml, OmenMon.manifest, and CHANGELOG.md (no "v" in brackets)
+[ ] `cargo build --locked -p omenmon-cli` succeeded
+[ ] `cargo clippy --workspace --all-targets --locked -- -D warnings` — 0 warnings
+[ ] `cargo test --workspace --locked --no-fail-fast` — 550+ passed, 0 failed
+[ ] Optional: 21 PNG screenshots audited via OMENMON_SNAPSHOT_DIR
+[ ] `cargo build --release --locked --workspace` — omenmon.exe & omenmon-gui.exe verified
+[ ] Branch commit pushed
+[ ] Tag pushed: `git tag vX.Y.Z; git push origin vX.Y.Z`
+[ ] `.github/workflows/release.yml` Stages 1, 2, 3 all green
+[ ] GitHub Release contains OmenMon-vX.Y.Z-Release.zip, omenmon.exe, omenmon-gui.exe, SHA256SUMS.txt
+[ ] Resolved issues commented & closed; `## [Unreleased]` present at top of CHANGELOG.md
 ```

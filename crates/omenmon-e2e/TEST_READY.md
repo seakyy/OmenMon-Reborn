@@ -10,10 +10,10 @@ Verified offline (`--offline --locked`) against the pure-Rust 4-crate workspace 
 
 | Crate / Target | Passed | Failed | Ignored | Notes |
 |---|---:|---:|---:|---|
-| `omenmon-core` (unit) | **183** | 0 | 3 | Enterprise-hardened HAL, COM MTA, pipe cap, crash log rotation, embedded 18-topic `manual.rs`; 3 live-hardware `#[ignore]`d tests (`test_wmi_baseboard`, `test_query_hpqbintm_instance`, `test_pawnio_open`) |
-| `omenmon-cli` (unit) | **80** | 0 | 0 | Injectable HAL, chainable args, `man`/`-Man`, `batcare --password-stdin`, `bios --fantable` ceiling, `CTRL_LOGOFF/SHUTDOWN_EVENT`, `ecmon` overflow/cap guards, JSON & exit codes |
-| `omenmon-gui` (`lib` unit) | **29** | 0 | 0 | Headless `HardwareActor`, deadlock-free `IpcServer`, `IoMon.ttf` rasterizer, `help_model`, `RotatingLogWriter`, UTF-8 tray tooltip, `MinimalSoftwareWindow` 7-tab + 880px render |
-| `omenmon-gui` (`bin` unit) | **1** | 0 | 0 | Startup flag parsing (`--minimize`, `--toggle`, `-Run Gui`) |
+| `omenmon-core` (unit) | **207** | 0 | 3 | Enterprise-hardened HAL, Win32 SDDL DACLs (`os/security.rs`), `release_manual_fan_control`/`apply_preset`, `FanProgramRunner` mode-restore/pause, `FanCurveError::OutOfOrder`, `AutoCalStore` wide-spaced boards, WMI COM `VT_I4` & event reconnect, UTF-16LE Task Scheduler XML, crash log rotation, 18-topic `manual.rs`; 3 live-hardware `#[ignore]`d tests (`test_wmi_baseboard`, `test_query_hpqbintm_instance`, `test_pawnio_open`) |
+| `omenmon-cli` (unit) | **80** | 0 | 0 | Injectable HAL, chainable args, `man`/`-Man`, `batcare --password-stdin`, `bios --fantable` ceiling, `CTRL_LOGOFF/SHUTDOWN_EVENT`, `ecmon` overflow/cap guards, `DiagEnvOptions::from_live_host_with_ec`, JSON & exit codes |
+| `omenmon-gui` (`lib` unit) | **49** | 0 | 0 | Headless `HardwareActor` P0–P2 state machine + direct refresh rate/GPU reboot balloon, SDDL Admin-only deadlock-free `IpcServer`, `IoMon.ttf` 3-digit `>= 100 °C` rasterizer, `help_model`, `RotatingLogWriter`, UTF-8 tray tooltip, tray `Battery Care` submenu states, `AuroraSlider` drag/keyboard, independent CPU/GPU sliders, 60s sparklines, `Detected:` refresh-rate quick-pick chips, 6-row keyboard grid + preset confirm-delete UX, collapsed `AnimTable 0x07`, `MinimalSoftwareWindow` 21-PNG suite (`1100×720` tabs, `880×600` narrow tabs, 7 dialogs) |
+| `omenmon-gui` (`bin` unit) | **9** | 0 | 0 | Startup flag parsing (`--minimize`, `--toggle`, `-Run Gui`), `build_sparkline_paths`, dynamic fan RPM headroom & refresh-rate model sync, absolute app-dir default profile/diag paths, settings validation/toggle isolation/`°F` conversion, optimistic toggle + RGB + sparkline snapshot resync |
 | `omenmon-e2e` (`lib` unit) | **1** | 0 | 0 | Workspace link & safety harness sanity check |
 | `omenmon-e2e` — **Tier 1 (`tier1_features.rs`)** | **75** | 0 | 0 | Isolated feature contracts across FA-01..FA-15 (`5 × 15`) |
 | `omenmon-e2e` — **Tier 2 (`tier2_boundaries.rs`)** | **75** | 0 | 0 | Boundary values, negative inputs & asset/manifest checks (`5 × 15`) |
@@ -21,9 +21,11 @@ Verified offline (`--offline --locked`) against the pure-Rust 4-crate workspace 
 | `omenmon-e2e` — **Tier 4 (`tier4_scenarios.rs`)** | **15** | 0 | 0 | Multi-feature real-world scenarios, stress & safety invariants |
 | `omenmon-e2e` — **Tier 5 (`tier5_adversarial.rs`)** | **28** | 0 | 0 | M3/M5 engines, XXE/bounds/UTF-8 fuzzing, deadlock-free IPC/pipe cap DoS, lifecycle safety, crash-log rotation & Core/CLI/GUI `man` parity (`t5_001`–`t5_028`) |
 | Doc-tests (`core`, `e2e`, `gui`) | **0** | 0 | 0 | Clean |
-| **Total** | **503** | **0** | **3** | **506 total tests; 100% of runnable tests passing** |
+| **Total** | **555** | **0** | **3** | **558 total tests; 100% of runnable tests passing (`210` E2E across Tiers 1–5 + `lib`)** |
 
 - **Clippy Gate:** `cargo clippy --offline --locked --workspace --all-targets -- -D warnings` — **PASS (0 warnings)**
+- **Release Binaries:** `target\release\omenmon.exe` (**2,454,528 bytes / ~2.34 MiB**), `target\release\omenmon-gui.exe` (**18,986,496 bytes / ~18.11 MiB**) — thin LTO, `opt-level = "z"`, `strip = "symbols"`, `overflow-checks = true`, embedded `OmenMon.manifest`.
+- **Visual Verification:** **21/21** rendered PNGs (`tab0..6`, `narrow_tab0..6`, `dialog0..6`) verified via `OMENMON_SNAPSHOT_DIR` under Slint 1.18 `MinimalSoftwareWindow`.
 - **Zero Outbound Telemetry Audit:** Verified by `t4_005_workspace_zero_outbound_network_telemetry_audit`.
 - **Hardware Safety:** Zero live EC (`0x62`/`0x66`) port writes or mutating host CLI commands are ever executed by the automated suite.
 
@@ -60,7 +62,7 @@ cargo test -p omenmon-core -- --ignored --nocapture
 
 ## 4. How to Run the Full Verification Suite
 
-> **Prerequisite:** Always build `omenmon-cli` before running `omenmon-e2e` so `ProcessRunner` executes a fresh `target\debug\omenmon.exe`.
+> **Prerequisite:** Always build `omenmon-cli` (`cargo build --locked -p omenmon-cli`) before running `omenmon-e2e` so `ProcessRunner` executes a fresh `target\debug\omenmon.exe` (especially after editing `docs/MANUAL.md` or CLI code, since `t5_027` compares `omenmon.exe man --all` against the freshly compiled `omenmon_core::manual::FULL_MANUAL_MD`).
 
 ### Standard Online / Local Developer Shell (MSVC Developer PowerShell)
 ```powershell
@@ -83,7 +85,12 @@ cargo test --offline --locked --workspace --no-fail-fast
 cargo clippy --offline --locked --workspace --all-targets -- -D warnings
 ```
 
-### Release Binary Build Check
+### Release Binary Build & Visual Screenshot Verification
 ```powershell
+# Build optimized release binaries (~2.34 MiB CLI, ~18.11 MiB GUI)
 cargo build --offline --locked --release --workspace
+
+# Optional: export all 21 software-rendered Aurora UI screenshots (tab0..6, narrow_tab0..6, dialog0..6)
+$env:OMENMON_SNAPSHOT_DIR = "$env:TEMP\omenmon-snapshots"
+cargo test --offline --locked -p omenmon-gui --lib test_software_renderer_all_7_tabs_and_min_width_render_cleanly -- --nocapture
 ```

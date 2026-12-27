@@ -1,7 +1,7 @@
 # OmenMon Reborn v2.0.0 — Pre-Release Hardware Test Report
 
-> **v2.0.0 FINAL RELEASE STATUS: ALL 15 PRE-RELEASE DEFECTS (`BUG-01`–`BUG-15`) FIXED, ENTERPRISE-HARDENED & VERIFIED.**
-> The original M1/M2 pre-release hardware audit (2026-11-14) catalogued 15 defects below. All 15 defects — including both release blockers (`BUG-07` and `BUG-11`) — plus enterprise security/lifecycle hardening, simplified Aurora UX, and offline Linux `man`-style documentation (`docs/MANUAL.md`, `omenmon man`, GUI `Help & Manual`) have been implemented and verified under **503 passing automated tests** (0 failed, 3 live-hardware ignored) and **0 clippy warnings**.
+> **v2.0.0 FINAL RELEASE STATUS: ALL 15 PRE-RELEASE DEFECTS (`BUG-01`–`BUG-15`) FIXED, AURORA UI COMPLETE, P0/P1/P2 HARDENED & VERIFIED.**
+> The original M1/M2 pre-release hardware audit (2026-11-14) catalogued 15 defects below. All 15 defects — including both release blockers (`BUG-07` and `BUG-11`) — plus Slint 1.18 software-only Aurora UI completion & P3 UX/tray polish, P0/P1/P2 fan/AutoCal/ThermalPanic/`XFCD`/WMI/Task Scheduler fixes, Win32 SDDL security boundaries, and offline Linux `man`-style documentation (`docs/MANUAL.md`, `omenmon man`, GUI `Help & Manual`) have been implemented and verified under **555 passing automated tests** (0 failed, 3 live-hardware ignored), **0 clippy warnings**, and **21 visually audited screenshots**.
 
 ## v2.0.0 Final Resolution Matrix (`BUG-01` – `BUG-15`)
 
@@ -17,21 +17,31 @@
 | **BUG-08** | Medium | **FIXED & VERIFIED** | `omenmon-cli` (`src/args.rs`): Full segmenting tokenizer handles global flags (`-v`/`--verbose`/`-j`/`--json`) in any position before/around legacy `-Verb` tokens and normalizes `-?`, `-Help`, `-Usage`, `--usage`. | `omenmon-cli` (`args.rs` unit suite), `omenmon-e2e` (`t1_058`, `t5_016`) |
 | **BUG-09** | Medium | **FIXED & VERIFIED** | `omenmon-cli` (`src/commands/bios.rs`, `src/commands/fan.rs`): Explicit validation errors returned before hardware open for malformed `--fanlevel` (`35,abc`), incomplete `--color` (`FF0000:00FF00`), and out-of-range levels (`> 54/55`). | `omenmon-cli` (`bios.rs` / `fan.rs` unit tests), `omenmon-e2e` (`t5_016`) |
 | **BUG-10** | Low | **FIXED & VERIFIED** | `omenmon-cli` (`src/error.rs`, `src/commands/*.rs`): Typed `CliError` maps exact C# v1.6.2 non-zero exit codes (`1` BIOS, `2` EC/Usage, `3` Config/IO, `4` Task) on every validation and execution failure. | `omenmon-cli` (`test_exit_codes_match_csharp_v162`), `omenmon-e2e` (`t2_051`, `t5_016`) |
-| **BUG-11** | **High (Blocker)** | **FIXED & VERIFIED** | `omenmon-core` (`os/single_instance.rs`) + `omenmon-gui` (`src/main.rs`): RAII `SingleInstanceGuard` (`Global\OmenMon_GUI_Mutex`) retries IPC and unconditionally returns without launching a second GUI window if already running. | `omenmon-core` (`single_instance.rs` unit tests), `omenmon-e2e` (`t1_061`, `t2_062`) |
-| **BUG-12** | Medium | **FIXED & VERIFIED** | `omenmon-gui` (`src/ipc.rs`) + `omenmon-cli` (`src/commands/gui.rs`): Hardened overlapped duplex named pipe (`PIPE_REJECT_REMOTE_CLIENTS`, deadlock-free bounded I/O removing blocking `FlushFileBuffers`, `DisconnectNamedPipe` across clients) + CLI Win32 `CreateFileW` (`SECURITY_SQOS_PRESENT \| SECURITY_ANONYMOUS`) & `WaitNamedPipeW` retry loop. | `omenmon-cli` (`test_gui_ipc_handles_pipe_busy_with_wait_retry`, `test_gui_ipc_times_out_on_stalled_server_and_rejects_oversized_reply`), `omenmon-gui` (`test_ipc_non_reading_client_never_deadlocks_server_or_stop`), `omenmon-e2e` (`t4_011`, `t5_011`, `t5_021`) |
+| **BUG-11** | **High (Blocker)** | **FIXED & VERIFIED** | `omenmon-core` (`os/single_instance.rs`) + `omenmon-gui` (`src/main.rs`): RAII `SingleInstanceLock` (`Global\OmenMonGui`, with `Local\OmenMonGui` fallback) retries IPC and unconditionally returns without launching a second GUI window if already running. | `omenmon-core` (`single_instance.rs` unit tests), `omenmon-e2e` (`t1_061`, `t2_062`) |
+| **BUG-12** | Medium | **FIXED & VERIFIED** | `omenmon-gui` (`src/ipc.rs`) + `omenmon-cli` (`src/commands/gui.rs`) + `omenmon-core` (`os/security.rs`): Hardened overlapped duplex named pipe (`SDDL_ADMIN_ONLY_PIPE` DACL, `PIPE_REJECT_REMOTE_CLIENTS`, deadlock-free bounded I/O removing blocking `FlushFileBuffers`, `DisconnectNamedPipe` across clients) + CLI Win32 `CreateFileW` (`SECURITY_SQOS_PRESENT \| SECURITY_ANONYMOUS`) & `WaitNamedPipeW` retry loop. | `omenmon-cli` (`test_gui_ipc_handles_pipe_busy_with_wait_retry`, `test_gui_ipc_times_out_on_stalled_server_and_rejects_oversized_reply`), `omenmon-gui` (`test_ipc_non_reading_client_never_deadlocks_server_or_stop`), `omenmon-e2e` (`t4_011`, `t5_011`, `t5_021`) |
 | **BUG-13** | Medium | **FIXED & VERIFIED** | `omenmon-gui` (`src/actor.rs`): Moved 100% of WMI/BIOS/EC/Pipe polling and commands onto a dedicated COM-MTA `HardwareActor` pushing immutable `MonitorSnapshot`s to the STA UI thread via `slint::invoke_from_event_loop`. | `omenmon-gui` (`actor.rs` headless test suite), `omenmon-e2e` (`t5_006`, `t5_018`, `t5_019`, `t5_023`) |
 | **BUG-14** | Low | **FIXED & VERIFIED** | `omenmon-gui` (`src/win32_ui.rs`, `src/main.rs`): Removed global title-based `FindWindowW` lookup; resolves and caches the current-thread top-level `HWND` via `EnumThreadWindows(GetCurrentThreadId())`. | `omenmon-gui` (`win32_ui.rs` & build verification) |
 | **BUG-15** | Low | **FIXED & VERIFIED** | `omenmon-gui` (`src/ipc.rs`): Rejects unknown/malformed IPC payloads with single-line sanitized `ERR:<reason>\n` (preventing CRLF response splitting) and oversized `>512B` frames with `ERR:command too long\n`; supports `key` (`IpcCommand::OmenKey`) alongside all 7 control verbs. | `omenmon-gui` (`test_ipc_command_parsing`), `omenmon-e2e` (`t4_011`, `t5_011`, `t5_017`, `t5_021`) |
 
-### Enterprise Hardening & Final Release Gate Verification (`v2.0.0`)
+### Enterprise Hardening, Aurora UI & Final Release Gate Verification (`v2.0.0`)
 
 | Verification Target | Passed | Failed | Ignored | Key Coverage |
 |---|---:|---:|---:|---|
-| `omenmon-core` (unit) | **183** | 0 | 3 | COM MTA & `SAFEARRAY` hardening, `MAX_PIPE_CLIENTS = 16`, `OmenMon-crash-*.log` rotation, volatile `RebootOnceLock`, `SingleFan` AutoCal, `EcRetryLimit = 1`, `8000` RPM cap, 18-topic `manual.rs` |
-| `omenmon-cli` (unit) | **80** | 0 | 0 | `man`/`-Man`, `batcare --password-stdin`, `bios --fantable` ceiling, `baseboard` redaction, `CTRL_LOGOFF/SHUTDOWN_EVENT`, `ecmon` overflow/history caps, trusted sibling GUI lookup |
-| `omenmon-gui` (`lib` + `bin` unit) | **30** | 0 | 0 | Deadlock-free `IpcServer`, `WM_QUERYENDSESSION`/`WM_ENDSESSION` + crash hook + rotating log, freeze-board level-54 release, `ResetSafeDefaults`, UTF-8 tray tooltips, 7-tab + 880px software render |
+| `omenmon-core` (unit) | **207** | 0 | 3 | Win32 SDDL DACLs (`SDDL_EC_MUTEX`, `SDDL_FAN_DATA_PIPE`, `SDDL_ADMIN_ONLY_PIPE`), `release_manual_fan_control`/`apply_preset`, `FanProgramRunner` mode-restore/pause, `FanCurveError::OutOfOrder`, `AutoCalStore` wide-spaced boards, WMI COM `VT_I4` & event reconnect, UTF-16LE Task Scheduler XML, crash log rotation, 18-topic `manual.rs` |
+| `omenmon-cli` (unit) | **80** | 0 | 0 | `man`/`-Man`, `batcare --password-stdin`, `bios --fantable` ceiling, `baseboard` redaction, `CTRL_LOGOFF/SHUTDOWN_EVENT`, `ecmon` overflow/history caps, `DiagEnvOptions::from_live_host_with_ec`, trusted sibling GUI lookup |
+| `omenmon-gui` (`lib` + `bin` unit) | **58** | 0 | 0 | `lib` **49** + `bin` **9**: Slint 1.18 software renderer (zero dGPU wakeup), `AuroraSlider`, Lucide icons, 60s sparklines & dynamic RPM headroom, `XFCD`/Adapter/Throttling pills, independent CPU/GPU manual sliders, `Detected:` refresh-rate quick-pick chips, 6-row keyboard grid + two-step preset delete UX, collapsed `AnimTable 0x07`, `Pause Live Dump`, absolute app-dir default export/diag paths, decoupled switch saves, tray Battery Care submenu + GPU-mode reboot balloon, `SDDL_ADMIN_ONLY_PIPE`, P0–P2 `HardwareActor` state machine, 21-screenshot visual verification |
 | `omenmon-e2e` (`lib` + Tiers 1–5) | **210** | 0 | 0 | Feature contracts (75), boundaries (75), pairwise (16), stress scenarios (15), adversarial & manual parity (`t5_001`–`t5_028`, 28 tests) |
-| **Workspace Total** | **503** | **0** | **3** | **Clippy (`--all-targets -- -D warnings`): 0 warnings** |
+| **Workspace Total** | **555** | **0** | **3** | **Clippy (`--all-targets -- -D warnings`): 0 warnings** |
+
+#### Release Binary & Security Gate Summary (`v2.0.0`)
+- **Release Binaries (`cargo build --release --locked --workspace`, `opt-level = "z"`, `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, `overflow-checks = true`, embedded `OmenMon.manifest`):**
+  - `target/release/omenmon.exe`: **2,454,528 bytes (~2.34 MiB)**
+  - `target/release/omenmon-gui.exe`: **18,986,496 bytes (~18.11 MiB)**
+- **GUI Renderer & Memory Hygiene:** Slint 1.18 `renderer-software` + `backend-winit` (`default-features = false`, zero OpenGL/FemtoVG/dGPU wakeup), downscaled `Logo128.png` + embedded `IoMon.ttf`, `SLINT_DESTROY_WINDOW_ON_HIDE=1` + `EmptyWorkingSet` on tray hide, **21/21** rendered PNGs (`tab0..6` `1100×720`, `narrow_tab0..6` `880×600`, `dialog0..6`) visually audited.
+- **Win32 SDDL Security Boundary (`crates/omenmon-core/src/os/security.rs`):**
+  - `Global\Access_EC` mutex: `SDDL_EC_MUTEX` (`BA`/`SY` full control, `WD` `0x001F0001` for cross-app EC synchronization).
+  - `\\.\pipe\OmenMon_FanData`: `SDDL_FAN_DATA_PIPE` (`BA`/`SY` full control, `AU` `GENERIC_READ` read-only for overlays/DeltaT).
+  - `\\.\pipe\OmenMon_GUI_IPC`: `SDDL_ADMIN_ONLY_PIPE` (`BA`/`SY` only when elevated; rejects non-elevated IPC clients).
 
 ---
 

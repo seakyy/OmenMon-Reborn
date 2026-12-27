@@ -1,6 +1,6 @@
 # OmenMon-Reborn v2.0.0 (Rust) — Implementation Status & Roadmap
 
-This document tracks the v2.0.0 Rust rewrite on branch `v2.0.0` (`master` remains untouched at C# v1.6.2-reborn `64029f7`).
+This document tracks the v2.0.0 Rust rewrite on branch `v2.0.0-rust-enterprise` (`master` remains untouched at C# v1.6.2-reborn `64029f7`).
 
 ---
 
@@ -160,15 +160,37 @@ Defined object-safe trait boundaries for 100% deterministic mock testing without
 - **Tier 5E Adversarial E2E Suite (`omenmon-e2e`):**
   - Expanded `ProcessRunner` allowlist for read-only `man`/`-Man` and pre-hardware validation commands and added 9 adversarial tests (`t5_020`–`t5_028`, **28** Tier 5 tests / **210** total E2E tests) covering UTF-8/overflow fuzzing, IPC stalled-client non-deadlock/CRLF/oversized, `FanDataPipeServer` `MAX_PIPE_CLIENTS` cap, `HardwareActor` freeze-board release/shutdown/reset, `SingleFan` AutoCal & `EcRetryLimit=1` & RPM caps, partial-error baseline restore, `split_windows_args`, crash-log rotation, manifest checks, and full Core + CLI + GUI `man` parity.
 
-### 3.7 Final Release Gate Verification Summary (`v2.0.0`)
-- `cargo build --offline --locked -p omenmon-cli`: **PASS** (0 warnings)
-- `cargo clippy --workspace --all-targets --offline --locked -- -D warnings`: **PASS** (0 warnings)
-- `cargo test --workspace --offline --locked --no-fail-fast`: **PASS — 503 passed, 0 failed, 3 ignored** (0 doc-test failures):
-  - `omenmon-core` unit: **183 passed, 0 failed, 3 ignored** (live-hardware `#[ignore]`d)
-  - `omenmon-cli` unit: **80 passed, 0 failed**
-  - `omenmon-gui` unit: **30 passed, 0 failed** (`lib` 29, `bin` 1)
-  - `omenmon-e2e` (Tiers 1–5): **210 passed, 0 failed** (`lib` 1, `tier1_features` 75, `tier2_boundaries` 75, `tier3_pairwise` 16, `tier4_scenarios` 15, `tier5_adversarial` 28)
-- Outbound network telemetry: **none** (verified by `t4_005_workspace_zero_outbound_network_telemetry_audit`).
+### 3.7 Software Renderer, Aurora UI Finish, P0/P1/P2 Fixes & Win32 SDDL Security (`8e045e6`, `100d4f1`, Wave 1–4)
+- **Slint 1.18 Software-Only Renderer & Binary Optimization (`100d4f1`):**
+  - Configured `slint = { version = "1.18", default-features = false, features = ["compat-1-2", "std", "backend-winit", "renderer-software"] }`, eliminating OpenGL/FemtoVG/AccessKit overhead and preventing discrete GPU wake-ups on Hybrid/Optimus laptops.
+  - Downscaled `Resources/Logo128.png` (-3.94 MiB RGBA), embedded `Resources/IoMon.ttf` (`ui/theme.slint` + `build.rs`), enabled release `opt-level = "z"`, `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"` (retaining `overflow-checks = true`), and defaulted `SLINT_DESTROY_WINDOW_ON_HIDE=1` with `EmptyWorkingSet` trim on tray hide.
+  - Added live configurable `UpdateMonitorIntervalMs` (`100–5000 ms`, default `250 ms`) with 3-tier telemetry polling, off-actor workers, non-blocking file dialogs, `Arc<AppConfig>` snapshots, and coalesced diff-skip UI updates.
+- **Aurora UI Completion (`ui/theme.slint`, `ui/*.slint`, `src/{main,lib,tray,tray_icon_gen,win32_ui}.rs`):**
+  - Centralized Aurora `Theme` global (`#07090f`/`#0f1426` surfaces, `#03ef9b`/`#4182c9`/`#8804ff` gradients, `IoMon` figure font, `Segoe UI`, `Consolas`), replaced every `std-widgets` `Slider` with keyboard/drag-accessible `AuroraSlider` (**0** leftover `std-widgets` slider imports), upgraded sidebar navigation to `18×18` Lucide stroke `Path` icons with `3px` Aurora active bars, and moved OSD toasts to bottom-right stacking above warning banners.
+  - **Dashboard:** 60-second 1-Hz SVG sparklines (`400×30`) in all 4 `StatCard`s, dynamic fan RPM progress/sparkline headroom (`compute_fan_rpm_scale`), `XFCD` countdown pill, BIOS `Adapter` & `THROTTLING` danger pills, and independent CPU/GPU manual fan sliders with `Linked: CPU+GPU` toggle.
+  - **Power & GPU, Lighting, EC, Fan Curves, Settings & Dialogs:** Clickable `Detected:` display refresh-rate quick-pick `ActionChip`s (`SetDisplayRefreshRate`), 6-row vector 4-zone keyboard grid (`3=WASD, 2=Left, 1=Mid, 0=Right`), Lighting preset two-step `Confirm Delete` / `Cancel` guard + input clear, collapsed-by-default Experimental `AnimTable (0x07)` card gated behind `AdvancedMode` with readback verification warning, `Pause Live Dump` toggle in EC Inspector (1 Hz throttled live dump), unsaved curve-switch inline confirmation, absolute app-dir default export/diag paths (`OmenMonFanProfile.xml`, `OmenMon-Diag.md`), decoupled switch saves (`save-toggle-settings`) with explicit numeric validation, `°F`-aware Thermal Panic & Fan Curve `Add Stop`, live `Include Serial` toggle in Diag/Probe dialog, window rect save/restore + `IsIconic` minimized polling, embedded exe icon in `TrayBalloonNotifier` (including GPU-mode reboot balloons when minimized/hidden), 3-digit `>= 100 °C` tray temperature badges, `Fan Max (Safe 98%)` label, `CheckMenuItem` active Color Presets, and capability-aware `Battery Care` tray submenu (`80%`, `50%`, `100% / Off`).
+- **Win32 SDDL Security Boundaries (`crates/omenmon-core/src/os/security.rs`):**
+  - Added RAII `OwnedSecurityAttributes` (`from_sddl` / `from_sddl_for_current_owner`, `LocalFree` on `Drop`):
+    - `SDDL_EC_MUTEX` (`D:(A;;GA;;;BA)(A;;GA;;;SY)(A;;0x001F0001;;;WD)`) on `Global\Access_EC` + widened `OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE)`.
+    - `SDDL_FAN_DATA_PIPE` (`D:(A;;GA;;;BA)(A;;GA;;;SY)(A;;GR;;;AU)`) on `\\.\pipe\OmenMon_FanData` (read-only for Authenticated Users).
+    - `SDDL_ADMIN_ONLY_PIPE` (`D:(A;;GA;;;BA)(A;;GA;;;SY)`) on `\\.\pipe\OmenMon_GUI_IPC` (strictly Administrators & SYSTEM when elevated).
+- **P0/P1/P2 Hardware, State-Machine, COM & Task Scheduler Fixes (`8e045e6`, `100d4f1`, Wave 1/2):**
+  - **P0 Fan/AutoCal/ThermalPanic/`XFCD`:** `Platform::release_manual_fan_control()` (never writes raw `0xFF` to EC `SRP1`/`SRP2` under `FanLevelUseEc`, clears `OMCC`, resets `XFCD=0`), `FanProgramRunner::terminate_with_mode_restore` & `pause_for_override()`, `SetFanMode` restoration ordering, RAII `AutoCalFinishNotifier` suspend/resume guard, freeze-board `Max Fan` safe ceiling (`54`) applied before flipping state + hidden `tray_floor` `<= 5s` poll cap for `XFCD` maintenance, `FanCurveError::OutOfOrder` (`next < prev`), `FanStateGuard::drop` EC-level guard, and immediate low-byte trace in `EmbeddedController::write_word`.
+  - **P1/P2:** Transcend 14 (`8E41`) safe BIOS startup (gates only RGB color table & GPU power override), WMI COM `VT_I4` + `CoInitializeSecurity` + `WmiBiosTransport` reconnect-and-retry + `WmiEventMultiplexer` exponential-backoff reconnect (`1s..=30s`, triggered on `PowerEvent::Resume`), 1000ms WMI BIOS throttle (removed `|| cput_reading.is_none()`), `AutoCalStore` wide-spaced board fix preserving all 8 wide-spaced known boards (`8D87`, `8EEC`, `8DD6`, `8D41`, `8ED6`, `8EDC`, `8572`, `8575`), `Platform::apply_preset()` live unknown-model reload, `Shutdown` restore ordering (AutoCal join -> immediate fan/display/pipe restore -> bounded bg thread join), `DiagEnvOptions::from_live_host_with_ec`, Task Scheduler UTF-16LE BOM XML (fixing error `(1,40)`) + sibling `omenmon-gui.exe --minimize` preference, and `.github/workflows/{ci,release}.yml` Rust CI/Release automation.
+
+### 3.8 Final Release Gate Verification Summary (`v2.0.0`)
+- `cargo build --offline --locked -p omenmon-cli`: **PASS** (0 warnings; fresh `target/debug/omenmon.exe` built prior to E2E)
+- `cargo clippy --workspace --all-targets --offline --locked -- -D warnings`: **PASS** (**0 errors, 0 warnings**)
+- `cargo test --workspace --offline --locked --no-fail-fast`: **PASS — 555 passed, 0 failed, 3 ignored** (0 doc-test failures):
+  - `omenmon-core` unit: **207 passed**, 0 failed, 3 ignored (live-hardware `#[ignore]`d)
+  - `omenmon-cli` unit: **80 passed**, 0 failed
+  - `omenmon-gui` unit: **58 passed**, 0 failed (`lib` **49**, `bin` **9**)
+  - `omenmon-e2e` (Tiers 1–5): **210 passed**, 0 failed (`lib` 1, `tier1_features` 75, `tier2_boundaries` 75, `tier3_pairwise` 16, `tier4_scenarios` 15, `tier5_adversarial` 28)
+- `cargo build --offline --release --locked --workspace`: **PASS** (thin LTO, `opt-level = "z"`, `codegen-units = 1`, `strip = "symbols"`, `overflow-checks = true`, embedded `OmenMon.manifest`):
+  - `target/release/omenmon.exe`: **2,454,528 bytes (~2.34 MiB)**
+  - `target/release/omenmon-gui.exe`: **18,986,496 bytes (~18.11 MiB)**
+- **Visual Screenshot Audit (`OMENMON_SNAPSHOT_DIR`):** **21/21** rendered PNGs (`tab0..6` at `1100×720`, `narrow_tab0..6` at `880×600`, `dialog0..6` at `1100×720`) verified with zero clipping, overlap, or missing glyphs.
+- **Outbound Network Telemetry:** **None** (verified by `t4_005_workspace_zero_outbound_network_telemetry_audit`).
 
 ---
 
@@ -182,6 +204,6 @@ Defined object-safe trait boundaries for 100% deterministic mock testing without
 | EC I/O error handling | Status/port errors could silently read `0` | Immediate `EcError` propagation (`read_io_port`/`write_io_port`), `dump()` 100%-failure error return, zero phantom `EcTrace` entries, `WaitTimeout` vs `TornRead` |
 | Atomic 16-bit EC writes | Two separate lock acquisitions in `WriteWord` | Single `EC_LOCAL_LOCK` + `Global\Access_EC` hold across both bytes in `write_word` |
 | Keyboard color & backlight | `ColorTable` indexed `data[0]` without soft-fail guard | `ColorTable::from_bytes(&[])`, `get_color_table`, and `get_backlight` guards prevent false-positive RGB/backlight detection on `rc != 0` / zeroed payloads |
-| Memory, UI & concurrency safety | WinForms + manual COM/GDI+ handle lifetimes | Rust ownership/RAII (`EcMutexGuard`, `EcQuietGuard`, `PawnIoDriver::drop`, `FanStateGuard`, `ComInitGuard`, validated `SAFEARRAY` guard), `[profile.release] overflow-checks = true`, global crash hook + rotating logs, hidden top-level `WM_ENDSESSION` fan restore, MTA `HardwareActor`, simplified Aurora Slint UI, and hardened deadlock-free Win32 named pipes |
+| Memory, UI & concurrency safety | WinForms + manual COM/GDI+ handle lifetimes | Rust ownership/RAII (`EcMutexGuard`, `EcQuietGuard`, `PawnIoDriver::drop`, `FanStateGuard`, `ComInitGuard`, `OwnedSecurityAttributes`, validated `SAFEARRAY` guard), `[profile.release] overflow-checks = true`, global crash hook + rotating logs, hidden top-level `WM_ENDSESSION` fan restore, MTA `HardwareActor` + WMI auto-reconnect, Slint 1.18 software-only Aurora UI (zero dGPU wakeup), and Win32 SDDL-hardened deadlock-free named pipes |
 | Documentation & help | External wiki / basic `-Usage` output | Single-source `docs/MANUAL.md` compiled into both binaries: offline Linux `man`-style `omenmon man [topic]` (`--list`, `--search`, `--all`, `--json`) and in-app GUI `Help & Manual` (`F1`) tab |
-| Packaging & runtime | .NET Framework 4.8 dependency | Native Windows x64 binaries (`omenmon.exe`, `omenmon-gui.exe`) with hardened `OmenMon.manifest` (`PerMonitorV2`, `longPathAware`, `UTF-8`) and embedded `LpcACPIEC.bin`, `IoMon.ttf`, icons, `OmenMon.xml`, and `docs/MANUAL.md` fallbacks |
+| Packaging & runtime | .NET Framework 4.8 dependency | Native Windows x64 binaries (`omenmon.exe` ~2.34 MiB, `omenmon-gui.exe` ~18.11 MiB) with hardened `OmenMon.manifest` (`PerMonitorV2`, `longPathAware`, `UTF-8`), embedded `LpcACPIEC.bin`, `IoMon.ttf`, `Logo128.png`, icons, `OmenMon.xml`, and `docs/MANUAL.md`, built via GitHub Actions Rust CI/Release workflows |

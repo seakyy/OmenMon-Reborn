@@ -1,61 +1,84 @@
 # CLAUDE.md
 
-Guidance for Claude Code when working in this repository.
+Guidance for AI coding assistants and contributors working in this repository.
 
 ## Project at a glance
 
-**OmenMon-Reborn** — Windows tray + CLI utility for monitoring and controlling HP Omen / Victus laptop hardware (fans, BIOS, EC, keyboard backlight). Fork of the original OmenMon, maintained by @seakyy.
+**OmenMon-Reborn v2.0.0 (Native Rust)** — Pure-Rust Windows x64 CLI + desktop tray/GUI utility for monitoring and controlling HP Omen and HP Victus laptop hardware (fans, BIOS WMI, ACPI EC, keyboard RGB, power limits, GPU MUX, Battery Care, Task Scheduler). Fork and rewrite of OmenMon maintained by @seakyy.
 
-- **Main project:** .NET Framework 4.8, C# 11, WinForms, x64 only, zero external NuGet
-- **Tests:** `Tests/OmenMon.Tests` — .NET 8 SDK-style, xUnit
-- **Kernel access:** PawnIO (Microsoft-signed) via `Driver/PawnIo.cs`, NOT WinRing0 (migrated in v1.4.0)
-- **Entry point:** `App/App.cs` — GUI (no args), CLI (most flags), headless task (`-run <name>`)
+- **Workspace:** 4-crate Cargo workspace (`Cargo.toml`, resolver `3`, **Rust edition 2024**, `Cargo.lock` committed), targeting Windows x64 only, zero `.NET` dependency, zero outbound network telemetry:
+  - `crates/omenmon-core` — Trait-abstracted HAL (`EcIo`, `BiosClient`, `WmiSysInfo`, `DisplayController`, `BatteryCareClient`, `TaskSchedulerBackend`), PawnIO (`hw/pawnio.rs`), EC controller & trace (`hw/ec.rs`, `hw/ec_mutex.rs`), WMI BIOS (`hw/bios.rs`, `os/com.rs`), Win32 SDDL DACLs (`os/security.rs`), XXE-safe `OmenMon.xml` & `OmenMon-AutoCal.xml` engines, `Platform` / `AutoDetector` / `EcDiffScanner`, `FanCurve` / `FanProgramRunner`, `PowerPolicy`, overlapped `FanDataPipeServer` (`\\.\pipe\OmenMon_FanData`), UTF-16LE `Win32TaskScheduler`, `WmiEventMultiplexer`, `ProbeReport`/`DiagReport`, and embedded 18-topic `manual.rs` (`include_str!("../../../docs/MANUAL.md")`).
+  - `crates/omenmon-cli` — Native CLI (`omenmon.exe`, ~2.34 MiB release) supporting modern `clap` subcommands and legacy chainable `-Verb` syntax (`-Bios`, `-Ec`, `-EcMon`, `-Fan`, `-Prog`, `-Probe`, `-Diag`, `-Cal`, `-BatCare`, `-Task`, `-Run`, `-Gui`, `-Man`), `--json`, and C# v1.6.2 exit codes (`0`–`4`).
+  - `crates/omenmon-gui` — Native desktop GUI (`omenmon-gui.exe`, ~18.11 MiB release) built on **Slint 1.18 software-only rendering** (`default-features = false`, `features = ["compat-1-2", "std", "backend-winit", "renderer-software"]` — zero OpenGL/FemtoVG/dGPU wake-up), Aurora `Theme` (`ui/theme.slint`, embedded `IoMon.ttf` + `Logo128.png`), custom `AuroraSlider`, Lucide vector icons, 60s sparklines, dedicated COM-MTA `HardwareActor` (`src/actor.rs`), Admin-only SDDL `IpcServer` (`\\.\pipe\OmenMon_GUI_IPC`, `src/ipc.rs`), `muda` + `tray-icon` system tray, and Win32 DWM/window/balloon helpers (`src/win32_ui.rs`).
+  - `crates/omenmon-e2e` — 5-tier opaque-box & adversarial verification suite (`tests/tier1_features.rs`..`tests/tier5_adversarial.rs`, **210** E2E tests).
+- **Kernel access:** Microsoft-signed [PawnIO](https://pawnio.eu/) (`PawnIOLib.dll` + embedded signed `Resources/LpcACPIEC.bin`) via `crates/omenmon-core/src/hw/pawnio.rs`, NOT WinRing0.
+- **Manifest embedding:** `crates/omenmon-cli/build.rs` and `crates/omenmon-gui/build.rs` embed `OmenMon.manifest` (`requireAdministrator`, `PerMonitorV2`, `longPathAware`, `activeCodePage=UTF-8`) via `winresource` **only when `PROFILE == "release"`** so debug builds and `cargo test` run unprivileged.
 
-## Working in this repo
+## House rules (apply always)
 
-When the user asks for non-trivial work in this repo, **invoke the `omenmon` skill** (`/omenmon`) to load the senior-engineer knowledge base — architecture map, known-quirky models, conventions, footguns. It's at `~/.claude/skills/omenmon/SKILL.md`.
-
-For one-shot questions (file lookups, single-line tweaks), the skill is overkill — just answer directly.
-
-## House rules (apply always, skill or no skill)
-
-1. **Verify before asserting.** Names, line numbers, and structure drift. Grep/read the live file before recommending a change.
-2. **No telemetry.** Diagnostics are user-pasted Markdown only. Never propose phone-home, auto-upload, or analytics.
-3. **Hardware safety > cleverness.** EC writes can require a reboot to recover (8C30 100%-fan lock is the canonical example). Prefer read-only probes; prefer `OmenMon.xml` `<Model>` entries over C# changes when adding hardware support.
-4. **Graceful degradation is the style.** Driver/Config init swallow exceptions and continue with safe defaults. Don't "fix" this pattern.
-5. **No new NuGet deps without explicit justification.** Main project keeps a clean System.* + WMI + PawnIO P/Invoke surface.
-6. **No async/await.** Synchronous I/O is sufficient at this scale and is the existing style.
+1. **Verify before asserting.** Names, line numbers, test counts, and UI properties drift. Read/grep the live source before claiming behavior.
+2. **Zero telemetry.** Diagnostics (`probe`/`diag`) are offline user-pasted Markdown/JSON with baseboard serials and user paths redacted by default (`[REDACTED]`). Never add network crates, phone-home, or analytics (enforced by `t4_005_workspace_zero_outbound_network_telemetry_audit`).
+3. **Hardware safety > cleverness.** Never bypass the 23-board `HasMaxFanFreeze` ceiling (`54`), Transcend 14 (`8E41`) BIOS skips, `TNT2–TNT5` default `Use="false"`, or `EcError::InvalidRegister(0xFF)` word bounds. Prefer `OmenMon.xml` `<Model>` entries over code changes when adding laptop support, and never run live EC writes in automated tests.
+4. **Preserve release hardening & `Cargo.lock`.** Keep `[profile.release] overflow-checks = true` and default `panic = "unwind"` (required for crash-log hooks and RAII fan restoration). Always pass `--locked` to Cargo commands; do not modify `Cargo.lock` or add crates without explicit justification.
+5. **Keep Slint software-only & zero `std-widgets` sliders.** Do not re-enable Slint default features (`femtovg`/OpenGL/`accesskit`) — software rendering prevents dGPU wake-ups on Hybrid/Optimus laptops. Use `AuroraSlider` from `ui/common.slint` instead of `std-widgets` `Slider`.
+6. **Preserve `docs/MANUAL.md` parser invariants.** `crates/omenmon-core/src/manual.rs` embeds `docs/MANUAL.md` at compile time and asserts exact topic count (`18`), exact topic order, categories (`Overview`, `Commands`, `Reference`), required `## NAME`/`## SYNOPSIS`/`## DESCRIPTION`/`## EXAMPLES`/`## SEE ALSO` sections, aliases, and search keywords (`HasMaxFanFreeze`, `freeze`, `exit`, `pawnio`). Always rebuild `omenmon-cli` after editing `docs/MANUAL.md` before running `omenmon-e2e`.
+7. **Win32 SDDL least-privilege boundaries.** Preserve `SDDL_EC_MUTEX` (`Global\Access_EC`), `SDDL_FAN_DATA_PIPE` (`\\.\pipe\OmenMon_FanData`, read-only for `AU`), and `SDDL_ADMIN_ONLY_PIPE` (`\\.\pipe\OmenMon_GUI_IPC`, `BA`/`SY` only when elevated) in `crates/omenmon-core/src/os/security.rs`.
 
 ## Canonical documents (consult before guessing)
 
 | Topic | Document |
 |---|---|
-| Release flow, version bumps, CI quirks | `docs/RELEASING.md` |
-| Why PawnIO, signing model, EC mutex coordination | `Resources/PAWN_BUILD.md` |
-| Recent changes & rationale for guard clauses | `CHANGELOG.md` |
-| User-facing feature docs, model coverage | `wiki/` |
+| Complete CLI, GUI, safety & pipe reference (embedded single source of truth) | `docs/MANUAL.md` |
+| Implementation status, P0/P1/P2 fixes, release binary & test summary | `docs/V2_STATUS.md` |
+| Release runbook, version bumps, CI/Release workflow map & `LpcACPIEC.bin` rotation | `docs/RELEASING.md` |
+| Workspace architecture, HAL traits & safety invariants | `ARCHITECTURE.md` |
+| E2E test readiness, exact counts & offline MSVC commands | `crates/omenmon-e2e/TEST_READY.md` |
+| E2E 5-tier methodology & coverage inventory | `crates/omenmon-e2e/TEST_INFRA.md` |
+| Why PawnIO, signing model & EC mutex coordination | `Resources/PAWN_BUILD.md` |
+| Release history & rationale for guard clauses | `CHANGELOG.md` |
+| Pre-release defect resolution matrix (`BUG-01`–`BUG-15`) & release gate | `PRE_RELEASE_TEST_REPORT.md` |
 
-## Build & test (quick reference)
+## Build, lint, test & visual verification (quick reference)
 
-```bash
-# Release build (requires Resources/LpcACPIEC.bin present)
-"/c/Program Files/Microsoft Visual Studio/2022/Enterprise/MSBuild/Current/Bin/MSBuild.exe" \
-  -m -noLogo -restore -p:Configuration=Release -t:Rebuild OmenMon.sln
+```powershell
+# 1. Always build debug CLI first so omenmon-e2e ProcessRunner executes a fresh omenmon.exe
+cargo build --locked -p omenmon-cli
 
-# Tests (after build)
-"/c/Program Files/dotnet/dotnet" test Tests/OmenMon.Tests/OmenMon.Tests.csproj \
-  -c Release --nologo --no-build
+# 2. Strict zero-warning lint across all workspace targets
+cargo clippy --workspace --all-targets --locked -- -D warnings
+
+# 3. Full workspace test suite (555 passed, 0 failed, 3 live-hardware #[ignore]d)
+cargo test --workspace --locked --no-fail-fast
+
+# 4. Optional: export all 21 software-rendered GUI PNGs (tab0..6, narrow_tab0..6, dialog0..6)
+$env:OMENMON_SNAPSHOT_DIR = "$env:TEMP\omenmon-snapshots"
+cargo test --locked -p omenmon-gui --lib test_software_renderer_all_7_tabs_and_min_width_render_cleanly -- --nocapture
+
+# 5. Release build (thin LTO, opt-level="z", strip="symbols", overflow-checks=true, embeds OmenMon.manifest)
+cargo build --release --locked --workspace
+# Outputs: target\release\omenmon.exe (~2.34 MiB) & target\release\omenmon-gui.exe (~18.11 MiB)
 ```
 
-Full prerequisites, version-bump rules, and release runbook live in `docs/RELEASING.md`.
+> Use `--offline` in sandboxed/offline environments (see `crates/omenmon-e2e/TEST_READY.md` for MSVC `PATH`/`LIB`/`INCLUDE` setup). Run live hardware smoke tests explicitly on an elevated HP laptop via `cargo test -p omenmon-core -- --ignored --nocapture`.
+
+## CI & release automation
+
+- **`.github/workflows/ci.yml`** (`windows-2022`): Verifies `Resources\LpcACPIEC.bin`, builds debug `omenmon-cli`, runs `cargo clippy --workspace --all-targets --locked -- -D warnings`, runs `cargo test --workspace --locked --no-fail-fast`, builds `--release --locked --workspace`, checks `omenmon.exe` / `omenmon-gui.exe` / `OmenMon.xml`, and uploads `OmenMon-CI-Binaries`.
+- **`.github/workflows/release.yml`** (`v*` tag push or `workflow_dispatch`): 3-stage pipeline (`test-and-lint` -> `build-release` with optional `CODE_SIGN_CERT` `signtool.exe` signing -> `package-and-release` extracting `CHANGELOG.md` notes, packaging `OmenMon-$TAG-Release.zip`, generating `SHA256SUMS.txt`, and publishing via `gh release`). Full runbook in `docs/RELEASING.md`.
 
 ## What changes go where
 
 | Goal | Where to edit |
 |---|---|
-| Support a new laptop model | `OmenMon.xml` `<Models>` block (decimal register values), not C# |
-| Add a new IOCTL / EC operation | `Driver/PawnIo.cs` (new `FnFoo` const + `Execute` call), keep `Ring0.cs` API stable |
-| Add a CLI verb | New `App/Cli/CliOp<Verb>.cs`, register in `CliOp.cs` |
-| Add a tray menu item | `App/Gui/GuiMenu.cs` |
-| Tweak diagnostics output | `App/Cli/CliOpDiag.cs` (Markdown shape) or `Library/EcTrace.cs` (ring buffer) |
-| Change release automation | `.github/workflows/*.yml` — see `docs/RELEASING.md` for the workflow map |
+| Support a new laptop model | `OmenMon.xml` `<Models>` block (decimal register values) + optional `KnownBoards` in `crates/omenmon-core/src/hw/autocal.rs` |
+| PawnIO / EC / BIOS / Battery Care HAL | `crates/omenmon-core/src/hw/{pawnio,ec,ec_mutex,bios,bios_types,battery_care,platform,preset}.rs` |
+| Fan curves, programs, AutoCal & guards | `crates/omenmon-core/src/hw/{fan_curve,fan_program,ec_diff_scanner,autodetector}.rs`, `crates/omenmon-core/src/guards/*.rs` |
+| Win32 SDDL DACLs, COM, Task Scheduler, WMI events, Display | `crates/omenmon-core/src/os/{security,com,task_scheduler,wmi_event,display,single_instance}.rs` |
+| Config XML schema & atomic persistence | `crates/omenmon-core/src/config/{mod,models,xml_schema}.rs` |
+| Add or modify a CLI subcommand / verb | `crates/omenmon-cli/src/{args,main}.rs` & `crates/omenmon-cli/src/commands/*.rs` (+ `docs/MANUAL.md` drift guard) |
+| GUI actor, IPC, tray icon/menu, Win32 helpers | `crates/omenmon-gui/src/{actor,state,main,ipc,tray,tray_icon_gen,win32_ui,help_model,lib}.rs` |
+| Aurora Slint UI theme, widgets & views | `crates/omenmon-gui/ui/{theme,common,main,dashboard,fan_curves,power_gpu,lighting,ec_view,settings,help,dialogs}.slint` |
+| Diagnostics & probe report formatting | `crates/omenmon-core/src/diag.rs`, `crates/omenmon-cli/src/commands/{diag,probe}.rs` |
+| Embedded user manual (`omenmon man` + GUI `F1`) | `docs/MANUAL.md` (parsed by `crates/omenmon-core/src/manual.rs`) |
+| E2E & adversarial tests | `crates/omenmon-e2e/tests/tier{1_features,2_boundaries,3_pairwise,4_scenarios,5_adversarial}.rs` |
+| CI & Release workflows | `.github/workflows/{ci,release}.yml` — see `docs/RELEASING.md` |
