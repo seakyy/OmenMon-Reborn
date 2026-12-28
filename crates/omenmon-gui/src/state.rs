@@ -3,6 +3,7 @@ use omenmon_core::hw::battery_care::BatteryCareLimit;
 use omenmon_core::hw::bios_types::{AdapterStatus, ColorTable, FanMode, RgbColor, Throttling};
 use omenmon_core::hw::ec_trace::EcTraceEntry;
 use omenmon_core::hw::fan_curve::LEVEL_MAX_DEFAULT;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Canonical HP 4-zone RGB keyboard ordering matching `INSTRUCTION.md` / HP WMI `KbdZone`.
@@ -138,6 +139,23 @@ pub struct AutoCalProgress {
     pub error: Option<String>,
 }
 
+/// Live state of the opt-in GitHub Releases updater and SHA-256 staging flow.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UpdateUiState {
+    pub checking: bool,
+    pub downloading: bool,
+    pub download_percent: u8,
+    pub status_text: String,
+    pub error: Option<String>,
+    pub available_tag: String,
+    pub available_version: String,
+    pub available_prerelease: bool,
+    pub release_notes: String,
+    pub release_html_url: String,
+    pub ready_to_restart: bool,
+    pub relaunch_exe: Option<PathBuf>,
+}
+
 /// Windows Task Scheduler status for `Gui`, `Key`, and `Mux` tasks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TaskStatuses {
@@ -209,6 +227,10 @@ pub struct SettingsUpdate {
     pub gui_stay_on_top: bool,
     pub update_monitor_interval_ms: u32,
     pub advanced_mode: bool,
+    pub network_offline_mode: bool,
+    pub auto_update_enabled: bool,
+    pub auto_update_interval_hours: u32,
+    pub auto_update_include_prerelease: bool,
 }
 
 impl SettingsUpdate {
@@ -248,6 +270,10 @@ impl SettingsUpdate {
             gui_stay_on_top: cfg.gui_stay_on_top,
             update_monitor_interval_ms: cfg.update_monitor_interval_ms,
             advanced_mode: cfg.advanced_mode,
+            network_offline_mode: cfg.network_offline_mode,
+            auto_update_enabled: cfg.auto_update_enabled,
+            auto_update_interval_hours: cfg.auto_update_interval_hours,
+            auto_update_include_prerelease: cfg.auto_update_include_prerelease,
         }
     }
 
@@ -286,6 +312,10 @@ impl SettingsUpdate {
         cfg.gui_stay_on_top = self.gui_stay_on_top;
         cfg.update_monitor_interval_ms = self.update_monitor_interval_ms;
         cfg.advanced_mode = self.advanced_mode;
+        cfg.network_offline_mode = self.network_offline_mode;
+        cfg.auto_update_enabled = self.auto_update_enabled;
+        cfg.auto_update_interval_hours = self.auto_update_interval_hours;
+        cfg.auto_update_include_prerelease = self.auto_update_include_prerelease;
         cfg.sanitize_bounds();
     }
 }
@@ -392,6 +422,9 @@ pub struct MonitorSnapshot {
 
     pub ui_action_seq: u64,
     pub pending_ui_action: Option<UiAction>,
+
+    pub update: UpdateUiState,
+    pub update_seq: u64,
 }
 
 impl Default for MonitorSnapshot {
@@ -495,6 +528,8 @@ impl Default for MonitorSnapshot {
             notification_is_warning: false,
             ui_action_seq: 0,
             pending_ui_action: None,
+            update: UpdateUiState::default(),
+            update_seq: 0,
         }
     }
 }
@@ -560,6 +595,10 @@ mod tests {
         patch.key_custom_action_minimized = true;
         patch.update_monitor_interval_ms = 100;
         patch.advanced_mode = true;
+        patch.network_offline_mode = true;
+        patch.auto_update_enabled = true;
+        patch.auto_update_interval_hours = 168;
+        patch.auto_update_include_prerelease = true;
         patch.apply_to(&mut cfg);
 
         assert_eq!(cfg.fan_program_default, "Power");
@@ -573,5 +612,9 @@ mod tests {
         assert!(cfg.key_custom_action.minimized);
         assert_eq!(cfg.update_monitor_interval_ms, 100);
         assert!(cfg.advanced_mode);
+        assert!(cfg.network_offline_mode);
+        assert!(cfg.auto_update_enabled);
+        assert_eq!(cfg.auto_update_interval_hours, 168);
+        assert!(cfg.auto_update_include_prerelease);
     }
 }

@@ -32,9 +32,17 @@ use omenmon_core::hw::traits::{EcIo, TaskKind, TaskSchedulerBackend};
 use omenmon_core::ipc::pipe::{FanDataPipeServer, MAX_PIPE_CLIENTS};
 use omenmon_core::manual;
 use omenmon_core::os::display::DisplayController;
+use omenmon_core::os::sha256::sha256_hex;
 use omenmon_core::os::task_scheduler::{
     CommandOutput, SchtasksRunner, TaskDefinitionSpec, Win32TaskScheduler, build_task_xml,
     parse_task_enabled_from_xml,
+};
+use omenmon_core::os::updater::{
+    CHECKSUMS_ASSET_NAME, CLI_BINARY_ASSET_NAME, GITHUB_API_LATEST_URL, GUI_BINARY_ASSET_NAME,
+    MAX_API_RESPONSE_BYTES, MIN_PE_BINARY_BYTES, NetworkPolicy, ReleaseAsset, SemVer,
+    StagedUpdateResult, UpdateError, UpdateReleaseInfo, UpdateStage, UpdateTransport,
+    UpdaterService, WinHttpUpdateTransport, cleanup_old_update_artifacts, resolve_redirect_url,
+    should_auto_check, validate_update_url,
 };
 use omenmon_core::os::wmi_event::{PermanentSubscriptionSpec, WmiSubscriptionBackend};
 use omenmon_core::split_windows_args;
@@ -48,6 +56,7 @@ use omenmon_e2e::pipe::{
     wait_for_fandata_clients,
 };
 use omenmon_e2e::process::ProcessRunner;
+use omenmon_e2e::safety::scan_workspace_zero_network_telemetry;
 use omenmon_gui::actor::{ActorCommand, ActorDeps, HardwareActor};
 use omenmon_gui::help_model;
 use omenmon_gui::ipc::{IpcCommand, IpcServer};
@@ -56,7 +65,7 @@ use omenmon_gui::tray::format_tray_tooltip;
 use omenmon_gui::tray_icon_gen::{
     DEFAULT_ICON_SIZE, celsius_to_fahrenheit, format_badge_text, render_temperature_badge,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -65,6 +74,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+use tempfile::TempDir;
 
 // ============================================================================
 // Local lightweight mock backends for Tier 5 production engine tests
@@ -644,6 +654,9 @@ fn t5_006_m5_hardware_actor_scaling_4zone_rgb_and_power_events() {
             fan_data_pipe_name: Some(unique_fan_data_pipe_name()),
             poll_interval: Duration::from_secs(60),
             autocal_sweep_config: None,
+            update_transport: None,
+            current_exe_override: None,
+            startup_auto_check_delay: Duration::ZERO,
         }
     };
 
@@ -1750,6 +1763,9 @@ fn t5_018_gui_actor_low_ec_footprint_when_hidden_or_dashboard() {
         fan_data_pipe_name: Some(unique_fan_data_pipe_name()),
         poll_interval: Duration::from_secs(60),
         autocal_sweep_config: None,
+        update_transport: None,
+        current_exe_override: None,
+        startup_auto_check_delay: Duration::ZERO,
     };
 
     let (tx, rx) = mpsc::channel();
@@ -1829,6 +1845,9 @@ fn t5_019_gui_actor_color_preset_crud_persisted_to_xml() {
         fan_data_pipe_name: Some(unique_fan_data_pipe_name()),
         poll_interval: Duration::from_secs(60),
         autocal_sweep_config: None,
+        update_transport: None,
+        current_exe_override: None,
+        startup_auto_check_delay: Duration::ZERO,
     };
 
     let (tx, rx) = mpsc::channel();
@@ -2139,6 +2158,9 @@ fn t5_023_gui_actor_freeze_max_release_shutdown_restore_and_reset_defaults() {
             fan_data_pipe_name: Some(unique_fan_data_pipe_name()),
             poll_interval: Duration::from_secs(60),
             autocal_sweep_config: None,
+            update_transport: None,
+            current_exe_override: None,
+            startup_auto_check_delay: Duration::ZERO,
         }
     };
 
@@ -2904,4 +2926,606 @@ fn t5_028_cli_subprocess_batcare_password_stdin_and_fantable_ceiling_validation(
         ProcessRunner::validate_args_safe(&["-Man", "fan", "-Ec", "0x62=0x06"]).is_err(),
         "ProcessRunner must block chaining -Ec onto -Man"
     );
+}
+
+struct RecordingUpdateTransport {
+    responses: HashMap<String, Vec<u8>>,
+    calls: AtomicUsize,
+}
+
+impl RecordingUpdateTransport {
+    fn new(responses: HashMap<String, Vec<u8>>) -> Arc<Self> {
+        Arc::new(Self {
+            responses,
+            calls: AtomicUsize::new(0),
+        })
+    }
+
+    fn call_count(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+struct SharedUpdateTransport(Arc<RecordingUpdateTransport>);
+
+impl UpdateTransport for RecordingUpdateTransport {
+    fn get_bytes(
+        &self,
+        url: &str,
+        _accept: &str,
+        policy: NetworkPolicy,
+        max_bytes: usize,
+        cancel: &AtomicBool,
+        on_progress: &mut dyn FnMut(u64, Option<u64>),
+    ) -> std::result::Result<Vec<u8>, UpdateError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if policy.offline_mode {
+            return Err(UpdateError::OfflineModeEnabled);
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err(UpdateError::Cancelled);
+        }
+        let _ = validate_update_url(url)?;
+        let Some(bytes) = self.responses.get(url) else {
+            return Err(UpdateError::HttpStatus(404));
+        };
+        if bytes.len() > max_bytes {
+            return Err(UpdateError::ResponseTooLarge(max_bytes));
+        }
+        let len = bytes.len() as u64;
+        on_progress(len, Some(len));
+        Ok(bytes.clone())
+    }
+}
+
+impl UpdateTransport for SharedUpdateTransport {
+    fn get_bytes(
+        &self,
+        url: &str,
+        accept: &str,
+        policy: NetworkPolicy,
+        max_bytes: usize,
+        cancel: &AtomicBool,
+        on_progress: &mut dyn FnMut(u64, Option<u64>),
+    ) -> std::result::Result<Vec<u8>, UpdateError> {
+        self.0
+            .get_bytes(url, accept, policy, max_bytes, cancel, on_progress)
+    }
+}
+
+fn build_synthetic_pe_payload(size: usize, marker: &[u8]) -> Vec<u8> {
+    assert!(size >= MIN_PE_BINARY_BYTES);
+    let mut bytes = vec![0x90u8; size];
+    bytes[0] = b'M';
+    bytes[1] = b'Z';
+    let end = (2 + marker.len()).min(size);
+    bytes[2..end].copy_from_slice(&marker[..(end - 2)]);
+    for (idx, slot) in bytes.iter_mut().enumerate().skip(end) {
+        *slot = ((idx.wrapping_mul(31)) ^ (idx >> 5)) as u8;
+    }
+    bytes
+}
+
+/// E2E-T5-029 [Updater Security — Offline Kill-Switch, Allowlist & Zero Background Calls]:
+/// Verifies `NetworkPolicy::OFFLINE` blocks both `UpdaterService` and `WinHttpUpdateTransport`,
+/// strict URL/redirect allowlist rejection, headless `HardwareActor` zero-call privacy invariants,
+/// and `AppConfig` XML round-trip preserving all 6 updater fields alongside all 69 models.
+#[test]
+fn t5_029_updater_offline_killswitch_host_allowlist_and_zero_background_calls() {
+    let cancel = AtomicBool::new(false);
+
+    // 1. NetworkPolicy::OFFLINE hard-blocks UpdaterService::check_for_update and direct
+    //    WinHttpUpdateTransport::get_bytes with Err(OfflineModeEnabled) and 0 transport calls.
+    let mock_transport = RecordingUpdateTransport::new(HashMap::new());
+    let service = UpdaterService::new(SharedUpdateTransport(mock_transport.clone()));
+    let svc_err = service
+        .check_for_update("2.0.0", false, NetworkPolicy::OFFLINE, &cancel)
+        .unwrap_err();
+    assert_eq!(svc_err, UpdateError::OfflineModeEnabled);
+    assert_eq!(
+        mock_transport.call_count(),
+        0,
+        "UpdaterService must block OfflineMode BEFORE touching transport"
+    );
+
+    let winhttp = WinHttpUpdateTransport::new();
+    let direct_err = winhttp
+        .get_bytes(
+            GITHUB_API_LATEST_URL,
+            "application/vnd.github+json",
+            NetworkPolicy::OFFLINE,
+            MAX_API_RESPONSE_BYTES,
+            &cancel,
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+    assert_eq!(direct_err, UpdateError::OfflineModeEnabled);
+
+    // Offline gate must also precede URL validation so even arbitrary hosts return OfflineModeEnabled.
+    let arbitrary_err = winhttp
+        .get_bytes(
+            "http://evil.example.com/telemetry",
+            "*/*",
+            NetworkPolicy::OFFLINE,
+            1024,
+            &cancel,
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+    assert_eq!(arbitrary_err, UpdateError::OfflineModeEnabled);
+
+    // 2. validate_update_url and resolve_redirect_url strictly enforce HTTPS, host/repo allowlist,
+    //    no userinfo, no non-443 ports, and reject malicious redirects.
+    let valid_api = validate_update_url(GITHUB_API_LATEST_URL).expect("Allowlisted API URL");
+    assert_eq!(valid_api.host, "api.github.com");
+    let valid_download = validate_update_url(
+        "https://github.com/seakyy/OmenMon-Reborn/releases/download/v2.1.0/omenmon-gui.exe",
+    )
+    .expect("Allowlisted GitHub release asset URL");
+    assert_eq!(valid_download.host, "github.com");
+
+    let valid_cdn_redirect = resolve_redirect_url(
+        &valid_download,
+        "https://objects.githubusercontent.com/github-production-release-asset-2e65be/omenmon-gui.exe",
+    )
+    .expect("Allowlisted GitHub CDN redirect");
+    assert_eq!(valid_cdn_redirect.host, "objects.githubusercontent.com");
+
+    for bad_url in [
+        "http://github.com/seakyy/OmenMon-Reborn/releases/download/v2.1.0/omenmon-gui.exe",
+        "https://evil.example.com/seakyy/OmenMon-Reborn/releases/download/v2.1.0/omenmon-gui.exe",
+        "https://api.github.com/repos/other/repo/releases/latest",
+        "https://user:pass@api.github.com/repos/seakyy/OmenMon-Reborn/releases/latest",
+        "https://github.com@evil.example.com/seakyy/OmenMon-Reborn/releases/latest",
+        "https://api.github.com:8443/repos/seakyy/OmenMon-Reborn/releases/latest",
+        "https://github.com:80/seakyy/OmenMon-Reborn/releases/download/v2.1.0/omenmon-gui.exe",
+        "https://github.com/seakyy/OmenMon-Reborn/releases/../../../other/repo/releases/latest",
+    ] {
+        assert!(
+            validate_update_url(bad_url).is_err(),
+            "validate_update_url MUST reject '{}'",
+            bad_url
+        );
+    }
+
+    for malicious_redirect in [
+        "https://evil.example.com/omenmon-gui.exe",
+        "http://objects.githubusercontent.com/asset/omenmon-gui.exe",
+        "//evil.example.com/omenmon-gui.exe",
+        "https://api.github.com/repos/other/repo/releases/latest",
+        "https://user@objects.githubusercontent.com/asset/omenmon-gui.exe",
+        "https://objects.githubusercontent.com:8443/asset/omenmon-gui.exe",
+        "/other/repo/releases/download/v2.1.0/omenmon-gui.exe",
+    ] {
+        assert!(
+            resolve_redirect_url(&valid_download, malicious_redirect).is_err(),
+            "resolve_redirect_url MUST reject malicious redirect '{}'",
+            malicious_redirect
+        );
+    }
+
+    // Helper for headless HardwareActor tests with injectable recording transport
+    let make_actor_deps =
+        |cfg: AppConfig, transport: Arc<RecordingUpdateTransport>, clock: Arc<MockClock>| {
+            let ec = Arc::new(MockEcIo::new([0u8; 256]));
+            let bios = Arc::new(MockBiosClient::new("8A4C"));
+            let platform =
+                Platform::from_config_and_interfaces("8A4C", &cfg, Some(bios), Some(ec), None);
+            ActorDeps {
+                platform,
+                config: cfg,
+                config_path: None,
+                autocal_path: None,
+                battery_care: None,
+                display: MockDisplayController::new(165),
+                task_scheduler: Some(Arc::new(MockTaskSchedulerBackend::new())),
+                wmi: Some(Arc::new(MockWmiSysInfo::with_product("8A4C", "SN-UPDATER"))),
+                power_source: Arc::new(MockPowerStatusSource::new(true, Some(95))),
+                exec_state: RecordingExecBackend::new(),
+                clock,
+                fan_data_pipe_name: Some(unique_fan_data_pipe_name()),
+                poll_interval: Duration::from_secs(60),
+                autocal_sweep_config: None,
+                update_transport: Some(transport),
+                current_exe_override: None,
+                startup_auto_check_delay: Duration::ZERO,
+            }
+        };
+
+    // 3. Default AppConfig::default() (auto_update_enabled = false) makes 0 transport calls
+    //    across startup and polling ticks.
+    {
+        let default_cfg = AppConfig {
+            fan_data_pipe_server: false,
+            ..Default::default()
+        };
+        assert!(!default_cfg.auto_update_enabled);
+        assert!(!default_cfg.network_offline_mode);
+        assert!(!should_auto_check(&default_cfg, 1_800_000_000));
+
+        let transport = RecordingUpdateTransport::new(HashMap::new());
+        let clock = Arc::new(MockClock::new());
+        let (tx, rx) = mpsc::channel();
+        let actor = HardwareActor::spawn_with_deps(
+            make_actor_deps(default_cfg, transport.clone(), clock.clone()),
+            move |s| {
+                let _ = tx.send(s);
+            },
+        );
+        let init = wait_snapshot(&rx);
+        assert!(!init.update.checking);
+        assert_eq!(transport.call_count(), 0);
+
+        for _ in 0..4 {
+            clock.advance(Duration::from_secs(60));
+            actor.send(ActorCommand::ForcePoll);
+            let _ = wait_snapshot(&rx);
+        }
+        assert_eq!(
+            transport.call_count(),
+            0,
+            "Default AppConfig (auto_update_enabled=false) must make 0 background transport calls"
+        );
+        actor.shutdown();
+    }
+
+    // 4. Offline Mode + AutoUpdateEnabled = true makes 0 transport calls across startup,
+    //    polling ticks, AND explicit manual ActorCommand::CheckForUpdates { manual: true }.
+    {
+        let offline_cfg = AppConfig {
+            fan_data_pipe_server: false,
+            network_offline_mode: true,
+            auto_update_enabled: true,
+            auto_update_interval_hours: 0,
+            ..Default::default()
+        };
+        assert!(!should_auto_check(&offline_cfg, 1_800_000_000));
+
+        let transport = RecordingUpdateTransport::new(HashMap::new());
+        let clock = Arc::new(MockClock::new());
+        let (tx, rx) = mpsc::channel();
+        let actor = HardwareActor::spawn_with_deps(
+            make_actor_deps(offline_cfg, transport.clone(), clock.clone()),
+            move |s| {
+                let _ = tx.send(s);
+            },
+        );
+        let init = wait_snapshot(&rx);
+        assert!(init.config.network_offline_mode);
+        assert_eq!(transport.call_count(), 0);
+
+        clock.advance(Duration::from_secs(60));
+        actor.send(ActorCommand::ForcePoll);
+        let _ = wait_snapshot(&rx);
+        assert_eq!(transport.call_count(), 0);
+
+        actor.send(ActorCommand::CheckForUpdates { manual: true });
+        let blocked = wait_snapshot(&rx);
+        assert_eq!(
+            transport.call_count(),
+            0,
+            "Offline Mode must block even manual CheckForUpdates with 0 transport calls"
+        );
+        assert!(!blocked.update.checking);
+        assert!(
+            blocked
+                .update
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("Offline Mode")),
+            "Expected Offline Mode error in snapshot, got {:?}",
+            blocked.update.error
+        );
+        actor.shutdown();
+    }
+
+    // 5. AppConfig XML round-trip preserves all 6 updater fields alongside all 69 shipped models.
+    let shipped_xml = read_shipped_omenmon_xml().expect("Read shipped OmenMon.xml");
+    let mut cfg = AppConfig::from_xml_str(&shipped_xml).expect("Parse shipped OmenMon.xml");
+    assert_eq!(cfg.models.len(), 69);
+
+    cfg.network_offline_mode = true;
+    cfg.auto_update_enabled = true;
+    cfg.auto_update_interval_hours = 72;
+    cfg.auto_update_include_prerelease = true;
+    cfg.auto_update_last_check_unix = 1_766_999_123;
+    cfg.auto_update_skipped_tag = "v2.1.0-rc.2".to_string();
+
+    let serialized = cfg.to_xml_string().expect("Serialize AppConfig to XML");
+    let reloaded = AppConfig::from_xml_str(&serialized).expect("Reload serialized AppConfig");
+    assert_eq!(reloaded.models.len(), 69);
+    assert!(reloaded.network_offline_mode);
+    assert!(reloaded.auto_update_enabled);
+    assert_eq!(reloaded.auto_update_interval_hours, 72);
+    assert!(reloaded.auto_update_include_prerelease);
+    assert_eq!(reloaded.auto_update_last_check_unix, 1_766_999_123);
+    assert_eq!(reloaded.auto_update_skipped_tag, "v2.1.0-rc.2");
+
+    // 6. Static audit helper confinement check: WinHTTP outside updater.rs & missing offline gate
+    //    are both flagged as violations, while a confined updater.rs with offline gate passes.
+    let audit_dir = TempDir::new().expect("Create temp workspace for static audit check");
+    std::fs::write(audit_dir.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+    std::fs::write(audit_dir.path().join("Cargo.lock"), "version = 4\n").unwrap();
+    let fake_updater_dir = audit_dir.path().join("crates/omenmon-core/src/os");
+    std::fs::create_dir_all(&fake_updater_dir).unwrap();
+    std::fs::create_dir_all(audit_dir.path().join("crates/omenmon-cli/src")).unwrap();
+    std::fs::create_dir_all(audit_dir.path().join("crates/omenmon-gui/src")).unwrap();
+
+    std::fs::write(
+        fake_updater_dir.join("updater.rs"),
+        "fn fetch() {\n    if policy.offline_mode {\n        return Err(UpdateError::OfflineModeEnabled);\n    }\n    let _ = WinHttpOpen();\n    let _ = WinHttpConnect();\n    let _ = WinHttpSendRequest();\n}\n",
+    )
+    .unwrap();
+    let clean_hits = scan_workspace_zero_network_telemetry(audit_dir.path()).unwrap();
+    assert!(
+        clean_hits.is_empty(),
+        "Expected 0 hits, got {:?}",
+        clean_hits
+    );
+
+    std::fs::write(
+        fake_updater_dir.join("updater.rs"),
+        "fn fetch() { let _ = WinHttpOpen(); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        audit_dir.path().join("crates/omenmon-gui/src/leak.rs"),
+        "fn leak() { let _ = WinHttpOpen(); let _ = WinHttpConnect(); let _ = WinHttpSendRequest(); }\n",
+    )
+    .unwrap();
+    let violation_hits = scan_workspace_zero_network_telemetry(audit_dir.path()).unwrap();
+    assert!(
+        violation_hits
+            .iter()
+            .any(|h| h.contains("leak.rs") && h.contains("WinHttpOpen"))
+    );
+    assert!(
+        violation_hits
+            .iter()
+            .any(|h| h.contains("leak.rs") && h.contains("WinHttpConnect"))
+    );
+    assert!(
+        violation_hits
+            .iter()
+            .any(|h| h.contains("leak.rs") && h.contains("WinHttpSendRequest"))
+    );
+    assert!(
+        violation_hits
+            .iter()
+            .any(|h| h.contains("if policy.offline_mode"))
+    );
+}
+
+/// E2E-T5-030 [Updater Security — Live Windows CNG SHA-256 Tamper Rejection & Atomic Swap]:
+/// Exercises `UpdaterService::download_verify_and_install` with full 68 KiB synthetic PE payloads,
+/// real live Windows CNG `sha256_hex`, 1-bit tamper rejection, missing `SHA256SUMS.txt` rejection,
+/// atomic `MoveFileExW` swap preserving user XML config files, and `.old` backup cleanup.
+#[test]
+fn t5_030_updater_cng_sha256_tamper_rejection_and_atomic_swap_preserves_config() {
+    let dir = TempDir::new().expect("Create temp install directory");
+    let gui_exe_path = dir.path().join(GUI_BINARY_ASSET_NAME);
+    let cli_exe_path = dir.path().join(CLI_BINARY_ASSET_NAME);
+    let xml_path = dir.path().join("OmenMon.xml");
+    let autocal_path = dir.path().join("OmenMon-AutoCal.xml");
+
+    let orig_gui_bytes = b"MZ-ORIG-OMENMON-GUI-2.0.0-SENTINEL".to_vec();
+    let orig_cli_bytes = b"MZ-ORIG-OMENMON-CLI-2.0.0-SENTINEL".to_vec();
+    let sentinel_xml =
+        b"<?xml version=\"1.0\" encoding=\"utf-8\"?><OmenMon><!-- USER-CONFIG-SENTINEL --></OmenMon>"
+            .to_vec();
+    let sentinel_autocal =
+        b"<?xml version=\"1.0\" encoding=\"utf-8\"?><OmenMonAutoCal><!-- AUTOCAL-SENTINEL --></OmenMonAutoCal>"
+            .to_vec();
+
+    std::fs::write(&gui_exe_path, &orig_gui_bytes).expect("Seed existing omenmon-gui.exe");
+    std::fs::write(&cli_exe_path, &orig_cli_bytes).expect("Seed existing omenmon.exe");
+    std::fs::write(&xml_path, &sentinel_xml).expect("Seed OmenMon.xml");
+    std::fs::write(&autocal_path, &sentinel_autocal).expect("Seed OmenMon-AutoCal.xml");
+
+    // Build real >= MIN_PE_BINARY_BYTES (68 KiB) PE payloads and compute live Windows CNG SHA-256.
+    let payload_len = 68 * 1024;
+    let valid_gui_payload = build_synthetic_pe_payload(payload_len, b"-NEW-GUI-v2.1.0-");
+    let valid_cli_payload = build_synthetic_pe_payload(payload_len, b"-NEW-CLI-v2.1.0-");
+    let valid_gui_sha = sha256_hex(&valid_gui_payload).expect("CNG SHA-256 for GUI payload");
+    let valid_cli_sha = sha256_hex(&valid_cli_payload).expect("CNG SHA-256 for CLI payload");
+    assert_eq!(valid_gui_sha.len(), 64);
+    assert_eq!(valid_cli_sha.len(), 64);
+    assert_ne!(valid_gui_sha, valid_cli_sha);
+
+    let checksums_txt = format!(
+        "{}  {}\n{}  {}\n",
+        valid_gui_sha, GUI_BINARY_ASSET_NAME, valid_cli_sha, CLI_BINARY_ASSET_NAME
+    );
+
+    let checksums_url =
+        "https://github.com/seakyy/OmenMon-Reborn/releases/download/v2.1.0/SHA256SUMS.txt";
+    let gui_url =
+        "https://github.com/seakyy/OmenMon-Reborn/releases/download/v2.1.0/omenmon-gui.exe";
+    let cli_url = "https://github.com/seakyy/OmenMon-Reborn/releases/download/v2.1.0/omenmon.exe";
+
+    let build_release = |include_checksums: bool| -> UpdateReleaseInfo {
+        let mut assets = Vec::new();
+        if include_checksums {
+            assets.push(ReleaseAsset {
+                name: CHECKSUMS_ASSET_NAME.to_string(),
+                download_url: checksums_url.to_string(),
+                size: checksums_txt.len() as u64,
+            });
+        }
+        assets.push(ReleaseAsset {
+            name: GUI_BINARY_ASSET_NAME.to_string(),
+            download_url: gui_url.to_string(),
+            size: valid_gui_payload.len() as u64,
+        });
+        assets.push(ReleaseAsset {
+            name: CLI_BINARY_ASSET_NAME.to_string(),
+            download_url: cli_url.to_string(),
+            size: valid_cli_payload.len() as u64,
+        });
+        UpdateReleaseInfo {
+            tag_name: "v2.1.0".to_string(),
+            name: "OmenMon Reborn v2.1.0".to_string(),
+            version: SemVer::parse("2.1.0").unwrap(),
+            prerelease: false,
+            html_url: "https://github.com/seakyy/OmenMon-Reborn/releases/tag/v2.1.0".to_string(),
+            published_at: "2026-12-28T00:00:00Z".to_string(),
+            body: "Verified E2E test release".to_string(),
+            assets,
+        }
+    };
+
+    let list_update_temp_files = || -> Vec<String> {
+        std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".update."))
+            .collect()
+    };
+
+    let cancel = AtomicBool::new(false);
+
+    // Test 1 (Tamper Rejection): Flip 1 bit in served omenmon-gui.exe payload -> ChecksumMismatch,
+    // zero .update.* temp files left behind, and all 4 files 100% byte-for-byte unchanged.
+    {
+        let mut tampered_gui = valid_gui_payload.clone();
+        tampered_gui[4096] ^= 0x01;
+        let tampered_sha = sha256_hex(&tampered_gui).expect("CNG SHA-256 for tampered payload");
+        assert_ne!(tampered_sha, valid_gui_sha);
+
+        let mut map = HashMap::new();
+        map.insert(checksums_url.to_string(), checksums_txt.as_bytes().to_vec());
+        map.insert(gui_url.to_string(), tampered_gui);
+        map.insert(cli_url.to_string(), valid_cli_payload.clone());
+
+        let service =
+            UpdaterService::new(SharedUpdateTransport(RecordingUpdateTransport::new(map)));
+        let err = service
+            .download_verify_and_install(
+                &build_release(true),
+                &gui_exe_path,
+                NetworkPolicy::ONLINE,
+                &cancel,
+                |_| {},
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            UpdateError::ChecksumMismatch {
+                file: GUI_BINARY_ASSET_NAME.to_string(),
+                expected: valid_gui_sha.clone(),
+                actual: tampered_sha,
+            }
+        );
+        assert!(
+            list_update_temp_files().is_empty(),
+            "Tampered update must leave zero .update.* temp files behind: {:?}",
+            list_update_temp_files()
+        );
+        assert!(!dir.path().join("omenmon-gui.exe.old").exists());
+        assert!(!dir.path().join("omenmon.exe.old").exists());
+        assert_eq!(std::fs::read(&gui_exe_path).unwrap(), orig_gui_bytes);
+        assert_eq!(std::fs::read(&cli_exe_path).unwrap(), orig_cli_bytes);
+        assert_eq!(std::fs::read(&xml_path).unwrap(), sentinel_xml);
+        assert_eq!(std::fs::read(&autocal_path).unwrap(), sentinel_autocal);
+    }
+
+    // Test 2 (Missing Checksums Rejection): Omit SHA256SUMS.txt asset -> MissingChecksums.
+    {
+        let transport = RecordingUpdateTransport::new(HashMap::new());
+        let service = UpdaterService::new(SharedUpdateTransport(transport.clone()));
+        let err = service
+            .download_verify_and_install(
+                &build_release(false),
+                &gui_exe_path,
+                NetworkPolicy::ONLINE,
+                &cancel,
+                |_| {},
+            )
+            .unwrap_err();
+        assert_eq!(err, UpdateError::MissingChecksums);
+        assert_eq!(
+            transport.call_count(),
+            0,
+            "Missing checksums manifest must fail before any network transfer"
+        );
+        assert!(list_update_temp_files().is_empty());
+        assert_eq!(std::fs::read(&gui_exe_path).unwrap(), orig_gui_bytes);
+        assert_eq!(std::fs::read(&cli_exe_path).unwrap(), orig_cli_bytes);
+        assert_eq!(std::fs::read(&xml_path).unwrap(), sentinel_xml);
+        assert_eq!(std::fs::read(&autocal_path).unwrap(), sentinel_autocal);
+    }
+
+    // Test 3 (Valid Verified Swap): Valid 68 KiB payloads matching SHA256SUMS.txt -> atomic swap
+    // updates both omenmon-gui.exe and omenmon.exe, preserves OmenMon.xml & OmenMon-AutoCal.xml
+    // byte-for-byte, and cleanup_old_update_artifacts removes .old backups cleanly.
+    {
+        let mut map = HashMap::new();
+        map.insert(checksums_url.to_string(), checksums_txt.as_bytes().to_vec());
+        map.insert(gui_url.to_string(), valid_gui_payload.clone());
+        map.insert(cli_url.to_string(), valid_cli_payload.clone());
+
+        let service =
+            UpdaterService::new(SharedUpdateTransport(RecordingUpdateTransport::new(map)));
+        let mut seen_stages = Vec::new();
+        let staged: StagedUpdateResult = service
+            .download_verify_and_install(
+                &build_release(true),
+                &gui_exe_path,
+                NetworkPolicy::ONLINE,
+                &cancel,
+                |p| seen_stages.push(p.stage),
+            )
+            .expect("Valid verified atomic update swap must succeed");
+
+        assert_eq!(staged.release_tag, "v2.1.0");
+        assert_eq!(staged.updated_gui_exe, gui_exe_path);
+        assert_eq!(
+            staged.backup_gui_exe,
+            dir.path().join("omenmon-gui.exe.old")
+        );
+        assert_eq!(
+            staged.updated_cli_exe.as_deref(),
+            Some(cli_exe_path.as_path()),
+            "Sibling omenmon.exe must be updated atomically alongside omenmon-gui.exe"
+        );
+        assert_eq!(
+            staged.backup_cli_exe.as_deref(),
+            Some(dir.path().join("omenmon.exe.old").as_path())
+        );
+        assert_eq!(staged.gui_sha256, valid_gui_sha);
+        assert_eq!(staged.cli_sha256.as_deref(), Some(valid_cli_sha.as_str()));
+        assert!(seen_stages.contains(&UpdateStage::DownloadingChecksums));
+        assert!(seen_stages.contains(&UpdateStage::DownloadingBinary));
+        assert!(seen_stages.contains(&UpdateStage::VerifyingChecksum));
+        assert!(seen_stages.contains(&UpdateStage::Staging));
+        assert!(seen_stages.contains(&UpdateStage::Swapping));
+        assert_eq!(seen_stages.last(), Some(&UpdateStage::Completed));
+
+        // Active binaries contain new verified payloads; backups preserve original binaries;
+        // user XML config files are 100% byte-for-byte untouched.
+        assert_eq!(std::fs::read(&gui_exe_path).unwrap(), valid_gui_payload);
+        assert_eq!(std::fs::read(&cli_exe_path).unwrap(), valid_cli_payload);
+        assert_eq!(
+            std::fs::read(&staged.backup_gui_exe).unwrap(),
+            orig_gui_bytes
+        );
+        assert_eq!(
+            std::fs::read(staged.backup_cli_exe.as_ref().unwrap()).unwrap(),
+            orig_cli_bytes
+        );
+        assert_eq!(std::fs::read(&xml_path).unwrap(), sentinel_xml);
+        assert_eq!(std::fs::read(&autocal_path).unwrap(), sentinel_autocal);
+        assert!(list_update_temp_files().is_empty());
+
+        // Cleanup removes .old backups cleanly while keeping new binaries & user XML configs intact.
+        cleanup_old_update_artifacts(dir.path());
+        assert!(!staged.backup_gui_exe.exists());
+        assert!(!staged.backup_cli_exe.as_ref().unwrap().exists());
+        assert!(list_update_temp_files().is_empty());
+        assert_eq!(std::fs::read(&gui_exe_path).unwrap(), valid_gui_payload);
+        assert_eq!(std::fs::read(&cli_exe_path).unwrap(), valid_cli_payload);
+        assert_eq!(std::fs::read(&xml_path).unwrap(), sentinel_xml);
+        assert_eq!(std::fs::read(&autocal_path).unwrap(), sentinel_autocal);
+    }
 }

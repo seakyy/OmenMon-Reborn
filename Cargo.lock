@@ -3389,6 +3389,7 @@ version = "2.0.0"
 dependencies = [
  "quick-xml",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "toml 0.8.2",

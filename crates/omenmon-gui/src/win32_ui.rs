@@ -15,15 +15,15 @@ use windows::Win32::UI::Controls::Dialogs::{
 };
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFYICONDATAW, NOTIFYICONDATAW_0, Shell_NotifyIconW,
+    NOTIFYICONDATAW, NOTIFYICONDATAW_0, Shell_NotifyIconW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EnumThreadWindows, GWL_STYLE, GetParent,
     GetSystemMetrics, GetWindowLongW, GetWindowRect, HICON, HWND_MESSAGE, IDI_APPLICATION,
     IMAGE_ICON, IsIconic, IsWindow, LR_DEFAULTSIZE, LR_SHARED, LoadIconW, LoadImageW,
     RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW, WS_CAPTION,
+    SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW, WS_CAPTION,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR, w};
 
@@ -450,6 +450,46 @@ pub fn pick_save_file(
     }
 }
 
+const ALLOWED_RELEASE_URL_PREFIX: &str = "https://github.com/seakyy/OmenMon-Reborn/";
+
+fn validate_release_browser_url(url: &str) -> std::result::Result<(), String> {
+    if url.is_empty() {
+        return Err("Release URL is empty.".into());
+    }
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Release URL must not contain whitespace or control characters.".into());
+    }
+    if url.contains('\\') || !url.starts_with(ALLOWED_RELEASE_URL_PREFIX) {
+        return Err(
+            "Only official https://github.com/seakyy/OmenMon-Reborn/ URLs may be opened.".into(),
+        );
+    }
+    Ok(())
+}
+
+/// Opens a strictly validated GitHub Releases HTTPS URL for `seakyy/OmenMon-Reborn`
+/// in the user's default browser via `ShellExecuteW`.
+pub fn open_https_url_in_browser(url: &str) -> std::result::Result<(), String> {
+    validate_release_browser_url(url)?;
+    let url_wide = to_wide_null(url);
+    let hinst = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(url_wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = hinst.0 as isize;
+    if code > 32 {
+        Ok(())
+    } else {
+        Err(format!("ShellExecuteW failed to open URL (code {})", code))
+    }
+}
+
 /// Copies UTF-16 characters into a fixed-size NUL-terminated Win32 buffer safely.
 pub fn copy_str_to_utf16_buf<const N: usize>(src: &str, dst: &mut [u16; N]) {
     dst.fill(0);
@@ -672,5 +712,31 @@ mod tests {
         assert!(backup.exists());
         assert_eq!(std::fs::metadata(&log_path).unwrap().len(), 600);
         assert_eq!(std::fs::metadata(&backup).unwrap().len(), 600);
+    }
+
+    #[test]
+    fn test_open_https_url_in_browser_strict_allowlist_rejects_untrusted_and_malformed() {
+        assert!(
+            validate_release_browser_url(
+                "https://github.com/seakyy/OmenMon-Reborn/releases/tag/v2.1.0"
+            )
+            .is_ok()
+        );
+        for bad in [
+            "",
+            "http://github.com/seakyy/OmenMon-Reborn/releases/tag/v2.1.0",
+            "https://evil.example.com/seakyy/OmenMon-Reborn/releases",
+            "https://github.com/other/OmenMon-Reborn/releases",
+            "https://github.com/seakyy/OmenMon-Reborn/releases/tag/v2.1.0 --flag",
+            "https://github.com/seakyy/OmenMon-Reborn/releases/tag/v2.1.0\ncalc.exe",
+            "https://github.com/seakyy/OmenMon-Reborn/releases\\..\\evil",
+            "cmd.exe",
+        ] {
+            assert!(
+                open_https_url_in_browser(bad).is_err(),
+                "Expected URL '{}' to be strictly rejected",
+                bad
+            );
+        }
     }
 }

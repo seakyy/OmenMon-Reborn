@@ -77,6 +77,7 @@ impl From<OmenError> for CliError {
                 }
             }
             OmenError::Ipc(msg) => Self::Task(msg),
+            OmenError::Update(msg) => Self::Task(msg),
             OmenError::Windows(e) => Self::Bios(e.to_string()),
             OmenError::Io(e) => Self::Io(e),
         }

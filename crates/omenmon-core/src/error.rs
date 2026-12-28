@@ -26,6 +26,9 @@ pub enum OmenError {
     #[error("Task scheduler error: {0}")]
     Task(String),
 
+    #[error("Update error: {0}")]
+    Update(String),
+
     #[error("Windows API error: {0}")]
     Windows(#[from] windows::core::Error),
 

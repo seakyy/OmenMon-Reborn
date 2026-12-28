@@ -340,6 +340,32 @@ mod visual_tests {
         // Populate Help & Manual directly from canonical embedded docs/MANUAL.md
         help_model::init_help_view(w);
         help_model::load_help_topic(w, "fan");
+
+        // Populate realistic Opt-In Auto-Updater state for Settings & Dialog 8 visuals
+        w.set_network_offline_mode(false);
+        w.set_auto_update_enabled(true);
+        w.set_auto_update_interval_hours(24);
+        w.set_auto_update_include_prerelease(false);
+        w.set_update_checking(false);
+        w.set_update_downloading(false);
+        w.set_update_download_percent(0);
+        w.set_update_status_text("Update v2.1.0 available!".into());
+        w.set_update_error_text("".into());
+        w.set_update_available(true);
+        w.set_update_available_tag("v2.1.0".into());
+        w.set_update_available_version("v2.1.0".into());
+        w.set_update_available_prerelease(false);
+        w.set_update_release_notes(
+            "## What's New in OmenMon Reborn v2.1.0\n\n\
+             - Opt-in Morphe-style GitHub Releases auto-updater with native Win32 CNG SHA-256 verification.\n\
+             - Master 'Disconnect from Internet (Offline Mode)' privacy kill-switch in Settings and System Tray.\n\
+             - Atomic self-update binary swap preserving OmenMon.xml, OmenMon-AutoCal.xml, and custom fan curves.\n\
+             - Strict HTTPS allowlist & zero telemetry (never transmits board IDs or serials)."
+                .into(),
+        );
+        w.set_update_release_url(
+            "https://github.com/seakyy/OmenMon-Reborn/releases/tag/v2.1.0".into(),
+        );
     }
 
     fn render_and_check(
@@ -427,6 +453,42 @@ mod visual_tests {
             }
         }
 
+        // Verify Settings tab Card 2 ("Updates & Internet Access") online vs Offline Mode
+        main_window.set_advanced_mode(false);
+        main_window.set_active_tab(5);
+        advance_headless_clock(250);
+        let _ = render_and_check(&sw_window, W, H, &mut buf);
+        // Scroll Card 2 cleanly into the viewport so all updater controls, buttons & status render
+        sw_window.dispatch_event(WindowEvent::PointerScrolled {
+            position: LogicalPosition::new(600.0, 400.0),
+            delta_x: 0.0,
+            delta_y: -360.0,
+        });
+        advance_headless_clock(250);
+        let (tab5_online_scrolled_cs, tab5_online_scrolled_rgba) =
+            render_and_check(&sw_window, W, H, &mut buf);
+        main_window.set_network_offline_mode(true);
+        advance_headless_clock(250);
+        let (tab5_offline_cs, tab5_offline_rgba) = render_and_check(&sw_window, W, H, &mut buf);
+        assert_ne!(
+            tab5_offline_cs, tab5_online_scrolled_cs,
+            "Settings tab Offline Mode state must render distinctly from online state"
+        );
+        if let Some(ref dir) = out_dir {
+            std::fs::create_dir_all(dir).expect("Create snapshot dir");
+            let img_on = image::RgbaImage::from_raw(W as u32, H as u32, tab5_online_scrolled_rgba)
+                .expect("Build RGBA image");
+            img_on
+                .save(dir.join("tab5_settings_updates.png"))
+                .expect("Save rendered online Updates card PNG snapshot");
+            let img_off = image::RgbaImage::from_raw(W as u32, H as u32, tab5_offline_rgba)
+                .expect("Build RGBA image");
+            img_off
+                .save(dir.join("tab5_settings_offline.png"))
+                .expect("Save rendered offline Settings PNG snapshot");
+        }
+        main_window.set_network_offline_mode(false);
+
         // Verify Help search filtering updates topics & renders cleanly
         help_model::update_help_search(&main_window, "freeze");
         main_window.set_help_search_query("freeze".into());
@@ -434,14 +496,20 @@ mod visual_tests {
         let (search_checksum, _) = render_and_check(&sw_window, W, H, &mut buf);
         assert_ne!(search_checksum, *prev_checksum.borrow());
 
-        // Verify all 7 dialogs + toast-above-modal render cleanly at 1100x720
+        // Verify all 8 dialogs + toast-above-modal render cleanly at 1100x720
         main_window.set_active_tab(0);
         main_window.set_diag_title("Diagnostic Report".into());
         main_window.set_diag_markdown("# Sample Diagnostics\n- Board: 8A4C".into());
         main_window.set_autocal_report("# AutoCal Report\n- CPU Reg: 0xB0".into());
         let mut prev_dlg = 0u64;
-        for dlg in 1..=7 {
+        for dlg in 1..=8 {
+            if dlg == 8 {
+                main_window.set_update_downloading(true);
+                main_window.set_update_download_percent(64);
+                main_window.set_update_status_text("Downloading omenmon-gui.exe (64%)...".into());
+            }
             main_window.set_active_dialog(dlg);
+            advance_headless_clock(250);
             let (dlg_cs, dlg_rgba) = render_and_check(&sw_window, W, H, &mut buf);
             assert_ne!(dlg_cs, prev_dlg, "Dialog {} rendered identically", dlg);
             prev_dlg = dlg_cs;
@@ -452,6 +520,11 @@ mod visual_tests {
                     .expect("Build RGBA image");
                 img.save(dir.join(format!("dialog{}.png", dlg - 1)))
                     .expect("Save rendered dialog PNG snapshot");
+            }
+            if dlg == 8 {
+                main_window.set_update_downloading(false);
+                main_window.set_update_download_percent(0);
+                main_window.set_update_status_text("Update v2.1.0 available!".into());
             }
         }
         main_window.set_active_dialog(2);
@@ -487,8 +560,23 @@ mod visual_tests {
                 img.save(dir.join(format!("narrow_tab{}.png", tab_idx)))
                     .expect("Save rendered narrow tab PNG snapshot");
             }
+            if tab_idx == 5 {
+                sw_window.dispatch_event(WindowEvent::PointerScrolled {
+                    position: LogicalPosition::new(500.0, 350.0),
+                    delta_x: 0.0,
+                    delta_y: -430.0,
+                });
+                advance_headless_clock(250);
+                let (_, narrow_upd_rgba) = render_and_check(&sw_window, NW, NH, &mut narrow_buf);
+                if let Some(ref dir) = out_dir {
+                    let img = image::RgbaImage::from_raw(NW as u32, NH as u32, narrow_upd_rgba)
+                        .expect("Build RGBA image");
+                    img.save(dir.join("narrow_tab5_updates.png"))
+                        .expect("Save rendered narrow updates card PNG snapshot");
+                }
+            }
         }
-        for dlg in [1, 2, 3, 6] {
+        for dlg in [1, 2, 3, 6, 8] {
             main_window.set_active_dialog(dlg);
             let _ = render_and_check(&sw_window, NW, NH, &mut narrow_buf);
         }

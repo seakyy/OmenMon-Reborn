@@ -11,6 +11,7 @@ export component DialogOverlays inherits Rectangle {
     // 5 = Reboot System Confirmation
     // 6 = Unknown Model Auto-Detect Offer
     // 7 = Reset Settings to Safe Defaults Confirmation
+    // 8 = Update Available & SHA-256 Installer
     in-out property <int> active-dialog: 0;
 
     // AutoCal state
@@ -36,6 +37,20 @@ export component DialogOverlays inherits Rectangle {
     in property <bool> ec-available: false;
     in property <bool> bios-available: false;
 
+    // Updates & SHA-256 Installer
+    in property <bool> network-offline-mode: false;
+    in property <bool> update-checking: false;
+    in property <bool> update-downloading: false;
+    in property <int> update-download-percent: 0;
+    in property <string> update-status-text: "Automatic update checks are off.";
+    in property <string> update-error-text: "";
+    in property <bool> update-available: false;
+    in property <string> update-available-tag: "";
+    in property <string> update-available-version: "";
+    in property <bool> update-available-prerelease: false;
+    in property <string> update-release-notes: "";
+    in property <string> update-release-url: "";
+
     callback start-autocal();
     callback cancel-autocal();
     callback generate-diag(bool);
@@ -48,6 +63,11 @@ export component DialogOverlays inherits Rectangle {
     callback confirm-reset-defaults();
     callback run-autodetect();
     callback open-help-manual();
+    callback check-for-updates();
+    callback download-and-install-update();
+    callback cancel-update();
+    callback skip-update-version(string);
+    callback open-release-notes-url(string);
 
     visible: root.active-dialog != 0;
     background: #000000.transparentize(30%);
@@ -376,6 +396,13 @@ export component DialogOverlays inherits Rectangle {
                     alignment: end;
                     spacing: 8px;
                     AuroraButton {
+                        text: root.network-offline-mode
+                            ? "Updates (Offline)"
+                            : (root.update-checking ? "Checking..." : "Check for Updates");
+                        enabled: !root.network-offline-mode && !root.update-checking && !root.update-downloading;
+                        clicked => { root.check-for-updates(); }
+                    }
+                    AuroraButton {
                         text: "Open Help & Manual (F1)";
                         primary: true;
                         clicked => {
@@ -573,6 +600,205 @@ export component DialogOverlays inherits Rectangle {
                     clicked => {
                         root.active-dialog = 0;
                         root.confirm-reset-defaults();
+                    }
+                }
+            }
+        }
+    }
+
+    // 8: Update Available & SHA-256 Installer Modal
+    if root.active-dialog == 8 : Card {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: Math.min(620px, parent.width - 48px);
+        height: Math.min(520px, parent.height - 48px);
+        border-radius: Theme.r-lg;
+        border-color: Theme.aurora-1;
+
+        VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: 8px;
+                Text {
+                    text: "Update Available — OmenMon " + (root.update-available-tag != "" ? root.update-available-tag : root.update-available-version);
+                    color: Theme.fg-0;
+                    font-size: 16px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+                if root.update-available-prerelease : VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    Rectangle {
+                        height: 20px;
+                        border-radius: Theme.r-xs;
+                        background: Theme.warn.transparentize(82%);
+                        border-width: 1px;
+                        border-color: Theme.warn.transparentize(35%);
+                        HorizontalLayout {
+                            padding-left: 7px;
+                            padding-right: 7px;
+                            Text {
+                                text: "PRE-RELEASE";
+                                color: Theme.warn-soft;
+                                font-family: Theme.font-mono;
+                                font-size: 9px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    AuroraButton {
+                        text: "Close";
+                        enabled: !root.update-downloading;
+                        clicked => { root.active-dialog = 0; }
+                    }
+                }
+            }
+
+            // Version & Safety callout strip
+            Rectangle {
+                background: Theme.bg-2;
+                border-radius: Theme.r-sm;
+                border-width: 1px;
+                border-color: Theme.aurora-1.transparentize(65%);
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 4px;
+                    Text {
+                        text: "Current: v2.0.0  ->  New: " + (root.update-available-tag != "" ? root.update-available-tag : root.update-available-version);
+                        color: Theme.aurora-1;
+                        font-family: Theme.font-mono;
+                        font-size: 12px;
+                        font-weight: 700;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: "SHA-256 verified against SHA256SUMS.txt. Your OmenMon.xml, AutoCal, and fan profiles are preserved.";
+                        color: Theme.fg-2;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            // Scrollable Release Notes container
+            Rectangle {
+                background: Theme.bg-input;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Theme.hairline;
+                vertical-stretch: 1;
+                min-height: 80px;
+                ScrollView {
+                    VerticalLayout {
+                        padding: 12px;
+                        Text {
+                            wrap: word-wrap;
+                            color: Theme.fg-1;
+                            font-size: 12px;
+                            text: root.update-release-notes != ""
+                                ? root.update-release-notes
+                                : "No release notes provided.";
+                        }
+                    }
+                }
+            }
+
+            // Optional error box
+            if root.update-error-text != "" : Rectangle {
+                background: #3b1219;
+                border-radius: Theme.r-sm;
+                border-width: 1px;
+                border-color: Theme.danger-btn;
+                VerticalLayout {
+                    padding: 10px;
+                    Text {
+                        text: root.update-error-text;
+                        color: Theme.danger-text;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            // Download & SHA-256 Verification progress section
+            if root.update-downloading : VerticalLayout {
+                spacing: 6px;
+                Rectangle {
+                    height: 10px;
+                    background: Theme.bg-3;
+                    border-radius: 5px;
+                    clip: true;
+                    Rectangle {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width * (Math.min(100, Math.max(0, root.update-download-percent)) / 100);
+                        height: parent.height;
+                        background: Theme.aurora-grad;
+                        border-radius: 5px;
+                        animate width { duration: 150ms; easing: ease-out; }
+                    }
+                }
+                HorizontalLayout {
+                    alignment: space-between;
+                    spacing: 8px;
+                    Text {
+                        text: root.update-status-text;
+                        color: Theme.fg-1;
+                        font-size: 12px;
+                        horizontal-stretch: 1;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: root.update-download-percent + "%";
+                        color: Theme.aurora-1;
+                        font-family: Theme.font-mono;
+                        font-size: 12px;
+                        font-weight: 700;
+                    }
+                }
+            }
+
+            // Footer button row
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: 10px;
+                AuroraButton {
+                    text: "Skip This Version";
+                    enabled: !root.update-downloading && root.update-available-tag != "";
+                    clicked => {
+                        root.skip-update-version(root.update-available-tag);
+                        root.active-dialog = 0;
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+                    AuroraButton {
+                        text: "Open on GitHub";
+                        enabled: !root.network-offline-mode && root.update-release-url != "";
+                        clicked => { root.open-release-notes-url(root.update-release-url); }
+                    }
+                    if root.update-downloading : AuroraButton {
+                        text: "Cancel Download";
+                        danger: true;
+                        clicked => { root.cancel-update(); }
+                    }
+                    if !root.update-downloading : AuroraButton {
+                        text: "Download & Install";
+                        primary: true;
+                        enabled: !root.network-offline-mode && root.update-available && !root.update-downloading;
+                        clicked => { root.download-and-install-update(); }
                     }
                 }
             }

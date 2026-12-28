@@ -22,6 +22,12 @@ pub const MAX_UPDATE_MONITOR_INTERVAL_MS: u32 = 5_000;
 /// Default live GUI/telemetry monitor polling interval in milliseconds (4 Hz).
 pub const DEFAULT_UPDATE_MONITOR_INTERVAL_MS: u32 = 250;
 
+/// Default automatic GitHub Release check cadence in hours (24h = daily).
+pub const DEFAULT_AUTO_UPDATE_INTERVAL_HOURS: u32 = 24;
+
+/// Maximum configurable automatic update check cadence in hours (720h = 30 days).
+pub const MAX_AUTO_UPDATE_INTERVAL_HOURS: u32 = 720;
+
 /// Atomically writes `content` to `path` by writing to a unique sibling temporary file
 /// (`create_new(true)`), syncing to disk, and replacing `path` via `std::fs::rename`.
 ///
@@ -469,6 +475,21 @@ pub struct AppConfig {
     pub update_program_interval: u16,
     pub advanced_mode: bool,
 
+    /// Master privacy kill-switch: when true, ALL outbound network calls (automatic and manual
+    /// update checks, release notes fetching, and binary downloads) are hard-blocked before
+    /// WinHTTP is ever initialized.
+    pub network_offline_mode: bool,
+    /// Opt-in automatic GitHub Releases update checks (default: false — zero silent calls).
+    pub auto_update_enabled: bool,
+    /// Minimum hours between automatic update checks (0 = every startup, 24 = daily, 168 = weekly).
+    pub auto_update_interval_hours: u32,
+    /// When true, automatic and manual update checks also evaluate GitHub pre-releases (RC/beta).
+    pub auto_update_include_prerelease: bool,
+    /// Unix timestamp (seconds) of the last completed update check (prevents API spam on restarts).
+    pub auto_update_last_check_unix: u64,
+    /// Release tag explicitly dismissed via "Skip This Version" (suppresses automatic reminders).
+    pub auto_update_skipped_tag: String,
+
     pub color_presets: BTreeMap<String, String>,
     pub fan_programs: BTreeMap<String, FanProgramConfig>,
     pub temperature_sensors: Vec<TemperatureSensorConfig>,
@@ -585,6 +606,13 @@ impl AppConfig {
             update_program_interval: 15,
             advanced_mode: false,
 
+            network_offline_mode: false,
+            auto_update_enabled: false,
+            auto_update_interval_hours: DEFAULT_AUTO_UPDATE_INTERVAL_HOURS,
+            auto_update_include_prerelease: false,
+            auto_update_last_check_unix: 0,
+            auto_update_skipped_tag: String::new(),
+
             color_presets,
             fan_programs: BTreeMap::new(),
             temperature_sensors: default_temperature_sensors(),
@@ -617,6 +645,15 @@ impl AppConfig {
             MAX_UPDATE_MONITOR_INTERVAL_MS,
         );
         self.update_program_interval = self.update_program_interval.max(1);
+        self.auto_update_interval_hours = self
+            .auto_update_interval_hours
+            .min(MAX_AUTO_UPDATE_INTERVAL_HOURS);
+        let trimmed_skip = self.auto_update_skipped_tag.trim().to_string();
+        if trimmed_skip.len() > 64 || trimmed_skip.chars().any(|c| c.is_control()) {
+            self.auto_update_skipped_tag.clear();
+        } else {
+            self.auto_update_skipped_tag = trimmed_skip;
+        }
 
         // Nonsensical thermal panic thresholds force disable
         if self.thermal_panic_temperature < 1
@@ -1376,5 +1413,98 @@ mod tests {
 </Config></OmenMon>"#;
         let clamp_high = AppConfig::from_xml_str(clamp_high_xml).unwrap();
         assert_eq!(clamp_high.update_monitor_interval_ms, 5000);
+    }
+
+    #[test]
+    fn test_update_and_network_config_defaults_roundtrip_compat_and_bounds() {
+        // 1. Shipped OmenMon.xml defaults: privacy-first opt-in (offline=false, auto_update=false).
+        let def = AppConfig::default();
+        assert!(!def.network_offline_mode);
+        assert!(!def.auto_update_enabled);
+        assert_eq!(
+            def.auto_update_interval_hours,
+            DEFAULT_AUTO_UPDATE_INTERVAL_HOURS
+        );
+        assert!(!def.auto_update_include_prerelease);
+        assert_eq!(def.auto_update_last_check_unix, 0);
+        assert_eq!(def.auto_update_skipped_tag, "");
+        assert_eq!(def.models.len(), 69);
+
+        // 2. Round-trip XML serialization preserves all 6 updater & network settings.
+        let mut custom = AppConfig {
+            network_offline_mode: true,
+            auto_update_enabled: true,
+            auto_update_interval_hours: 168,
+            auto_update_include_prerelease: true,
+            auto_update_last_check_unix: 1_766_920_000,
+            auto_update_skipped_tag: "v2.0.1-rc.1".into(),
+            ..Default::default()
+        };
+        custom.sanitize_bounds();
+        let xml = custom.to_xml_string().unwrap();
+        assert!(xml.contains("<NetworkOfflineMode>true</NetworkOfflineMode>"));
+        assert!(xml.contains("<AutoUpdateEnabled>true</AutoUpdateEnabled>"));
+        assert!(xml.contains("<AutoUpdateIntervalHours>168</AutoUpdateIntervalHours>"));
+        assert!(xml.contains("<AutoUpdateIncludePrerelease>true</AutoUpdateIncludePrerelease>"));
+        assert!(xml.contains("<AutoUpdateLastCheckUnix>1766920000</AutoUpdateLastCheckUnix>"));
+        assert!(xml.contains("<AutoUpdateSkippedTag>v2.0.1-rc.1</AutoUpdateSkippedTag>"));
+
+        let parsed = AppConfig::from_xml_str(&xml).unwrap();
+        assert!(parsed.network_offline_mode);
+        assert!(parsed.auto_update_enabled);
+        assert_eq!(parsed.auto_update_interval_hours, 168);
+        assert!(parsed.auto_update_include_prerelease);
+        assert_eq!(parsed.auto_update_last_check_unix, 1_766_920_000);
+        assert_eq!(parsed.auto_update_skipped_tag, "v2.0.1-rc.1");
+
+        // 3. Backward compatibility: older OmenMon.xml without any updater tags loads clean defaults.
+        let legacy_xml = r#"<?xml version="1.0"?>
+<OmenMon><Config>
+  <AdvancedMode>true</AdvancedMode>
+</Config></OmenMon>"#;
+        let legacy = AppConfig::from_xml_str(legacy_xml).unwrap();
+        assert!(legacy.advanced_mode);
+        assert!(!legacy.network_offline_mode);
+        assert!(!legacy.auto_update_enabled);
+        assert_eq!(legacy.auto_update_interval_hours, 24);
+        assert!(!legacy.auto_update_include_prerelease);
+        assert_eq!(legacy.auto_update_last_check_unix, 0);
+        assert!(legacy.auto_update_skipped_tag.is_empty());
+
+        // 4. Bounds sanitization: clamps interval > MAX_AUTO_UPDATE_INTERVAL_HOURS (720)
+        //    and clears overly long or control-char skipped tags.
+        let bounds_xml = r#"<?xml version="1.0"?>
+<OmenMon><Config>
+  <AutoUpdateIntervalHours>99999</AutoUpdateIntervalHours>
+  <AutoUpdateSkippedTag>  v2.0.2  </AutoUpdateSkippedTag>
+</Config></OmenMon>"#;
+        let bounded = AppConfig::from_xml_str(bounds_xml).unwrap();
+        assert_eq!(
+            bounded.auto_update_interval_hours,
+            MAX_AUTO_UPDATE_INTERVAL_HOURS
+        );
+        assert_eq!(bounded.auto_update_skipped_tag, "v2.0.2");
+
+        let mut bad_tag = AppConfig {
+            auto_update_skipped_tag: "v".repeat(100),
+            ..Default::default()
+        };
+        bad_tag.sanitize_bounds();
+        assert!(bad_tag.auto_update_skipped_tag.is_empty());
+
+        let mut ctrl_tag = AppConfig {
+            auto_update_skipped_tag: "v2.0.1\nINJECT".into(),
+            ..Default::default()
+        };
+        ctrl_tag.sanitize_bounds();
+        assert!(ctrl_tag.auto_update_skipped_tag.is_empty());
+
+        // Interval 0 ("Every Startup") must be preserved by sanitize_bounds
+        let mut zero_interval = AppConfig {
+            auto_update_interval_hours: 0,
+            ..Default::default()
+        };
+        zero_interval.sanitize_bounds();
+        assert_eq!(zero_interval.auto_update_interval_hours, 0);
     }
 }

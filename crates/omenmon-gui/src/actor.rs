@@ -1,7 +1,7 @@
 use crate::state::{
     AutoCalProgress, GuardStatus, MonitorSnapshot, PowerEvent, SensorReading, SettingsUpdate,
-    TaskStatuses, UiAction, fan_level_to_percent, fan_mode_display_name, format_color_table_hex,
-    parse_color_preset, parse_ui_fan_mode, scale_fan_percent_to_level,
+    TaskStatuses, UiAction, UpdateUiState, fan_level_to_percent, fan_mode_display_name,
+    format_color_table_hex, parse_color_preset, parse_ui_fan_mode, scale_fan_percent_to_level,
 };
 use omenmon_core::config::{
     AppConfig, FanProgramConfig, MAX_UPDATE_MONITOR_INTERVAL_MS, MIN_UPDATE_MONITOR_INTERVAL_MS,
@@ -36,6 +36,11 @@ use omenmon_core::hw::wmi_info::WmiInfo;
 use omenmon_core::ipc::pipe::FanDataPipeServer;
 use omenmon_core::os::display::{DisplayController, Win32DisplayController, is_process_elevated};
 use omenmon_core::os::task_scheduler::{Win32TaskScheduler, query_single_task_enabled};
+use omenmon_core::os::updater::{
+    NetworkPolicy, StagedUpdateResult, UpdateCheckOutcome, UpdateError, UpdateProgress,
+    UpdateReleaseInfo, UpdateTransport, UpdaterService, WinHttpUpdateTransport,
+    current_unix_timestamp, should_auto_check,
+};
 use omenmon_core::os::wmi_event::{
     DEFAULT_WMI_EVENT_POLL_INTERVAL, Win32WmiEventWatcher, WmiEventKind, WmiEventMultiplexer,
     WmiEventSource, is_omen_key_event,
@@ -194,8 +199,57 @@ pub enum ActorCommand {
     },
     SaveCurrentDiagToPath(PathBuf),
 
+    SetNetworkOfflineMode(bool),
+    CheckForUpdates {
+        manual: bool,
+    },
+    DownloadAndInstallUpdate,
+    CancelUpdate,
+    SkipUpdateVersion(String),
+    UpdateCheckCompleted {
+        generation: u64,
+        manual: bool,
+        outcome: std::result::Result<UpdateCheckOutcome, UpdateError>,
+    },
+    UpdateDownloadProgress {
+        generation: u64,
+        progress: UpdateProgress,
+    },
+    UpdateInstallCompleted {
+        generation: u64,
+        outcome: std::result::Result<StagedUpdateResult, UpdateError>,
+    },
+
     ForcePoll,
     Shutdown,
+}
+
+/// Adapter letting `UpdaterService<T>` wrap a dynamically dispatched `Arc<dyn UpdateTransport>`.
+struct ArcUpdateTransport(Arc<dyn UpdateTransport>);
+
+impl UpdateTransport for ArcUpdateTransport {
+    fn get_bytes(
+        &self,
+        url: &str,
+        accept: &str,
+        policy: NetworkPolicy,
+        max_bytes: usize,
+        cancel: &AtomicBool,
+        on_progress: &mut dyn FnMut(u64, Option<u64>),
+    ) -> std::result::Result<Vec<u8>, UpdateError> {
+        self.0
+            .get_bytes(url, accept, policy, max_bytes, cancel, on_progress)
+    }
+}
+
+fn default_update_status_text(cfg: &AppConfig) -> String {
+    if cfg.network_offline_mode {
+        "Offline Mode active — all outbound internet access is blocked.".into()
+    } else if cfg.auto_update_enabled {
+        "Automatic update checks are enabled.".into()
+    } else {
+        "Automatic update checks are off.".into()
+    }
 }
 
 /// Injectable dependencies for deterministic headless testing of `HardwareActor`.
@@ -214,6 +268,9 @@ pub struct ActorDeps {
     pub fan_data_pipe_name: Option<String>,
     pub poll_interval: Duration,
     pub autocal_sweep_config: Option<SweepConfig>,
+    pub update_transport: Option<Arc<dyn UpdateTransport>>,
+    pub current_exe_override: Option<PathBuf>,
+    pub startup_auto_check_delay: Duration,
 }
 
 struct LiveCoreInit {
@@ -300,6 +357,9 @@ impl ActorDeps {
             fan_data_pipe_name: None,
             poll_interval: Duration::from_millis(poll_ms),
             autocal_sweep_config: None,
+            update_transport: Some(Arc::new(WinHttpUpdateTransport::new())),
+            current_exe_override: None,
+            startup_auto_check_delay: Duration::from_secs(5),
         };
         (deps, core.bios_init_error, core.ec_init_error)
     }
@@ -365,6 +425,11 @@ fn build_preliminary_snapshot(
         color_preset_names,
         config: Arc::new(config.clone()),
         status_message: "Hardware detected; loading WMI & telemetry...".into(),
+        update: UpdateUiState {
+            status_text: default_update_status_text(config),
+            ..UpdateUiState::default()
+        },
+        update_seq: 1,
         ..MonitorSnapshot::default()
     }
 }
@@ -857,6 +922,18 @@ struct ActorRuntime {
     autocal_finished: Arc<AtomicBool>,
     autocal_suspended_program: bool,
     autocal_thread: Option<JoinHandle<()>>,
+
+    update_transport: Option<Arc<dyn UpdateTransport>>,
+    current_exe_override: Option<PathBuf>,
+    startup_auto_check_delay: Duration,
+    actor_started_at: Instant,
+    last_auto_check_attempt_at: Option<Instant>,
+    update_state: UpdateUiState,
+    update_seq: u64,
+    pending_release: Option<UpdateReleaseInfo>,
+    update_cancel: Arc<AtomicBool>,
+    update_op_gen: u64,
+    update_threads: Vec<JoinHandle<()>>,
 }
 
 impl ActorRuntime {
@@ -1051,6 +1128,11 @@ impl ActorRuntime {
         let config_arc = Arc::new(deps.config.clone());
         let initial_poll_interval = deps.poll_interval.max(Duration::from_millis(50));
         let gpu_temp_observed = deps.platform.has_observed_gpu_temperature();
+        let actor_started_at = deps.clock.now();
+        let initial_update_state = UpdateUiState {
+            status_text: default_update_status_text(&deps.config),
+            ..UpdateUiState::default()
+        };
 
         let mut rt = Self {
             platform: deps.platform,
@@ -1172,6 +1254,18 @@ impl ActorRuntime {
             autocal_finished: Arc::new(AtomicBool::new(false)),
             autocal_suspended_program: false,
             autocal_thread: None,
+
+            update_transport: deps.update_transport,
+            current_exe_override: deps.current_exe_override,
+            startup_auto_check_delay: deps.startup_auto_check_delay,
+            actor_started_at,
+            last_auto_check_attempt_at: None,
+            update_state: initial_update_state,
+            update_seq: 1,
+            pending_release: None,
+            update_cancel: Arc::new(AtomicBool::new(false)),
+            update_op_gen: 0,
+            update_threads: Vec::new(),
         };
 
         if rt.config.auto_config {
@@ -1652,6 +1746,10 @@ impl ActorRuntime {
     fn handle_command(&mut self, cmd: ActorCommand) -> bool {
         match cmd {
             ActorCommand::Shutdown => {
+                // 0. Abort any in-flight update check/download immediately before teardown.
+                self.update_cancel.store(true, Ordering::Release);
+                self.update_op_gen = self.update_op_gen.wrapping_add(1);
+
                 // 1. Cancel any active Auto-Calibration sweep first (settle loop polls cancel
                 //    in ~100ms so FanStateGuard::drop finishes before final restoration).
                 self.autocal_cancel.store(true, Ordering::SeqCst);
@@ -1692,6 +1790,7 @@ impl ActorRuntime {
                 if self.live_mode {
                     let deadline = Instant::now() + Duration::from_millis(500);
                     let mut remaining = std::mem::take(&mut self.bg_threads);
+                    remaining.append(&mut self.update_threads);
                     while !remaining.is_empty() && Instant::now() < deadline {
                         let mut next = Vec::new();
                         for handle in remaining {
@@ -1713,6 +1812,9 @@ impl ActorRuntime {
                     }
                 } else {
                     for handle in self.bg_threads.drain(..) {
+                        let _ = handle.join();
+                    }
+                    for handle in self.update_threads.drain(..) {
                         let _ = handle.join();
                     }
                 }
@@ -2569,9 +2671,34 @@ impl ActorRuntime {
             ActorCommand::UpdateSettings(patch) => {
                 let was_auto_config = self.config.auto_config;
                 let prev_interval_ms = self.config.update_monitor_interval_ms;
+                let was_offline = self.config.network_offline_mode;
+                let was_auto_update = self.config.auto_update_enabled;
                 patch.apply_to(&mut self.config);
                 if self.config.update_monitor_interval_ms != prev_interval_ms {
                     self.use_dynamic_poll_interval = true;
+                }
+                if !was_offline && self.config.network_offline_mode {
+                    self.update_cancel.store(true, Ordering::Release);
+                    self.update_op_gen = self.update_op_gen.wrapping_add(1);
+                    self.pending_release = None;
+                    self.update_state = UpdateUiState {
+                        status_text:
+                            "Offline Mode active — all outbound internet access is blocked.".into(),
+                        ..UpdateUiState::default()
+                    };
+                    self.update_seq = self.update_seq.saturating_add(1);
+                } else if (was_offline != self.config.network_offline_mode
+                    || was_auto_update != self.config.auto_update_enabled)
+                    && !self.update_state.checking
+                    && !self.update_state.downloading
+                    && self.update_state.available_tag.is_empty()
+                {
+                    self.update_state.error = None;
+                    self.update_state.status_text = default_update_status_text(&self.config);
+                    self.update_seq = self.update_seq.saturating_add(1);
+                }
+                if !was_auto_update && self.config.auto_update_enabled {
+                    self.last_auto_check_attempt_at = None;
                 }
                 self.platform.sync_config_flags(&self.config);
                 let panic_action = self.policy.update_config(&self.config);
@@ -2646,6 +2773,14 @@ impl ActorRuntime {
                 }
                 self.persist_config();
                 self.settings_sync_seq = self.settings_sync_seq.saturating_add(1);
+                if !self.update_state.checking
+                    && !self.update_state.downloading
+                    && self.update_state.available_tag.is_empty()
+                {
+                    self.update_state.error = None;
+                    self.update_state.status_text = default_update_status_text(&self.config);
+                    self.update_seq = self.update_seq.saturating_add(1);
+                }
                 self.clear_warning();
                 self.status_message =
                     "Settings reset to safe defaults (motherboard database preserved).".into();
@@ -3184,8 +3319,470 @@ impl ActorRuntime {
                     )),
                 }
             }
+            ActorCommand::SetNetworkOfflineMode(offline) => {
+                if offline {
+                    self.config.network_offline_mode = true;
+                    self.update_cancel.store(true, Ordering::Release);
+                    self.update_op_gen = self.update_op_gen.wrapping_add(1);
+                    self.pending_release = None;
+                    self.update_state = UpdateUiState {
+                        status_text:
+                            "Offline Mode active — all outbound internet access is blocked.".into(),
+                        ..UpdateUiState::default()
+                    };
+                    self.update_seq = self.update_seq.saturating_add(1);
+                    self.settings_sync_seq = self.settings_sync_seq.saturating_add(1);
+                    self.persist_config();
+                    self.status_message =
+                        "Offline Mode enabled — all outbound internet access blocked.".into();
+                    self.clear_warning();
+                    self.push_notification(
+                        "Offline Mode Enabled",
+                        "All outbound internet access is blocked. Manual and automatic update checks are disabled.",
+                        false,
+                    );
+                } else {
+                    self.config.network_offline_mode = false;
+                    self.update_state.error = None;
+                    if !self.update_state.checking
+                        && !self.update_state.downloading
+                        && self.update_state.available_tag.is_empty()
+                    {
+                        self.update_state.status_text = default_update_status_text(&self.config);
+                    }
+                    self.update_seq = self.update_seq.saturating_add(1);
+                    self.settings_sync_seq = self.settings_sync_seq.saturating_add(1);
+                    self.persist_config();
+                    self.status_message =
+                        "Internet access restored for opt-in update checks.".into();
+                    self.clear_warning();
+                    self.push_notification(
+                        "Internet Access Restored",
+                        "Opt-in GitHub Releases update checks are available again.",
+                        false,
+                    );
+                }
+            }
+            ActorCommand::CheckForUpdates { manual } => {
+                if self.config.network_offline_mode {
+                    self.update_state.checking = false;
+                    self.update_state.downloading = false;
+                    self.update_state.error = Some(
+                        "Offline Mode is enabled — disconnect switch blocks all internet access."
+                            .into(),
+                    );
+                    self.update_state.status_text =
+                        "Offline Mode active — all outbound internet access is blocked.".into();
+                    self.update_seq = self.update_seq.saturating_add(1);
+                    if manual {
+                        self.push_notification(
+                            "Offline Mode Active",
+                            "Disable 'Disconnect from Internet (Offline Mode)' in Settings to check for updates.",
+                            true,
+                        );
+                    }
+                    return true;
+                }
+                if self.update_state.checking || self.update_state.downloading {
+                    return true;
+                }
+                let Some(transport) = self.update_transport.clone() else {
+                    self.update_state.error =
+                        Some("Update transport is unavailable in this environment.".into());
+                    self.update_seq = self.update_seq.saturating_add(1);
+                    if manual {
+                        self.push_notification(
+                            "Update Check Unavailable",
+                            "No HTTPS update transport is configured.",
+                            true,
+                        );
+                    }
+                    return true;
+                };
+
+                self.update_threads.retain(|h| !h.is_finished());
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.update_cancel = Arc::clone(&cancel);
+                self.update_op_gen = self.update_op_gen.wrapping_add(1);
+                let generation = self.update_op_gen;
+
+                self.update_state.checking = true;
+                self.update_state.error = None;
+                self.update_state.status_text = "Checking GitHub Releases...".into();
+                self.update_seq = self.update_seq.saturating_add(1);
+
+                let include_prerelease = self.config.auto_update_include_prerelease;
+                let policy = NetworkPolicy::from_config(&self.config);
+                let self_tx = self.wake_tx.clone();
+
+                match thread::Builder::new()
+                    .name("omenmon-update-check".into())
+                    .spawn(move || {
+                        let svc = UpdaterService::new(ArcUpdateTransport(transport));
+                        let outcome = svc.check_for_update(
+                            env!("CARGO_PKG_VERSION"),
+                            include_prerelease,
+                            policy,
+                            &cancel,
+                        );
+                        let _ = self_tx.send(ActorCommand::UpdateCheckCompleted {
+                            generation,
+                            manual,
+                            outcome,
+                        });
+                    }) {
+                    Ok(handle) => self.update_threads.push(handle),
+                    Err(e) => {
+                        let msg = format!("Failed to start update check thread: {}", e);
+                        self.update_state.checking = false;
+                        self.update_state.error = Some(msg.clone());
+                        self.update_state.status_text = "Update check failed.".into();
+                        self.update_seq = self.update_seq.saturating_add(1);
+                        if manual {
+                            self.push_notification("Update Check Failed", msg, true);
+                        }
+                    }
+                }
+            }
+            ActorCommand::UpdateCheckCompleted {
+                generation,
+                manual,
+                outcome,
+            } => {
+                if generation != self.update_op_gen || self.config.network_offline_mode {
+                    return true;
+                }
+                self.update_state.checking = false;
+                match outcome {
+                    Ok(UpdateCheckOutcome::UpToDate { latest_version, .. }) => {
+                        self.config.auto_update_last_check_unix = current_unix_timestamp();
+                        self.persist_config();
+                        self.pending_release = None;
+                        self.clear_available_update_fields();
+                        self.update_state.error = None;
+                        let latest_str = match latest_version {
+                            Some(v) => format!("v{}", v),
+                            None => format!("v{}", env!("CARGO_PKG_VERSION")),
+                        };
+                        self.update_state.status_text = format!(
+                            "Up to date (v{}, latest: {}).",
+                            env!("CARGO_PKG_VERSION"),
+                            latest_str
+                        );
+                        self.update_seq = self.update_seq.saturating_add(1);
+                        if manual {
+                            self.push_notification(
+                                "OmenMon is Up to Date",
+                                format!(
+                                    "You are running the latest version (v{}).",
+                                    env!("CARGO_PKG_VERSION")
+                                ),
+                                false,
+                            );
+                        }
+                    }
+                    Ok(UpdateCheckOutcome::UpdateAvailable(info)) => {
+                        self.config.auto_update_last_check_unix = current_unix_timestamp();
+                        self.persist_config();
+                        if !manual
+                            && !self.config.auto_update_skipped_tag.is_empty()
+                            && self
+                                .config
+                                .auto_update_skipped_tag
+                                .eq_ignore_ascii_case(&info.tag_name)
+                        {
+                            self.pending_release = None;
+                            self.clear_available_update_fields();
+                            self.update_state.error = None;
+                            self.update_state.status_text = format!(
+                                "Skipped update {} (click Check for Updates Now to inspect).",
+                                info.tag_name
+                            );
+                            self.update_seq = self.update_seq.saturating_add(1);
+                            return true;
+                        }
+                        let tag = info.tag_name.clone();
+                        let version = format!("v{}", info.version);
+                        self.update_state.available_tag = tag.clone();
+                        self.update_state.available_version = version;
+                        self.update_state.available_prerelease = info.prerelease;
+                        self.update_state.release_notes = info.body.clone();
+                        self.update_state.release_html_url = info.html_url.clone();
+                        self.update_state.error = None;
+                        self.update_state.status_text = format!("Update {} available!", tag);
+                        self.pending_release = Some(info);
+                        self.update_seq = self.update_seq.saturating_add(1);
+                        self.push_notification(
+                            "Update Available",
+                            format!(
+                                "OmenMon {} is available. Open Settings or click the Update badge to install.",
+                                tag
+                            ),
+                            false,
+                        );
+                    }
+                    Err(UpdateError::Cancelled) => {
+                        self.update_state.error = None;
+                        self.update_state.status_text = "Update check cancelled.".into();
+                        self.update_seq = self.update_seq.saturating_add(1);
+                    }
+                    Err(UpdateError::OfflineModeEnabled) => {
+                        self.update_state.error = None;
+                        self.update_state.status_text =
+                            "Offline Mode active — all outbound internet access is blocked.".into();
+                        self.update_seq = self.update_seq.saturating_add(1);
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        self.update_state.error = Some(msg.clone());
+                        self.update_state.status_text = "Update check failed.".into();
+                        self.update_seq = self.update_seq.saturating_add(1);
+                        if manual {
+                            self.push_notification("Update Check Failed", msg, true);
+                        }
+                    }
+                }
+            }
+            ActorCommand::DownloadAndInstallUpdate => {
+                if self.config.network_offline_mode {
+                    self.update_state.error = Some(
+                        "Offline Mode is enabled — disconnect switch blocks all internet access."
+                            .into(),
+                    );
+                    self.update_seq = self.update_seq.saturating_add(1);
+                    self.push_notification(
+                        "Offline Mode Active",
+                        "Disable Offline Mode in Settings before downloading updates.",
+                        true,
+                    );
+                    return true;
+                }
+                if self.update_state.downloading {
+                    return true;
+                }
+                let Some(release) = self.pending_release.clone() else {
+                    self.update_state.error = Some(
+                        "No update release is staged. Click Check for Updates Now first.".into(),
+                    );
+                    self.update_seq = self.update_seq.saturating_add(1);
+                    return true;
+                };
+                let Some(transport) = self.update_transport.clone() else {
+                    self.update_state.error =
+                        Some("Update transport is unavailable in this environment.".into());
+                    self.update_seq = self.update_seq.saturating_add(1);
+                    return true;
+                };
+                let current_exe = match self.current_exe_override.clone() {
+                    Some(path) => path,
+                    None => match std::env::current_exe() {
+                        Ok(path) => path,
+                        Err(e) => {
+                            let msg = format!("Could not determine current executable path: {}", e);
+                            self.update_state.error = Some(msg.clone());
+                            self.update_seq = self.update_seq.saturating_add(1);
+                            self.push_notification("Update Install Failed", msg, true);
+                            return true;
+                        }
+                    },
+                };
+
+                self.update_threads.retain(|h| !h.is_finished());
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.update_cancel = Arc::clone(&cancel);
+                self.update_op_gen = self.update_op_gen.wrapping_add(1);
+                let generation = self.update_op_gen;
+
+                self.update_state.checking = false;
+                self.update_state.downloading = true;
+                self.update_state.download_percent = 0;
+                self.update_state.error = None;
+                self.update_state.ready_to_restart = false;
+                self.update_state.relaunch_exe = None;
+                self.update_state.status_text = format!("Downloading {}...", release.tag_name);
+                self.update_seq = self.update_seq.saturating_add(1);
+
+                let policy = NetworkPolicy::from_config(&self.config);
+                let self_tx = self.wake_tx.clone();
+
+                match thread::Builder::new()
+                    .name("omenmon-update-install".into())
+                    .spawn(move || {
+                        let svc = UpdaterService::new(ArcUpdateTransport(transport));
+                        let mut last_sent_pct: Option<u8> = None;
+                        let mut last_sent_stage = None;
+                        let mut last_sent_at = Instant::now()
+                            .checked_sub(Duration::from_secs(1))
+                            .unwrap_or_else(Instant::now);
+                        let progress_tx = self_tx.clone();
+                        let outcome = svc.download_verify_and_install(
+                            &release,
+                            &current_exe,
+                            policy,
+                            &cancel,
+                            |prog| {
+                                let now = Instant::now();
+                                let stage_changed = last_sent_stage != Some(prog.stage);
+                                let pct_changed = last_sent_pct != Some(prog.percent);
+                                let interval_ok = now.saturating_duration_since(last_sent_at)
+                                    >= Duration::from_millis(80);
+                                if stage_changed
+                                    || (pct_changed && interval_ok)
+                                    || prog.percent == 100
+                                {
+                                    last_sent_stage = Some(prog.stage);
+                                    last_sent_pct = Some(prog.percent);
+                                    last_sent_at = now;
+                                    let _ =
+                                        progress_tx.send(ActorCommand::UpdateDownloadProgress {
+                                            generation,
+                                            progress: prog,
+                                        });
+                                }
+                            },
+                        );
+                        let _ = self_tx.send(ActorCommand::UpdateInstallCompleted {
+                            generation,
+                            outcome,
+                        });
+                    }) {
+                    Ok(handle) => self.update_threads.push(handle),
+                    Err(e) => {
+                        let msg = format!("Failed to start update installer thread: {}", e);
+                        self.update_state.downloading = false;
+                        self.update_state.error = Some(msg.clone());
+                        self.update_seq = self.update_seq.saturating_add(1);
+                        self.push_notification("Update Install Failed", msg, true);
+                    }
+                }
+            }
+            ActorCommand::UpdateDownloadProgress {
+                generation,
+                progress,
+            } => {
+                if generation != self.update_op_gen
+                    || self.config.network_offline_mode
+                    || !self.update_state.downloading
+                {
+                    return true;
+                }
+                self.update_state.download_percent = progress.percent.min(100);
+                self.update_state.status_text = progress.message;
+                self.update_seq = self.update_seq.saturating_add(1);
+            }
+            ActorCommand::UpdateInstallCompleted {
+                generation,
+                outcome,
+            } => {
+                if generation != self.update_op_gen || self.config.network_offline_mode {
+                    return true;
+                }
+                self.update_state.downloading = false;
+                match outcome {
+                    Ok(staged) => {
+                        self.update_state.download_percent = 100;
+                        self.update_state.error = None;
+                        self.update_state.ready_to_restart = true;
+                        self.update_state.relaunch_exe = Some(staged.updated_gui_exe);
+                        self.update_state.status_text = format!(
+                            "Update {} verified & staged — restarting...",
+                            staged.release_tag
+                        );
+                        self.update_seq = self.update_seq.saturating_add(1);
+                    }
+                    Err(UpdateError::Cancelled) => {
+                        self.update_state.download_percent = 0;
+                        self.update_state.error = None;
+                        self.update_state.status_text = "Update download cancelled.".into();
+                        self.update_seq = self.update_seq.saturating_add(1);
+                    }
+                    Err(UpdateError::OfflineModeEnabled) => {
+                        self.update_state.download_percent = 0;
+                        self.update_state.error = None;
+                        self.update_state.status_text =
+                            "Offline Mode active — all outbound internet access is blocked.".into();
+                        self.update_seq = self.update_seq.saturating_add(1);
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        self.update_state.download_percent = 0;
+                        self.update_state.error = Some(msg.clone());
+                        self.update_state.status_text = "Update installation failed.".into();
+                        self.update_seq = self.update_seq.saturating_add(1);
+                        self.push_notification("Update Install Failed", msg, true);
+                    }
+                }
+            }
+            ActorCommand::CancelUpdate => {
+                self.update_cancel.store(true, Ordering::Release);
+                self.update_op_gen = self.update_op_gen.wrapping_add(1);
+                let was_active = self.update_state.checking || self.update_state.downloading;
+                self.update_state.checking = false;
+                self.update_state.downloading = false;
+                self.update_state.download_percent = 0;
+                self.update_state.error = None;
+                if was_active {
+                    self.update_state.status_text = "Update cancelled.".into();
+                    self.update_seq = self.update_seq.saturating_add(1);
+                }
+            }
+            ActorCommand::SkipUpdateVersion(tag) => {
+                let clean = tag.trim().to_string();
+                self.config.auto_update_skipped_tag = clean.clone();
+                self.config.sanitize_bounds();
+                self.pending_release = None;
+                self.clear_available_update_fields();
+                self.update_state.error = None;
+                self.update_state.status_text = if clean.is_empty() {
+                    default_update_status_text(&self.config)
+                } else {
+                    format!("Skipped update {}.", clean)
+                };
+                self.persist_config();
+                self.update_seq = self.update_seq.saturating_add(1);
+            }
         }
         true
+    }
+
+    fn clear_available_update_fields(&mut self) {
+        self.update_state.available_tag.clear();
+        self.update_state.available_version.clear();
+        self.update_state.available_prerelease = false;
+        self.update_state.release_notes.clear();
+        self.update_state.release_html_url.clear();
+    }
+
+    fn maybe_trigger_auto_update_check(&mut self) {
+        if self.config.network_offline_mode || !self.config.auto_update_enabled {
+            return;
+        }
+        if self.update_transport.is_none()
+            || self.update_state.checking
+            || self.update_state.downloading
+            || self.update_state.ready_to_restart
+        {
+            return;
+        }
+        let now_mono = self.clock.now();
+        if now_mono.saturating_duration_since(self.actor_started_at) < self.startup_auto_check_delay
+        {
+            return;
+        }
+        if self.config.auto_update_interval_hours == 0 {
+            if self.last_auto_check_attempt_at.is_some() {
+                return;
+            }
+        } else if let Some(last_attempt) = self.last_auto_check_attempt_at
+            && now_mono.saturating_duration_since(last_attempt) < Duration::from_secs(3600)
+        {
+            return;
+        }
+        if !should_auto_check(&self.config, current_unix_timestamp()) {
+            return;
+        }
+        self.last_auto_check_attempt_at = Some(now_mono);
+        let _ = self.handle_command(ActorCommand::CheckForUpdates { manual: false });
     }
 
     fn apply_fan_max(&mut self, enable: bool, preserve_program: bool) {
@@ -3999,6 +4596,9 @@ impl ActorRuntime {
             .map(|s| s.clone())
             .unwrap_or_default();
 
+        // Trigger opt-in background/periodic update check only when enabled, online, and due.
+        self.maybe_trigger_auto_update_check();
+
         let color_preset_names = self.config.color_presets.keys().cloned().collect();
         let fan_program_names = self.config.fan_programs.keys().cloned().collect();
         let fan_programs = self.config.fan_programs.values().cloned().collect();
@@ -4124,6 +4724,9 @@ impl ActorRuntime {
 
             ui_action_seq: self.ui_action_seq,
             pending_ui_action: self.pending_ui_action,
+
+            update: self.update_state.clone(),
+            update_seq: self.update_seq,
         }
     }
 }
@@ -4766,6 +5369,9 @@ mod tests {
             )),
             poll_interval: Duration::from_secs(60),
             autocal_sweep_config: None,
+            update_transport: None,
+            current_exe_override: None,
+            startup_auto_check_delay: Duration::ZERO,
         }
     }
 
@@ -5405,6 +6011,9 @@ mod tests {
             )),
             poll_interval: Duration::from_secs(60),
             autocal_sweep_config: None,
+            update_transport: None,
+            current_exe_override: None,
+            startup_auto_check_delay: Duration::ZERO,
         };
         let (tx2, rx2) = mpsc::channel();
         let actor2 = HardwareActor::spawn_with_deps(deps_no_bios, move |s| {
@@ -5917,6 +6526,318 @@ mod tests {
         assert!(after_gpu.notification_body.contains("Discrete"));
         assert!(!after_gpu.notification_is_warning);
 
+        actor.shutdown();
+    }
+
+    struct MockUpdateTransport {
+        calls: AtomicU64,
+        responses: Mutex<std::collections::HashMap<String, Vec<u8>>>,
+    }
+
+    impl MockUpdateTransport {
+        fn new(responses: std::collections::HashMap<String, Vec<u8>>) -> Arc<Self> {
+            Arc::new(Self {
+                calls: AtomicU64::new(0),
+                responses: Mutex::new(responses),
+            })
+        }
+
+        fn call_count(&self) -> u64 {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl UpdateTransport for MockUpdateTransport {
+        fn get_bytes(
+            &self,
+            url: &str,
+            _accept: &str,
+            policy: NetworkPolicy,
+            _max_bytes: usize,
+            cancel: &AtomicBool,
+            on_progress: &mut dyn FnMut(u64, Option<u64>),
+        ) -> std::result::Result<Vec<u8>, UpdateError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if policy.offline_mode {
+                return Err(UpdateError::OfflineModeEnabled);
+            }
+            if cancel.load(Ordering::Acquire) {
+                return Err(UpdateError::Cancelled);
+            }
+            let guard = self.responses.lock().unwrap();
+            let bytes = guard
+                .get(url)
+                .cloned()
+                .ok_or(UpdateError::HttpStatus(404))?;
+            on_progress(bytes.len() as u64, Some(bytes.len() as u64));
+            Ok(bytes)
+        }
+    }
+
+    fn build_mock_release_transport() -> (Arc<MockUpdateTransport>, Vec<u8>) {
+        let mut pe_bytes = vec![0x90u8; omenmon_core::os::updater::MIN_PE_BINARY_BYTES];
+        pe_bytes[0] = b'M';
+        pe_bytes[1] = b'Z';
+        let sha = omenmon_core::os::sha256::sha256_hex(&pe_bytes).expect("CNG SHA-256");
+        let checksums = format!("{}  omenmon-gui.exe\n", sha);
+
+        let checksums_url =
+            "https://github.com/seakyy/OmenMon-Reborn/releases/download/v2.1.0/SHA256SUMS.txt";
+        let gui_url =
+            "https://github.com/seakyy/OmenMon-Reborn/releases/download/v2.1.0/omenmon-gui.exe";
+        let release_json = format!(
+            r#"{{
+              "tag_name": "v2.1.0",
+              "name": "OmenMon Reborn v2.1.0",
+              "draft": false,
+              "prerelease": false,
+              "html_url": "https://github.com/seakyy/OmenMon-Reborn/releases/tag/v2.1.0",
+              "published_at": "2026-12-28T12:00:00Z",
+              "body": "Test release notes for v2.1.0",
+              "assets": [
+                {{ "name": "SHA256SUMS.txt", "browser_download_url": "{}", "size": {} }},
+                {{ "name": "omenmon-gui.exe", "browser_download_url": "{}", "size": {} }}
+              ]
+            }}"#,
+            checksums_url,
+            checksums.len(),
+            gui_url,
+            pe_bytes.len()
+        );
+
+        let mut map = std::collections::HashMap::new();
+        map.insert(
+            omenmon_core::os::updater::GITHUB_API_LATEST_URL.to_string(),
+            release_json.into_bytes(),
+        );
+        map.insert(checksums_url.to_string(), checksums.into_bytes());
+        map.insert(gui_url.to_string(), pe_bytes.clone());
+        (MockUpdateTransport::new(map), pe_bytes)
+    }
+
+    fn wait_snapshot_until(
+        rx: &Receiver<MonitorSnapshot>,
+        timeout: Duration,
+        mut pred: impl FnMut(&MonitorSnapshot) -> bool,
+    ) -> MonitorSnapshot {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "Timed out waiting for expected MonitorSnapshot condition"
+            );
+            let snap = rx
+                .recv_timeout(remaining)
+                .expect("Expected MonitorSnapshot before timeout");
+            if pred(&snap) {
+                return snap;
+            }
+        }
+    }
+
+    #[test]
+    fn test_updater_default_opt_in_disabled_makes_zero_transport_calls() {
+        let (transport, _) = build_mock_release_transport();
+        let ec = MockEc::new([0u8; 256]);
+        let bios = MockBios::new("8A4C");
+        let mut deps = make_test_deps("8A4C", ec, bios, None);
+        deps.update_transport = Some(transport.clone());
+        deps.startup_auto_check_delay = Duration::ZERO;
+        assert!(!deps.config.auto_update_enabled);
+        assert!(!deps.config.network_offline_mode);
+
+        let (tx, rx) = mpsc::channel();
+        let actor = HardwareActor::spawn_with_deps(deps, move |s| {
+            let _ = tx.send(s);
+        });
+        let init = wait_snapshot(&rx);
+        assert!(!init.update.checking);
+        assert!(init.update.available_tag.is_empty());
+
+        for _ in 0..3 {
+            actor.send(ActorCommand::ForcePoll);
+            let _ = wait_snapshot(&rx);
+        }
+        assert_eq!(
+            transport.call_count(),
+            0,
+            "Default auto_update_enabled=false must make 0 network transport calls"
+        );
+        actor.shutdown();
+    }
+
+    #[test]
+    fn test_updater_offline_mode_blocks_checks_with_zero_transport_calls_and_persists() {
+        let dir = TempDir::new().unwrap();
+        let xml_path = dir.path().join("OmenMon.xml");
+        let (transport, _) = build_mock_release_transport();
+        let ec = MockEc::new([0u8; 256]);
+        let bios = MockBios::new("8A4C");
+        let mut deps = make_test_deps("8A4C", ec, bios, Some(xml_path.clone()));
+        deps.config.auto_update_enabled = true;
+        deps.config.auto_update_interval_hours = 0;
+        deps.config.network_offline_mode = true;
+        deps.update_transport = Some(transport.clone());
+        deps.startup_auto_check_delay = Duration::ZERO;
+
+        let (tx, rx) = mpsc::channel();
+        let actor = HardwareActor::spawn_with_deps(deps, move |s| {
+            let _ = tx.send(s);
+        });
+        let init = wait_snapshot(&rx);
+        assert!(init.config.network_offline_mode);
+        assert_eq!(transport.call_count(), 0);
+
+        // Manual check while Offline Mode is enabled must be hard-blocked with 0 transport calls
+        actor.send(ActorCommand::CheckForUpdates { manual: true });
+        let blocked = wait_snapshot(&rx);
+        assert_eq!(transport.call_count(), 0);
+        assert!(!blocked.update.checking);
+        assert!(
+            blocked
+                .update
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("Offline Mode"))
+        );
+        assert!(blocked.notification_is_warning);
+
+        // Toggle Offline Mode OFF -> restores clean status & persists OmenMon.xml
+        actor.send(ActorCommand::SetNetworkOfflineMode(false));
+        let online = wait_snapshot(&rx);
+        assert!(!online.config.network_offline_mode);
+        assert_eq!(online.notification_title, "Internet Access Restored");
+
+        // Toggle Offline Mode ON again -> clears state, persists, and emits Offline Mode Enabled
+        actor.send(ActorCommand::SetNetworkOfflineMode(true));
+        let offline = wait_snapshot(&rx);
+        assert!(offline.config.network_offline_mode);
+        assert_eq!(offline.notification_title, "Offline Mode Enabled");
+        assert!(offline.update.available_tag.is_empty());
+        assert!(offline.update.status_text.contains("Offline Mode active"));
+
+        let persisted = AppConfig::load_from_path(&xml_path).expect("reload OmenMon.xml");
+        assert!(persisted.network_offline_mode);
+        actor.shutdown();
+    }
+
+    #[test]
+    fn test_updater_online_check_skip_and_cng_sha256_download_install() {
+        let dir = TempDir::new().unwrap();
+        let xml_path = dir.path().join("OmenMon.xml");
+        let fake_exe = dir.path().join("omenmon-gui.exe");
+        std::fs::write(&fake_exe, b"MZ-OLD-VERSION").unwrap();
+
+        let (transport, expected_pe) = build_mock_release_transport();
+        let ec = MockEc::new([0u8; 256]);
+        let bios = MockBios::new("8A4C");
+        let mut deps = make_test_deps("8A4C", ec, bios, Some(xml_path.clone()));
+        deps.config.auto_update_enabled = false;
+        deps.update_transport = Some(transport.clone());
+        deps.current_exe_override = Some(fake_exe.clone());
+        deps.startup_auto_check_delay = Duration::ZERO;
+
+        let (tx, rx) = mpsc::channel();
+        let actor = HardwareActor::spawn_with_deps(deps, move |s| {
+            let _ = tx.send(s);
+        });
+        let _ = wait_snapshot(&rx);
+
+        // 1. Manual CheckForUpdates discovers v2.1.0 and emits notification
+        actor.send(ActorCommand::CheckForUpdates { manual: true });
+        let found = wait_snapshot_until(&rx, Duration::from_secs(5), |s| {
+            !s.update.checking && s.update.available_tag == "v2.1.0"
+        });
+        assert_eq!(found.update.available_version, "v2.1.0");
+        assert_eq!(
+            found.update.release_html_url,
+            "https://github.com/seakyy/OmenMon-Reborn/releases/tag/v2.1.0"
+        );
+        assert!(found.update.release_notes.contains("Test release notes"));
+        assert_eq!(found.notification_title, "Update Available");
+        assert!(found.config.auto_update_last_check_unix > 0);
+
+        // 2. SkipUpdateVersion persists skipped tag and suppresses auto-check notifications
+        let notif_before_skip = found.notification_seq;
+        actor.send(ActorCommand::SkipUpdateVersion("v2.1.0".into()));
+        let skipped = wait_snapshot(&rx);
+        assert!(skipped.update.available_tag.is_empty());
+        assert_eq!(skipped.config.auto_update_skipped_tag, "v2.1.0");
+        let persisted = AppConfig::load_from_path(&xml_path).expect("reload xml");
+        assert_eq!(persisted.auto_update_skipped_tag, "v2.1.0");
+
+        // Auto-check (manual=false) stays quiet for skipped tag
+        actor.send(ActorCommand::CheckForUpdates { manual: false });
+        let quiet = wait_snapshot_until(&rx, Duration::from_secs(5), |s| {
+            !s.update.checking && s.update.status_text.contains("Skipped update v2.1.0")
+        });
+        assert!(quiet.update.available_tag.is_empty());
+        assert_eq!(quiet.notification_seq, notif_before_skip);
+
+        // 3. Manual check surfaces v2.1.0 again, then DownloadAndInstallUpdate verifies CNG SHA-256 & swaps
+        actor.send(ActorCommand::CheckForUpdates { manual: true });
+        let _ = wait_snapshot_until(&rx, Duration::from_secs(5), |s| {
+            !s.update.checking && s.update.available_tag == "v2.1.0"
+        });
+
+        actor.send(ActorCommand::DownloadAndInstallUpdate);
+        let staged =
+            wait_snapshot_until(&rx, Duration::from_secs(5), |s| s.update.ready_to_restart);
+        assert!(!staged.update.downloading);
+        assert_eq!(staged.update.download_percent, 100);
+        assert_eq!(
+            staged.update.relaunch_exe.as_deref(),
+            Some(fake_exe.as_path())
+        );
+        assert!(staged.update.error.is_none());
+
+        // Verified binary atomically replaced fake_exe, backup created, and OmenMon.xml untouched
+        assert_eq!(std::fs::read(&fake_exe).unwrap(), expected_pe);
+        assert_eq!(
+            std::fs::read(dir.path().join("omenmon-gui.exe.old")).unwrap(),
+            b"MZ-OLD-VERSION"
+        );
+        assert!(xml_path.exists());
+        actor.shutdown();
+    }
+
+    #[test]
+    fn test_updater_auto_check_honors_startup_delay_and_fires_once() {
+        let (transport, _) = build_mock_release_transport();
+        let ec = MockEc::new([0u8; 256]);
+        let bios = MockBios::new("8A4C");
+        let clock = FakeClock::new();
+        let mut deps = make_test_deps("8A4C", ec, bios, None);
+        deps.clock = clock.clone();
+        deps.config.auto_update_enabled = true;
+        deps.config.auto_update_interval_hours = 0; // Every startup
+        deps.update_transport = Some(transport.clone());
+        deps.startup_auto_check_delay = Duration::from_secs(5);
+
+        let (tx, rx) = mpsc::channel();
+        let actor = HardwareActor::spawn_with_deps(deps, move |s| {
+            let _ = tx.send(s);
+        });
+        let _ = wait_snapshot(&rx);
+        assert_eq!(
+            transport.call_count(),
+            0,
+            "Auto-check must wait for startup_auto_check_delay"
+        );
+
+        clock.advance(Duration::from_secs(5));
+        actor.send(ActorCommand::ForcePoll);
+        let found = wait_snapshot_until(&rx, Duration::from_secs(5), |s| {
+            !s.update.checking && s.update.available_tag == "v2.1.0"
+        });
+        assert_eq!(found.update.available_tag, "v2.1.0");
+        assert_eq!(transport.call_count(), 1);
+
+        // Subsequent polls must NOT loop auto-checking on interval_hours == 0
+        actor.send(ActorCommand::ForcePoll);
+        let _ = wait_snapshot(&rx);
+        assert_eq!(transport.call_count(), 1);
         actor.shutdown();
     }
 }

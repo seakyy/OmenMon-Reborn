@@ -9,6 +9,12 @@ pub mod os;
 
 pub use config::{atomic_write_file, split_windows_args};
 pub use diag::write_crash_log;
+pub use os::sha256::{constant_time_eq_hex, sha256_bytes, sha256_hex};
+pub use os::updater::{
+    NetworkPolicy, SemVer, StagedUpdateResult, UpdateCheckOutcome, UpdateError, UpdateProgress,
+    UpdateReleaseInfo, UpdateStage, UpdateTransport, UpdaterService, WinHttpUpdateTransport,
+    cleanup_old_update_artifacts, current_unix_timestamp, should_auto_check, validate_update_url,
+};
 
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")

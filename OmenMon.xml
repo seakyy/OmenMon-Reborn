@@ -1626,6 +1626,11 @@
         <UpdateMonitorInterval>3</UpdateMonitorInterval>
         <UpdateMonitorIntervalMs>250</UpdateMonitorIntervalMs>
         <UpdateProgramInterval>15</UpdateProgramInterval>
+        <!-- Updates & Internet Access (opt-in GitHub Releases updater; Offline Mode hard-blocks all network calls) -->
+        <NetworkOfflineMode>false</NetworkOfflineMode>
+        <AutoUpdateEnabled>false</AutoUpdateEnabled>
+        <AutoUpdateIntervalHours>24</AutoUpdateIntervalHours>
+        <AutoUpdateIncludePrerelease>false</AutoUpdateIncludePrerelease>
         <!-- Advanced UI Mode (reveals raw EC Inspector and expert controls) -->
         <AdvancedMode>false</AdvancedMode>
     </Config>

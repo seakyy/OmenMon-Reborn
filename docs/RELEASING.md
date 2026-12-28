@@ -19,11 +19,11 @@ The first time you run through this flow on a new branch, test on a pre-release 
 cargo fmt --all -- --check
 cargo build --locked -p omenmon-cli
 
-# 3. Run zero-warning Clippy gate & full workspace test suite (555 passed, 0 failed)
+# 3. Run zero-warning Clippy gate & full workspace test suite (578 passed, 0 failed)
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked --no-fail-fast
 
-# 4. Optional: export & visually inspect all 21 software-rendered GUI screenshots
+# 4. Optional: export & visually inspect all 25 software-rendered GUI screenshots
 $env:OMENMON_SNAPSHOT_DIR = "$env:TEMP\omenmon-snapshots"
 cargo test --locked -p omenmon-gui --lib test_software_renderer_all_7_tabs_and_min_width_render_cleanly -- --nocapture
 
@@ -138,7 +138,7 @@ cargo build --locked -p omenmon-cli
 # 3. Zero-warning Clippy lint across all workspace targets
 cargo clippy --workspace --all-targets --locked -- -D warnings
 
-# 4. Full automated workspace suite (555 passed, 0 failed, 3 live-hardware ignored)
+# 4. Full automated workspace suite (578 passed, 0 failed, 3 live-hardware ignored)
 cargo test --workspace --locked --no-fail-fast
 
 # 5. Release binaries (thin LTO, opt-level="z", codegen-units=1, strip="symbols", overflow-checks=true)
@@ -148,18 +148,18 @@ cargo build --release --locked --workspace
 Check five things before tagging:
 
 1. **`rustfmt` and Clippy both exit `0` with 0 diffs/warnings.** Never ship unformatted code or warnings.
-2. **All runnable tests pass (`0` failures).** Current v2.0.0 baseline: **555 passed, 0 failed, 3 ignored** (`omenmon-core` 207, `omenmon-cli` 80, `omenmon-gui` 58 [`lib` 49 + `bin` 9], `omenmon-e2e` 210).
+2. **All runnable tests pass (`0` failures).** Current v2.0.0 baseline: **578 passed, 0 failed, 3 ignored** (`omenmon-core` 221, `omenmon-cli` 80, `omenmon-gui` 65 [`lib` 55 + `bin` 10], `omenmon-e2e` 212 [`tier5_adversarial` 30]).
    - If you edited `docs/MANUAL.md`, make sure `cargo build --locked -p omenmon-cli` ran **after** your edit so `t5_027_cli_subprocess_man_manual_suite` tests the newly embedded manual.
 3. **Optional live-hardware tests** (on an elevated HP Omen/Victus laptop):
    ```powershell
    cargo test -p omenmon-core -- --ignored --nocapture
    ```
-4. **Optional 21-screenshot visual verification (`OMENMON_SNAPSHOT_DIR`)** (also automated in CI and uploaded as `OmenMon-UI-Screenshots`):
+4. **Optional 25-screenshot visual verification (`OMENMON_SNAPSHOT_DIR`)** (also automated in CI and uploaded as `OmenMon-UI-Screenshots`):
    ```powershell
    $env:OMENMON_SNAPSHOT_DIR = "$env:TEMP\omenmon-snapshots"
    cargo test --locked -p omenmon-gui --lib test_software_renderer_all_7_tabs_and_min_width_render_cleanly -- --nocapture
    ```
-   Exports `tab0_dashboard.png`..`tab6_help.png` (`1100×720`), `narrow_tab0.png`..`narrow_tab6.png` (`880×600`), and `dialog0.png`..`dialog6.png` (`1100×720`) via headless `MinimalSoftwareWindow`.
+   Exports `tab0_dashboard.png`..`tab6_help.png`, `tab5_settings_updates.png`, `tab5_settings_offline.png` (`1100×720`), `narrow_tab0.png`..`narrow_tab6.png`, `narrow_tab5_updates.png` (`880×600`), and `dialog0.png`..`dialog7.png` (`1100×720`) via headless `MinimalSoftwareWindow`.
 5. **Release outputs & embedded `#1` PE manifests look sane**:
    - `target\release\omenmon.exe` (~2.34 MiB / `2,454,528` bytes)
    - `target\release\omenmon-gui.exe` (~18.11 MiB / `18,986,496` bytes)
@@ -181,13 +181,13 @@ Check five things before tagging:
   1. `dtolnay/rust-toolchain@stable` (`components: rustfmt`) -> `cargo fmt --all -- --check`.
   2. Python asset & version integrity gate: verifies `Resources/LpcACPIEC.bin`, `Resources/IoMon.ttf`, `Resources/Logo128.png`, `OmenMon.xml` (well-formed `<OmenMon>` XML), and asserts `Cargo.toml` `[workspace.package] version` (`X.Y.Z`) matches `OmenMon.manifest` `version="X.Y.Z.0"` (plus `requireAdministrator`, `PerMonitorV2`, `UTF-8`).
 - **Job 2 — `security-audit` (`ubuntu-latest`, push & PRs, 10m timeout):**
-  - Installs `cargo-audit` via `taiki-e/install-action@v2` and audits `Cargo.lock` against the RustSec Advisory Database (`--target-os windows --target-arch x86_64`, automatically honoring documented exceptions in `.cargo/audit.toml`) on both pushes and pull requests (no GitHub Dependency Graph required), writing a Markdown summary to `$GITHUB_STEP_SUMMARY` and failing on security vulnerabilities.
+  - Installs `cargo-audit` via `taiki-e/install-action@v2` and audits `Cargo.lock` against the RustSec Advisory Database (`--target-os windows --target-arch x86_64`), honoring `.cargo/audit.toml` (which ignores only Linux-only `RUSTSEC-2026-0724` in `zbus`, pulled in exclusively on Linux targets by `i-slint-backend-winit`) on both pushes and pull requests (no GitHub Dependency Graph required), writing a Markdown summary to `$GITHUB_STEP_SUMMARY` and failing on security vulnerabilities.
 - **Job 3 — `build-and-test` (`windows-2022`, `pwsh`, 35m timeout):**
-  - Uses `dtolnay/rust-toolchain@stable` (`components: clippy`) and `Swatinem/rust-cache@v2` (`shared-key: omenmon-win-x64`).
+  - Configures LF checkout (`git config --global core.autocrlf false`, matching `.gitattributes`), and uses `dtolnay/rust-toolchain@stable` (`components: clippy`) and `Swatinem/rust-cache@v2` (`shared-key: omenmon-win-x64`).
   1. `cargo build --locked -p omenmon-cli`
   2. `cargo clippy --workspace --all-targets --locked -- -D warnings`
   3. `cargo test --workspace --locked --no-fail-fast`
-  4. **Headless Aurora UI Visual Snapshot Check:** runs `test_software_renderer_all_7_tabs_and_min_width_render_cleanly` with `OMENMON_SNAPSHOT_DIR` pointed at `<workspace>/ci-screenshots`, asserts `>= 21` PNGs were rendered, and uploads `OmenMon-UI-Screenshots` (`retention-days: 14`).
+  4. **Headless Aurora UI Visual Snapshot Check:** runs `test_software_renderer_all_7_tabs_and_min_width_render_cleanly` with `OMENMON_SNAPSHOT_DIR` pointed at `<workspace>/ci-screenshots`, asserts `>= 21` PNGs were rendered (exporting all **25** PNGs including `tab5_settings_updates.png`, `tab5_settings_offline.png`, `narrow_tab5_updates.png`, and `dialog7.png`), and uploads `OmenMon-UI-Screenshots` (`retention-days: 14`).
   5. `cargo build --release --locked --workspace`
   6. **Release Output, PE Manifest & Checksum Gate:** verifies `omenmon.exe`, `omenmon-gui.exe`, and `OmenMon.xml`; extracts embedded `#1` manifests from both EXEs using Windows Kits `mt.exe` and asserts `requireAdministrator`, `PerMonitorV2`, `UTF-8`, and matching workspace version; generates `SHA256SUMS.txt` in **UTF-8 without BOM + LF** (`utf8NoBOM`); and writes a Markdown summary table (sizes, SHA-256, manifest gate, screenshot count) to `$GITHUB_STEP_SUMMARY`.
   7. Uploads `OmenMon-CI-Binaries` (`omenmon.exe`, `omenmon-gui.exe`, `OmenMon.xml`, `SHA256SUMS.txt`, `retention-days: 14`).
@@ -210,7 +210,7 @@ Check five things before tagging:
   2. **Checksums & Zero-BOM Gate:** asserts `dist/SHA256SUMS.txt` has no UTF-8 BOM and no CRLF line endings, then runs `sha256sum -c --strict SHA256SUMS.txt` inside `dist/`.
   3. Extracts the matching version section from `CHANGELOG.md` and appends a formatted SHA-256 checksum, verification, SLSA attestation, and Authenticode status block.
   4. **SLSA Build Provenance Attestation:** runs `actions/attest-build-provenance@v4` across `dist/OmenMon-*.zip`, `dist/omenmon.exe`, and `dist/omenmon-gui.exe`.
-  5. Publishes or updates (`--clobber`) the GitHub Release via `gh release create` / `gh release edit` honoring `--draft` and `--prerelease`, attaching `OmenMon-<tag>-Release.zip`, `omenmon.exe`, `omenmon-gui.exe`, and `SHA256SUMS.txt`, and writes a release summary table to `$GITHUB_STEP_SUMMARY`.
+  5. Publishes or updates (`--clobber`) the GitHub Release via `gh release create` / `gh release edit` honoring `--draft` and `--prerelease`, attaching `OmenMon-<tag>-Release.zip`, `omenmon.exe`, `omenmon-gui.exe`, and `SHA256SUMS.txt` (both standalone EXEs and `SHA256SUMS.txt` are required by OmenMon's opt-in CNG SHA-256 self-updater), and writes a release summary table to `$GITHUB_STEP_SUMMARY`.
 
 ### `.github/dependabot.yml` (Automated Dependency Updates)
 - Schedules weekly Monday (06:00 UTC) update checks for both `cargo` (`/`, commit prefix `chore(deps)`) and `github-actions` (`/`, commit prefix `chore(ci)`), capped at `open-pull-requests-limit: 5` per ecosystem.
@@ -317,8 +317,8 @@ Key sections to inspect:
 [ ] `cargo fmt --all -- --check` — 0 formatting diffs
 [ ] `cargo build --locked -p omenmon-cli` succeeded
 [ ] `cargo clippy --workspace --all-targets --locked -- -D warnings` — 0 warnings
-[ ] `cargo test --workspace --locked --no-fail-fast` — 555 passed, 0 failed
-[ ] Optional: 21 PNG screenshots audited via OMENMON_SNAPSHOT_DIR (also uploaded by CI)
+[ ] `cargo test --workspace --locked --no-fail-fast` — 578 passed, 0 failed
+[ ] Optional: 25 PNG screenshots audited via OMENMON_SNAPSHOT_DIR (also uploaded by CI)
 [ ] `cargo build --release --locked --workspace` — omenmon.exe & omenmon-gui.exe + embedded manifests verified
 [ ] Branch commit pushed
 [ ] Tag pushed: `git tag vX.Y.Z; git push origin vX.Y.Z`

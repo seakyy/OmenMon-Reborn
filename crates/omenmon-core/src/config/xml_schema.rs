@@ -52,6 +52,17 @@ pub fn parse_u32_conv(s: &str) -> Option<u32> {
     }
 }
 
+pub fn parse_u64_conv(s: &str) -> Option<u64> {
+    let t = s.trim();
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()
+    } else if let Some(bin) = t.strip_prefix("0b").or_else(|| t.strip_prefix("0B")) {
+        u64::from_str_radix(bin, 2).ok()
+    } else {
+        t.parse::<u64>().ok()
+    }
+}
+
 pub fn default_ec_sensor_reg(name: &str) -> Option<u8> {
     match name.trim().to_ascii_uppercase().as_str() {
         "CPUT" => Some(0x57),
@@ -970,6 +981,34 @@ fn apply_config_scalar(cfg: &mut AppConfig, tag: &str, val: &str) {
                 cfg.advanced_mode = b;
             }
         }
+        "NetworkOfflineMode" => {
+            if let Some(b) = parse_bool_conv(val) {
+                cfg.network_offline_mode = b;
+            }
+        }
+        "AutoUpdateEnabled" => {
+            if let Some(b) = parse_bool_conv(val) {
+                cfg.auto_update_enabled = b;
+            }
+        }
+        "AutoUpdateIntervalHours" => {
+            if let Some(v) = parse_u32_conv(val) {
+                cfg.auto_update_interval_hours = v;
+            }
+        }
+        "AutoUpdateIncludePrerelease" => {
+            if let Some(b) = parse_bool_conv(val) {
+                cfg.auto_update_include_prerelease = b;
+            }
+        }
+        "AutoUpdateLastCheckUnix" => {
+            if let Some(v) = parse_u64_conv(val) {
+                cfg.auto_update_last_check_unix = v;
+            }
+        }
+        "AutoUpdateSkippedTag" => {
+            cfg.auto_update_skipped_tag = val.trim().to_string();
+        }
         _ => {}
     }
 }
@@ -1623,6 +1662,28 @@ pub fn serialize_omenmon_xml(cfg: &AppConfig) -> Result<String> {
         &cfg.update_program_interval.to_string(),
     )?;
     write_bool_elem(&mut writer, "AdvancedMode", cfg.advanced_mode)?;
+    write_bool_elem(&mut writer, "NetworkOfflineMode", cfg.network_offline_mode)?;
+    write_bool_elem(&mut writer, "AutoUpdateEnabled", cfg.auto_update_enabled)?;
+    write_text_elem(
+        &mut writer,
+        "AutoUpdateIntervalHours",
+        &cfg.auto_update_interval_hours.to_string(),
+    )?;
+    write_bool_elem(
+        &mut writer,
+        "AutoUpdateIncludePrerelease",
+        cfg.auto_update_include_prerelease,
+    )?;
+    write_text_elem(
+        &mut writer,
+        "AutoUpdateLastCheckUnix",
+        &cfg.auto_update_last_check_unix.to_string(),
+    )?;
+    write_text_elem(
+        &mut writer,
+        "AutoUpdateSkippedTag",
+        &cfg.auto_update_skipped_tag,
+    )?;
 
     writer
         .write_event(Event::End(BytesEnd::new("Config")))

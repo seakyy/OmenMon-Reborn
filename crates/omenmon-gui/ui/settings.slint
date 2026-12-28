@@ -2,6 +2,51 @@ import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Card, ActionChip, AuroraButton, AuroraSwitch, AuroraInput, ModeButton, SensorItem } from "common.slint";
 
+component ClickableUpdatePill inherits Rectangle {
+    in property <string> text;
+    callback clicked();
+
+    height: 24px;
+    background: t.has-hover
+        ? Theme.aurora-1.transparentize(72%)
+        : Theme.aurora-1.transparentize(82%);
+    border-width: 1px;
+    border-color: fs.has-focus ? Theme.fg-0 : Theme.aurora-1;
+    border-radius: Theme.r-pill;
+
+    animate background { duration: 120ms; easing: ease-out; }
+
+    fs := FocusScope {
+        width: 100%;
+        height: 100%;
+        key-pressed(ev) => {
+            if ev.text == " " || ev.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    t := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        Text {
+            text: root.text;
+            color: Theme.aurora-1;
+            font-family: Theme.font-mono;
+            font-size: 10px;
+            font-weight: 700;
+            vertical-alignment: center;
+        }
+    }
+}
+
 export component SettingsView inherits VerticalLayout {
     in property <bool> compact-layout: false;
 
@@ -55,6 +100,19 @@ export component SettingsView inherits VerticalLayout {
     in-out property <bool> task-key-enabled: false;
     in-out property <bool> task-mux-enabled: false;
 
+    // Updates & Internet Access
+    in-out property <bool> network-offline-mode: false;
+    in-out property <bool> auto-update-enabled: false;
+    in-out property <int> auto-update-interval-hours: 24;
+    in-out property <bool> auto-update-include-prerelease: false;
+    in property <bool> update-checking: false;
+    in property <bool> update-downloading: false;
+    in property <int> update-download-percent: 0;
+    in property <string> update-status-text: "Automatic update checks are off.";
+    in property <string> update-error-text: "";
+    in property <bool> update-available: false;
+    in property <string> update-available-tag: "";
+
     // Sensors
     in property <[SensorItem]> sensors;
 
@@ -66,6 +124,10 @@ export component SettingsView inherits VerticalLayout {
     callback set-ui-update-interval-raw(string);
     callback set-task-enabled(string, bool);
     callback advanced-mode-changed(bool);
+    callback set-network-offline-mode(bool);
+    callback set-auto-update-interval(int);
+    callback check-for-updates();
+    callback open-update-dialog();
 
     // Derived active OMEN Key mode: 0=Toggle GUI, 1=RGB Presets, 2=Fan Programs, 3=Custom Command
     property <int> omen-key-mode: root.key-toggle-color-preset ? 1
@@ -227,7 +289,265 @@ export component SettingsView inherits VerticalLayout {
         }
     }
 
-    // Card 2: Cooling Automation & Display Presets
+    // Card 2: Updates & Internet Access
+    Card {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: 8px;
+                VerticalLayout {
+                    spacing: 2px;
+                    horizontal-stretch: 1;
+                    Text {
+                        text: "Updates & Internet Access";
+                        color: Theme.fg-0;
+                        font-size: 14px;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: "Opt-in GitHub Releases updater with SHA-256 verification and a full offline kill-switch.";
+                        color: Theme.fg-2;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    if root.network-offline-mode : Rectangle {
+                        height: 24px;
+                        background: #3b1219;
+                        border-width: 1px;
+                        border-color: Theme.danger-btn;
+                        border-radius: Theme.r-pill;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            Text {
+                                text: "OFFLINE";
+                                color: Theme.danger-text;
+                                font-family: Theme.font-mono;
+                                font-size: 10px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                    if !root.network-offline-mode && root.update-available : ClickableUpdatePill {
+                        text: "UPDATE: " + root.update-available-tag;
+                        clicked => { root.open-update-dialog(); }
+                    }
+                    if !root.network-offline-mode && !root.update-available : Rectangle {
+                        height: 24px;
+                        background: Theme.bg-2;
+                        border-width: 1px;
+                        border-color: root.update-checking ? Theme.aurora-2 : Theme.hairline-strong;
+                        border-radius: Theme.r-pill;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            Text {
+                                text: root.update-checking ? "CHECKING..." : "ONLINE · v2.0.0";
+                                color: root.update-checking ? Theme.aurora-2 : Theme.fg-2;
+                                font-family: Theme.font-mono;
+                                font-size: 10px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Master Privacy Kill-Switch
+            AuroraSwitch {
+                text: "Disconnect from Internet (Offline Mode)";
+                subtitle: "Completely blocks all outbound network connections. Disables automatic and manual update checks.";
+                checked <=> root.network-offline-mode;
+                toggled => { root.set-network-offline-mode(root.network-offline-mode); }
+            }
+
+            Rectangle { height: 1px; background: Theme.hairline; }
+
+            // Opt-In Auto-Update Switch
+            AuroraSwitch {
+                text: "Automatic Update Checks";
+                subtitle: "Checks seakyy/OmenMon-Reborn GitHub Releases with zero telemetry (never sends hardware IDs or serials).";
+                enabled: !root.network-offline-mode;
+                checked <=> root.auto-update-enabled;
+                toggled => { root.save-toggle-settings(); }
+            }
+
+            // Check Frequency Row (wide horizontal vs compact stacked)
+            if !root.compact-layout : HorizontalLayout {
+                padding-left: 46px;
+                spacing: 10px;
+                alignment: start;
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    Text {
+                        text: "Check Frequency";
+                        color: (!root.network-offline-mode && root.auto-update-enabled) ? Theme.fg-2 : Theme.fg-3;
+                        font-size: 12px;
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
+                        ActionChip {
+                            text: "Every Startup";
+                            enabled: !root.network-offline-mode && root.auto-update-enabled;
+                            active: root.auto-update-interval-hours == 0;
+                            clicked => {
+                                root.auto-update-interval-hours = 0;
+                                root.set-auto-update-interval(0);
+                            }
+                        }
+                        ActionChip {
+                            text: "Daily (24h)";
+                            enabled: !root.network-offline-mode && root.auto-update-enabled;
+                            active: root.auto-update-interval-hours == 24;
+                            clicked => {
+                                root.auto-update-interval-hours = 24;
+                                root.set-auto-update-interval(24);
+                            }
+                        }
+                        ActionChip {
+                            text: "Weekly (7d)";
+                            enabled: !root.network-offline-mode && root.auto-update-enabled;
+                            active: root.auto-update-interval-hours == 168;
+                            clicked => {
+                                root.auto-update-interval-hours = 168;
+                                root.set-auto-update-interval(168);
+                            }
+                        }
+                    }
+                }
+            }
+            if root.compact-layout : VerticalLayout {
+                padding-left: 46px;
+                spacing: 6px;
+                Text {
+                    text: "Check Frequency";
+                    color: (!root.network-offline-mode && root.auto-update-enabled) ? Theme.fg-2 : Theme.fg-3;
+                    font-size: 11px;
+                    font-weight: 500;
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+                    ActionChip {
+                        text: "Every Startup";
+                        enabled: !root.network-offline-mode && root.auto-update-enabled;
+                        active: root.auto-update-interval-hours == 0;
+                        clicked => {
+                            root.auto-update-interval-hours = 0;
+                            root.set-auto-update-interval(0);
+                        }
+                    }
+                    ActionChip {
+                        text: "Daily (24h)";
+                        enabled: !root.network-offline-mode && root.auto-update-enabled;
+                        active: root.auto-update-interval-hours == 24;
+                        clicked => {
+                            root.auto-update-interval-hours = 24;
+                            root.set-auto-update-interval(24);
+                        }
+                    }
+                    ActionChip {
+                        text: "Weekly (7d)";
+                        enabled: !root.network-offline-mode && root.auto-update-enabled;
+                        active: root.auto-update-interval-hours == 168;
+                        clicked => {
+                            root.auto-update-interval-hours = 168;
+                            root.set-auto-update-interval(168);
+                        }
+                    }
+                }
+            }
+
+            // Pre-Release Switch
+            AuroraSwitch {
+                text: "Include Pre-Releases (RC / Beta)";
+                subtitle: "Also detect release candidates (e.g. v2.0.0-rc1) before final stable releases.";
+                enabled: !root.network-offline-mode;
+                checked <=> root.auto-update-include-prerelease;
+                toggled => { root.save-toggle-settings(); }
+            }
+
+            Rectangle { height: 1px; background: Theme.hairline; }
+
+            // Action & Status Row
+            VerticalLayout {
+                spacing: 8px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    AuroraButton {
+                        text: root.update-checking ? "Checking..." : "Check for Updates Now";
+                        enabled: !root.network-offline-mode && !root.update-checking && !root.update-downloading;
+                        clicked => { root.check-for-updates(); }
+                    }
+                    if root.update-available && !root.network-offline-mode : AuroraButton {
+                        text: "View & Install " + root.update-available-tag + "...";
+                        primary: true;
+                        clicked => { root.open-update-dialog(); }
+                    }
+                }
+
+                if root.update-downloading && !root.network-offline-mode : HorizontalLayout {
+                    spacing: 10px;
+                    alignment: space-between;
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        Rectangle {
+                            height: 6px;
+                            background: Theme.bg-3;
+                            border-radius: 3px;
+                            clip: true;
+                            Rectangle {
+                                x: 0px;
+                                y: 0px;
+                                width: parent.width * (Math.min(100, Math.max(0, root.update-download-percent)) / 100);
+                                height: parent.height;
+                                background: Theme.aurora-grad;
+                                border-radius: 3px;
+                                animate width { duration: 150ms; easing: ease-out; }
+                            }
+                        }
+                    }
+                    Text {
+                        text: root.update-download-percent + "%";
+                        color: Theme.aurora-1;
+                        font-family: Theme.font-mono;
+                        font-size: 11px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Text {
+                    text: root.network-offline-mode
+                        ? "Offline Mode active — all outbound internet access is blocked."
+                        : (root.update-error-text != "" ? root.update-error-text : root.update-status-text);
+                    color: root.network-offline-mode
+                        ? Theme.warn-soft
+                        : (root.update-error-text != "" ? Theme.danger-text : Theme.fg-2);
+                    font-size: 11px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+
+    // Card 3: Cooling Automation & Display Presets
     Card {
         VerticalLayout {
             padding: 16px;
@@ -366,7 +686,7 @@ export component SettingsView inherits VerticalLayout {
         }
     }
 
-    // Card 3: Hardware Safety Guards
+    // Card 4: Hardware Safety Guards
     Card {
         VerticalLayout {
             padding: 16px;
@@ -473,7 +793,7 @@ export component SettingsView inherits VerticalLayout {
         }
     }
 
-    // Card 4: OMEN Key Behavior (Exclusive 4-Way Picker)
+    // Card 5: OMEN Key Behavior (Exclusive 4-Way Picker)
     Card {
         VerticalLayout {
             padding: 16px;
@@ -602,7 +922,7 @@ export component SettingsView inherits VerticalLayout {
         }
     }
 
-    // Card 5: Advanced Mode, Developer Tools & Reset to Safe Defaults
+    // Card 6: Advanced Mode, Developer Tools & Reset to Safe Defaults
     Card {
         VerticalLayout {
             padding: 16px;

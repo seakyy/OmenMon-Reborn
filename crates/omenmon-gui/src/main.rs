@@ -7,6 +7,7 @@ use omenmon_core::hw::ec_trace::EcTraceOp;
 use omenmon_core::hw::traits::TaskKind;
 use omenmon_core::os::display::is_process_elevated;
 use omenmon_core::os::single_instance::SingleInstanceLock;
+use omenmon_core::os::updater::cleanup_old_update_artifacts;
 use omenmon_core::write_crash_log;
 use omenmon_gui::actor::{ActorCommand, HardwareActor, copy_text_to_clipboard};
 use omenmon_gui::help_model;
@@ -22,8 +23,8 @@ use omenmon_gui::tray_icon_gen::celsius_to_fahrenheit;
 use omenmon_gui::win32_ui::{RotatingLogWriter, default_gui_log_path};
 use omenmon_gui::win32_ui::{
     TrayBalloonNotifier, apply_dark_titlebar, find_current_thread_main_hwnd, get_window_rect,
-    is_valid_hwnd, is_window_minimized, pick_open_file, pick_save_file, restore_window_rect,
-    trim_working_set,
+    is_valid_hwnd, is_window_minimized, open_https_url_in_browser, pick_open_file, pick_save_file,
+    restore_window_rect, trim_working_set,
 };
 use slint::{CloseRequestResponse, Color, ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
@@ -67,6 +68,8 @@ thread_local! {
     static UNKNOWN_MODEL_PROMPTED: RefCell<bool> = const { RefCell::new(false) };
     static LAST_NOTIFICATION_SEQ: RefCell<u64> = const { RefCell::new(0) };
     static LAST_UI_ACTION_SEQ: RefCell<u64> = const { RefCell::new(0) };
+    static LAST_UPDATE_SEQ: RefCell<u64> = const { RefCell::new(0) };
+    static PENDING_UPDATE_RELAUNCH: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     static LAST_HEX_SYNCED: RefCell<String> = const { RefCell::new(String::new()) };
     static TOAST_GEN: RefCell<u64> = const { RefCell::new(0) };
     static PENDING_MANUAL_FAN: RefCell<Option<((u8, u8), Instant)>> = const { RefCell::new(None) };
@@ -136,6 +139,41 @@ fn init_logging() {
         let _ = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::INFO)
             .try_init();
+    }
+}
+
+fn has_old_update_artifacts(exe_dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(exe_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        if let Some(name) = entry.file_name().to_str() {
+            let lower = name.to_ascii_lowercase();
+            if lower.ends_with(".exe.old")
+                || (lower.starts_with(".omenmon-") && lower.contains(".update."))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn spawn_startup_update_cleanup() {
+    if let Ok(exe_path) = std::env::current_exe()
+        && let Some(exe_dir) = exe_path.parent().map(PathBuf::from)
+    {
+        let _ = std::thread::Builder::new()
+            .name("omenmon-update-cleanup".into())
+            .spawn(move || {
+                for attempt in 0..5 {
+                    cleanup_old_update_artifacts(&exe_dir);
+                    if !has_old_update_artifacts(&exe_dir) || attempt == 4 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            });
     }
 }
 
@@ -1126,6 +1164,30 @@ fn prepopulate_window_from_config(
     w.set_key_custom_action_exec_cmd(cfg.key_custom_action.exec_cmd.clone().into());
     w.set_key_custom_action_exec_args(cfg.key_custom_action.exec_args.clone().into());
     w.set_key_custom_action_minimized(cfg.key_custom_action.minimized);
+    w.set_network_offline_mode(cfg.network_offline_mode);
+    w.set_auto_update_enabled(cfg.auto_update_enabled);
+    w.set_auto_update_interval_hours(cfg.auto_update_interval_hours as i32);
+    w.set_auto_update_include_prerelease(cfg.auto_update_include_prerelease);
+    w.set_update_checking(false);
+    w.set_update_downloading(false);
+    w.set_update_download_percent(0);
+    w.set_update_status_text(
+        if cfg.network_offline_mode {
+            "Offline Mode active — all outbound internet access is blocked."
+        } else if cfg.auto_update_enabled {
+            "Automatic update checks are enabled."
+        } else {
+            "Automatic update checks are off."
+        }
+        .into(),
+    );
+    w.set_update_error_text("".into());
+    w.set_update_available(false);
+    w.set_update_available_tag("".into());
+    w.set_update_available_version("".into());
+    w.set_update_available_prerelease(false);
+    w.set_update_release_notes("".into());
+    w.set_update_release_url("".into());
 
     if let Some(default_spec) = cfg.color_presets.get("DefaultApp")
         && let Some(zones) = parse_color_preset(default_spec)
@@ -1665,6 +1727,10 @@ fn apply_snapshot_to_ui(
         w.set_preset_refresh_low_str(format!("{}", snap.config.preset_refresh_rate_low).into());
         w.set_key_custom_action_exec_cmd(snap.config.key_custom_action.exec_cmd.clone().into());
         w.set_key_custom_action_exec_args(snap.config.key_custom_action.exec_args.clone().into());
+        w.set_network_offline_mode(snap.config.network_offline_mode);
+        w.set_auto_update_enabled(snap.config.auto_update_enabled);
+        w.set_auto_update_interval_hours(snap.config.auto_update_interval_hours as i32);
+        w.set_auto_update_include_prerelease(snap.config.auto_update_include_prerelease);
     } else if unit_changed {
         let panic_temp_display = if use_f {
             celsius_to_fahrenheit(snap.config.thermal_panic_temperature)
@@ -1706,6 +1772,54 @@ fn apply_snapshot_to_ui(
         w.set_icon_dyn_bg(snap.config.gui_dynamic_icon_has_background);
         w.set_auto_config(snap.config.auto_config);
         w.set_close_window_exit(snap.config.gui_close_window_exit);
+        w.set_network_offline_mode(snap.config.network_offline_mode);
+        w.set_auto_update_enabled(snap.config.auto_update_enabled);
+        w.set_auto_update_interval_hours(snap.config.auto_update_interval_hours as i32);
+        w.set_auto_update_include_prerelease(snap.config.auto_update_include_prerelease);
+        if snap.config.network_offline_mode && w.get_active_dialog() == 8 {
+            w.set_active_dialog(0);
+        }
+    }
+    let update_changed = LAST_UPDATE_SEQ.with(|seq| {
+        let mut prev_seq = seq.borrow_mut();
+        if snap.update_seq != *prev_seq {
+            *prev_seq = snap.update_seq;
+            true
+        } else {
+            false
+        }
+    }) || prev.is_none_or(|p| p.update != snap.update);
+    if update_changed {
+        let avail = !snap.update.available_tag.is_empty() && !snap.config.network_offline_mode;
+        w.set_update_checking(snap.update.checking);
+        w.set_update_downloading(snap.update.downloading);
+        w.set_update_download_percent(i32::from(snap.update.download_percent));
+        if !snap.update.status_text.is_empty() {
+            w.set_update_status_text(snap.update.status_text.clone().into());
+        }
+        w.set_update_error_text(snap.update.error.clone().unwrap_or_default().into());
+        w.set_update_available(avail);
+        w.set_update_available_tag(snap.update.available_tag.clone().into());
+        w.set_update_available_version(snap.update.available_version.clone().into());
+        w.set_update_available_prerelease(snap.update.available_prerelease);
+        w.set_update_release_notes(snap.update.release_notes.clone().into());
+        w.set_update_release_url(snap.update.release_html_url.clone().into());
+    }
+    if snap.update.ready_to_restart
+        && let Some(ref relaunch_exe) = snap.update.relaunch_exe
+    {
+        let should_quit = PENDING_UPDATE_RELAUNCH.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(relaunch_exe.clone());
+                true
+            } else {
+                false
+            }
+        });
+        if should_quit {
+            request_clean_quit();
+        }
     }
     if w.get_task_gui_enabled() != snap.tasks.gui_enabled {
         w.set_task_gui_enabled(snap.tasks.gui_enabled);
@@ -1826,6 +1940,10 @@ fn collect_toggle_settings_from_ui(w: &MainWindow, base: &AppConfig) -> Settings
     patch.gui_close_window_exit = w.get_close_window_exit();
     patch.fan_program_shared_temperature = w.get_fan_shared_temp();
     patch.advanced_mode = w.get_advanced_mode();
+    patch.network_offline_mode = w.get_network_offline_mode();
+    patch.auto_update_enabled = w.get_auto_update_enabled();
+    patch.auto_update_interval_hours = w.get_auto_update_interval_hours().max(0) as u32;
+    patch.auto_update_include_prerelease = w.get_auto_update_include_prerelease();
     patch
 }
 
@@ -2012,6 +2130,7 @@ fn trigger_browse_export_profile(name: &str, tx: &Sender<ActorCommand>) {
 fn main() -> anyhow::Result<()> {
     install_panic_hook();
     init_logging();
+    spawn_startup_update_cleanup();
 
     // Free Slint's WinitSoftwareRenderer DIB framebuffer (~4.7 MB) whenever the main window is
     // hidden to tray so background memory stays ~1-2 MB Private WS.
@@ -2026,7 +2145,7 @@ fn main() -> anyhow::Result<()> {
     let (start_minimized, toggle_flag) = parse_start_flags(&args);
 
     // Single-instance check using omenmon-core RAII Win32 mutex
-    let _instance_lock = match SingleInstanceLock::try_acquire_gui()? {
+    let mut instance_lock = Some(match SingleInstanceLock::try_acquire_gui()? {
         Some(lock) => lock,
         None => {
             let cmd = if toggle_flag {
@@ -2039,7 +2158,7 @@ fn main() -> anyhow::Result<()> {
             let _ = send_ipc_command_with_retry(IPC_PIPE_NAME, cmd, 5);
             return Ok(());
         }
-    };
+    });
 
     // Initialize Slint MainWindow FIRST on main STA thread (before spawning MTA worker)
     let main_window = MainWindow::new()?;
@@ -2220,6 +2339,12 @@ fn main() -> anyhow::Result<()> {
                 TrayAction::ToggleSetting(toggle) => {
                     let _ = slint::invoke_from_event_loop(move || {
                         let cfg = LAST_SNAPSHOT.with(|s| s.borrow().config.clone());
+                        if matches!(toggle, TraySettingToggle::OfflineMode) {
+                            let _ = tx_inner.send(ActorCommand::SetNetworkOfflineMode(
+                                !cfg.network_offline_mode,
+                            ));
+                            return;
+                        }
                         let mut patch = SettingsUpdate::from_config(&cfg);
                         match toggle {
                             TraySettingToggle::DynamicIcon => {
@@ -2248,6 +2373,7 @@ fn main() -> anyhow::Result<()> {
                             TraySettingToggle::AcFlickerGuard => {
                                 patch.ac_flicker_guard = !patch.ac_flicker_guard;
                             }
+                            TraySettingToggle::OfflineMode => unreachable!(),
                         }
                         let _ = tx_inner.send(ActorCommand::UpdateSettings(patch));
                     });
@@ -2305,6 +2431,25 @@ fn main() -> anyhow::Result<()> {
                             w.set_active_dialog(0);
                             w.set_active_tab(6);
                             show_main_window(&w, &tx_inner);
+                        }
+                    });
+                }
+                TrayAction::CheckForUpdates => {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        let (offline, has_avail) = LAST_SNAPSHOT.with(|s| {
+                            let snap = s.borrow();
+                            (
+                                snap.config.network_offline_mode,
+                                !snap.update.available_tag.is_empty(),
+                            )
+                        });
+                        if !offline && has_avail {
+                            if let Some(w) = weak_inner.upgrade() {
+                                w.set_active_dialog(8);
+                                show_main_window(&w, &tx_inner);
+                            }
+                        } else {
+                            let _ = tx_inner.send(ActorCommand::CheckForUpdates { manual: true });
                         }
                     });
                 }
@@ -3112,6 +3257,69 @@ fn main() -> anyhow::Result<()> {
         });
     }
 
+    // Opt-in Auto-Updater & Offline Mode callbacks
+    {
+        let tx = actor_tx.clone();
+        main_window.on_set_network_offline_mode(move |offline| {
+            let _ = tx.send(ActorCommand::SetNetworkOfflineMode(offline));
+        });
+    }
+    {
+        let tx = actor_tx.clone();
+        main_window.on_set_auto_update_interval(move |hours| {
+            let cfg = LAST_SNAPSHOT.with(|s| s.borrow().config.clone());
+            let mut patch = SettingsUpdate::from_config(&cfg);
+            patch.auto_update_interval_hours = hours.max(0) as u32;
+            let _ = tx.send(ActorCommand::UpdateSettings(patch));
+        });
+    }
+    {
+        let tx = actor_tx.clone();
+        main_window.on_check_for_updates(move || {
+            let _ = tx.send(ActorCommand::CheckForUpdates { manual: true });
+        });
+    }
+    {
+        let tx = actor_tx.clone();
+        main_window.on_download_and_install_update(move || {
+            let _ = tx.send(ActorCommand::DownloadAndInstallUpdate);
+        });
+    }
+    {
+        let tx = actor_tx.clone();
+        main_window.on_cancel_update(move || {
+            let _ = tx.send(ActorCommand::CancelUpdate);
+        });
+    }
+    {
+        let tx = actor_tx.clone();
+        main_window.on_skip_update_version(move |tag| {
+            let _ = tx.send(ActorCommand::SkipUpdateVersion(tag.to_string()));
+        });
+    }
+    {
+        let weak = main_window.as_weak();
+        main_window.on_open_release_notes_url(move |url| {
+            if let Some(w) = weak.upgrade() {
+                let offline = w.get_network_offline_mode()
+                    || LAST_SNAPSHOT.with(|s| s.borrow().config.network_offline_mode);
+                if offline {
+                    show_toast_and_balloon(
+                        &w,
+                        "Offline Mode Active",
+                        "Opening external links is blocked while Offline Mode is enabled.",
+                        true,
+                        0,
+                    );
+                    return;
+                }
+                if let Err(err) = open_https_url_in_browser(url.as_str()) {
+                    show_toast_and_balloon(&w, "Could Not Open Link", &err, true, 0);
+                }
+            }
+        });
+    }
+
     // Help & Manual callbacks (purely in-memory via omenmon_core::manual — zero hardware calls!)
     {
         let weak = main_window.as_weak();
@@ -3339,6 +3547,22 @@ fn main() -> anyhow::Result<()> {
     TRAY_HANDLE.with(|cell| {
         *cell.borrow_mut() = None;
     });
+
+    // Clean self-update restart: release single-instance mutex BEFORE spawning updated binary.
+    if let Some(relaunch_exe) = PENDING_UPDATE_RELAUNCH.with(|cell| cell.borrow_mut().take()) {
+        drop(instance_lock.take());
+        let mut cmd = std::process::Command::new(&relaunch_exe);
+        if start_minimized {
+            cmd.arg("--minimize");
+        }
+        if let Err(e) = cmd.spawn() {
+            tracing::error!(
+                "Failed to relaunch updated executable '{}': {}",
+                relaunch_exe.display(),
+                e
+            );
+        }
+    }
 
     Ok(())
 }
@@ -3798,5 +4022,75 @@ mod tests {
         assert_eq!(w.get_available_refresh_rates().row_count(), 4);
         assert_eq!(w.get_available_refresh_rates().row_data(0), Some(60));
         assert_eq!(w.get_available_refresh_rates().row_data(3), Some(240));
+    }
+
+    #[test]
+    fn test_update_properties_offline_sync_and_relaunch_handoff() {
+        let w = create_test_window();
+        let cs = Rc::new(RefCell::new(CurveEditorState::default()));
+        let (tx, _rx) = mpsc::channel();
+
+        let cfg = AppConfig {
+            network_offline_mode: false,
+            auto_update_enabled: true,
+            auto_update_interval_hours: 168,
+            auto_update_include_prerelease: true,
+            ..AppConfig::code_defaults()
+        };
+        prepopulate_window_from_config(&w, true, &cfg, &cs);
+        assert!(!w.get_network_offline_mode());
+        assert!(w.get_auto_update_enabled());
+        assert_eq!(w.get_auto_update_interval_hours(), 168);
+        assert!(w.get_auto_update_include_prerelease());
+
+        // Toggle collection preserves all 4 updater/offline fields
+        w.set_network_offline_mode(true);
+        w.set_auto_update_interval_hours(0);
+        let patch = collect_toggle_settings_from_ui(&w, &cfg);
+        assert!(patch.network_offline_mode);
+        assert!(patch.auto_update_enabled);
+        assert_eq!(patch.auto_update_interval_hours, 0);
+        assert!(patch.auto_update_include_prerelease);
+
+        // Snapshot update sync populates all 15 properties & stages relaunch_exe on ready_to_restart
+        PENDING_UPDATE_RELAUNCH.with(|c| *c.borrow_mut() = None);
+        LAST_UPDATE_SEQ.with(|c| *c.borrow_mut() = 0);
+        let mut snap = MonitorSnapshot {
+            update_seq: 10,
+            update: omenmon_gui::state::UpdateUiState {
+                available_tag: "v2.1.0".into(),
+                available_version: "v2.1.0".into(),
+                available_prerelease: true,
+                release_notes: "Release notes body".into(),
+                release_html_url: "https://github.com/seakyy/OmenMon-Reborn/releases/tag/v2.1.0"
+                    .into(),
+                status_text: "Update v2.1.0 available!".into(),
+                download_percent: 55,
+                downloading: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        apply_snapshot_to_ui(&w, None, &snap, &cs, &tx);
+
+        assert!(w.get_update_available());
+        assert_eq!(w.get_update_available_tag().as_str(), "v2.1.0");
+        assert_eq!(w.get_update_available_version().as_str(), "v2.1.0");
+        assert!(w.get_update_available_prerelease());
+        assert_eq!(w.get_update_release_notes().as_str(), "Release notes body");
+        assert_eq!(w.get_update_download_percent(), 55);
+        assert!(w.get_update_downloading());
+
+        // Ready-to-restart snapshot populates PENDING_UPDATE_RELAUNCH
+        let prev = snap.clone();
+        snap.update_seq = 11;
+        snap.update.downloading = false;
+        snap.update.download_percent = 100;
+        snap.update.ready_to_restart = true;
+        snap.update.relaunch_exe = Some(PathBuf::from(r"C:\Temp\omenmon-gui.exe"));
+        apply_snapshot_to_ui(&w, Some(&prev), &snap, &cs, &tx);
+
+        let relaunch = PENDING_UPDATE_RELAUNCH.with(|c| c.borrow_mut().take());
+        assert_eq!(relaunch, Some(PathBuf::from(r"C:\Temp\omenmon-gui.exe")));
     }
 }
