@@ -220,6 +220,23 @@ export component MainWindow inherits Window {
     in-out property <bool> task-key-enabled: false;
     in-out property <bool> task-mux-enabled: false;
 
+    // Updates & Internet Access
+    in-out property <bool> network-offline-mode: false;
+    in-out property <bool> auto-update-enabled: false;
+    in-out property <int> auto-update-interval-hours: 24;
+    in-out property <bool> auto-update-include-prerelease: false;
+    in-out property <bool> update-checking: false;
+    in-out property <bool> update-downloading: false;
+    in-out property <int> update-download-percent: 0;
+    in-out property <string> update-status-text: "Automatic update checks are off.";
+    in-out property <string> update-error-text: "";
+    in-out property <bool> update-available: false;
+    in-out property <string> update-available-tag: "";
+    in-out property <string> update-available-version: "";
+    in-out property <bool> update-available-prerelease: false;
+    in-out property <string> update-release-notes: "";
+    in-out property <string> update-release-url: "";
+
     // Help & Manual (backed by omenmon_core::manual)
     in-out property <string> help-search-query: "";
     in-out property <[HelpTopicItem]> help-topics;
@@ -315,6 +332,14 @@ export component MainWindow inherits Window {
     callback toggle-advanced-mode(bool);
     callback set-task-enabled(string, bool);
 
+    callback set-network-offline-mode(bool);
+    callback set-auto-update-interval(int);
+    callback check-for-updates();
+    callback download-and-install-update();
+    callback cancel-update();
+    callback skip-update-version(string);
+    callback open-release-notes-url(string);
+
     callback help-search-changed(string);
     callback help-select-topic(string);
     callback help-copy-full-manual();
@@ -342,7 +367,9 @@ export component MainWindow inherits Window {
         key-pressed(ev) => {
             if ev.text == Key.Escape {
                 if root.active-dialog != 0 {
-                    if !(root.active-dialog == 1 && root.autocal-running) {
+                    if !(root.active-dialog == 1 && root.autocal-running)
+                        && !(root.active-dialog == 8 && root.update-downloading)
+                    {
                         root.active-dialog = 0;
                         idle-focus.focus();
                     }
@@ -562,6 +589,11 @@ export component MainWindow inherits Window {
                             HorizontalLayout {
                                 spacing: 6px;
                                 alignment: end;
+                                if root.update-available && !root.network-offline-mode : ActionChip {
+                                    text: "Update " + root.update-available-tag;
+                                    active: true;
+                                    clicked => { root.active-dialog = 8; }
+                                }
                                 ActionChip {
                                     text: root.use-fahrenheit ? "°F" : "°C";
                                     clicked => { root.toggle-fahrenheit(); }
@@ -880,6 +912,17 @@ export component MainWindow inherits Window {
                             task-gui-enabled <=> root.task-gui-enabled;
                             task-key-enabled <=> root.task-key-enabled;
                             task-mux-enabled <=> root.task-mux-enabled;
+                            network-offline-mode <=> root.network-offline-mode;
+                            auto-update-enabled <=> root.auto-update-enabled;
+                            auto-update-interval-hours <=> root.auto-update-interval-hours;
+                            auto-update-include-prerelease <=> root.auto-update-include-prerelease;
+                            update-checking: root.update-checking;
+                            update-downloading: root.update-downloading;
+                            update-download-percent: root.update-download-percent;
+                            update-status-text: root.update-status-text;
+                            update-error-text: root.update-error-text;
+                            update-available: root.update-available;
+                            update-available-tag: root.update-available-tag;
                             sensors: root.sensors;
                             save-settings() => { root.save-settings(); }
                             save-toggle-settings() => { root.save-toggle-settings(); }
@@ -888,6 +931,10 @@ export component MainWindow inherits Window {
                             set-ui-update-interval(ms) => { root.set-ui-update-interval(ms); }
                             set-ui-update-interval-raw(txt) => { root.set-ui-update-interval-raw(txt); }
                             set-task-enabled(k, e) => { root.set-task-enabled(k, e); }
+                            set-network-offline-mode(v) => { root.set-network-offline-mode(v); }
+                            set-auto-update-interval(h) => { root.set-auto-update-interval(h); }
+                            check-for-updates() => { root.check-for-updates(); }
+                            open-update-dialog() => { root.active-dialog = 8; }
                             advanced-mode-changed(on) => {
                                 root.toggle-advanced-mode(on);
                                 if !on && root.active-tab == 4 {
@@ -984,6 +1031,18 @@ export component MainWindow inherits Window {
             preset-display-name: root.preset-display-name;
             ec-available: root.ec-available;
             bios-available: root.bios-available;
+            network-offline-mode: root.network-offline-mode;
+            update-checking: root.update-checking;
+            update-downloading: root.update-downloading;
+            update-download-percent: root.update-download-percent;
+            update-status-text: root.update-status-text;
+            update-error-text: root.update-error-text;
+            update-available: root.update-available;
+            update-available-tag: root.update-available-tag;
+            update-available-version: root.update-available-version;
+            update-available-prerelease: root.update-available-prerelease;
+            update-release-notes: root.update-release-notes;
+            update-release-url: root.update-release-url;
             start-autocal() => { root.start-autocal(); }
             cancel-autocal() => { root.cancel-autocal(); }
             generate-diag(s) => { root.generate-diag(s); }
@@ -999,6 +1058,11 @@ export component MainWindow inherits Window {
                 root.active-tab = 6;
                 root.active-tab-changed(6);
             }
+            check-for-updates() => { root.check-for-updates(); }
+            download-and-install-update() => { root.download-and-install-update(); }
+            cancel-update() => { root.cancel-update(); }
+            skip-update-version(t) => { root.skip-update-version(t); }
+            open-release-notes-url(u) => { root.open-release-notes-url(u); }
         }
 
         // Compact Auto-Height In-App OSD Toast Banner (bottom-right, rendered ABOVE modals & stacked above warning!)

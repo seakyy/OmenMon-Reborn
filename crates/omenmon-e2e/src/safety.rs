@@ -106,7 +106,9 @@ pub fn assert_zero_bios_calls(calls: &[BiosCallRecord]) -> Result<()> {
 }
 
 /// Scans `Cargo.toml`, `Cargo.lock`, and `crates/omenmon-{core,cli,gui}/src` for outbound
-/// network crates/APIs (zero network telemetry invariant).
+/// network crates/APIs, enforces that WinHTTP usage is strictly confined to
+/// `crates/omenmon-core/src/os/updater.rs`, and verifies the static hard offline kill-switch
+/// (`if policy.offline_mode`) invariant in `updater.rs`.
 pub fn scan_workspace_zero_network_telemetry(repo_root: &Path) -> Result<Vec<String>> {
     let mut hits = Vec::new();
 
@@ -141,27 +143,108 @@ pub fn scan_workspace_zero_network_telemetry(repo_root: &Path) -> Result<Vec<Str
         }
     }
 
-    let forbidden_symbols = [
+    let globally_forbidden_symbols = [
         "std::net::TcpStream",
         "std::net::UdpSocket",
         "std::net::TcpListener",
         "TcpStream::connect",
         "UdpSocket::bind",
-        "WinHttpOpen",
         "InternetOpen",
         "HttpClient",
         "WebClient",
     ];
 
+    // WinHTTP calls are exclusively confined to the audited GitHub Releases updater module.
+    let updater_only_winhttp_symbols = ["WinHttpOpen", "WinHttpConnect", "WinHttpSendRequest"];
+
+    let allowed_winhttp_file = repo_root
+        .join("crates")
+        .join("omenmon-core")
+        .join("src")
+        .join("os")
+        .join("updater.rs");
+    let allowed_winhttp_canon = std::fs::canonicalize(&allowed_winhttp_file)
+        .unwrap_or_else(|_| allowed_winhttp_file.clone());
+
     for crate_dir in ["omenmon-core", "omenmon-cli", "omenmon-gui"] {
         let src_dir = repo_root.join("crates").join(crate_dir).join("src");
-        scan_dir_recursive(&src_dir, &forbidden_symbols, &mut hits)?;
+        scan_dir_recursive(
+            &src_dir,
+            &globally_forbidden_symbols,
+            &updater_only_winhttp_symbols,
+            &allowed_winhttp_file,
+            &allowed_winhttp_canon,
+            &mut hits,
+        )?;
+    }
+
+    // Statically guard the hard offline kill-switch inside crates/omenmon-core/src/os/updater.rs.
+    if !allowed_winhttp_file.is_file() {
+        hits.push(format!(
+            "{}: missing audited updater module",
+            allowed_winhttp_file.display()
+        ));
+    } else {
+        let updater_src = std::fs::read_to_string(&allowed_winhttp_file)
+            .map_err(|e| format!("Reading {}: {}", allowed_winhttp_file.display(), e))?;
+        let mut first_offline_gate_line: Option<usize> = None;
+        let mut first_winhttp_open_call_line: Option<usize> = None;
+        let mut has_offline_error = false;
+
+        for (line_no, line) in updater_src.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            if first_offline_gate_line.is_none() && trimmed.contains("if policy.offline_mode") {
+                first_offline_gate_line = Some(line_no + 1);
+            }
+            if first_winhttp_open_call_line.is_none() && trimmed.contains("WinHttpOpen(") {
+                first_winhttp_open_call_line = Some(line_no + 1);
+            }
+            if trimmed.contains("UpdateError::OfflineModeEnabled") {
+                has_offline_error = true;
+            }
+        }
+
+        match first_offline_gate_line {
+            None => hits.push(format!(
+                "{}: missing required hard offline gate ('if policy.offline_mode')",
+                allowed_winhttp_file.display()
+            )),
+            Some(gate_line) => {
+                if let Some(open_line) = first_winhttp_open_call_line
+                    && gate_line >= open_line
+                {
+                    hits.push(format!(
+                        "{}: hard offline gate ('if policy.offline_mode' at line {}) must precede WinHttpOpen( at line {})",
+                        allowed_winhttp_file.display(),
+                        gate_line,
+                        open_line
+                    ));
+                }
+            }
+        }
+
+        if !has_offline_error {
+            hits.push(format!(
+                "{}: missing UpdateError::OfflineModeEnabled return for offline kill-switch",
+                allowed_winhttp_file.display()
+            ));
+        }
     }
 
     Ok(hits)
 }
 
-fn scan_dir_recursive(dir: &Path, symbols: &[&str], hits: &mut Vec<String>) -> Result<()> {
+fn scan_dir_recursive(
+    dir: &Path,
+    globally_forbidden_symbols: &[&str],
+    updater_only_winhttp_symbols: &[&str],
+    allowed_winhttp_file: &Path,
+    allowed_winhttp_canon: &Path,
+    hits: &mut Vec<String>,
+) -> Result<()> {
     if !dir.is_dir() {
         return Ok(());
     }
@@ -171,8 +254,18 @@ fn scan_dir_recursive(dir: &Path, symbols: &[&str], hits: &mut Vec<String>) -> R
         let entry = entry.map_err(|e| format!("Dir entry error: {}", e))?;
         let path = entry.path();
         if path.is_dir() {
-            scan_dir_recursive(&path, symbols, hits)?;
+            scan_dir_recursive(
+                &path,
+                globally_forbidden_symbols,
+                updater_only_winhttp_symbols,
+                allowed_winhttp_file,
+                allowed_winhttp_canon,
+                hits,
+            )?;
         } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            let is_allowed_winhttp_file = std::fs::canonicalize(&path)
+                .map(|p| p == allowed_winhttp_canon)
+                .unwrap_or_else(|_| path == allowed_winhttp_file);
             let content = std::fs::read_to_string(&path)
                 .map_err(|e| format!("Reading {}: {}", path.display(), e))?;
             for (line_no, line) in content.lines().enumerate() {
@@ -180,9 +273,21 @@ fn scan_dir_recursive(dir: &Path, symbols: &[&str], hits: &mut Vec<String>) -> R
                 if trimmed.starts_with("//") {
                     continue;
                 }
-                for sym in symbols {
+                for sym in globally_forbidden_symbols {
                     if trimmed.contains(sym) {
                         hits.push(format!("{}:{}: {}", path.display(), line_no + 1, sym));
+                    }
+                }
+                if !is_allowed_winhttp_file {
+                    for sym in updater_only_winhttp_symbols {
+                        if trimmed.contains(sym) {
+                            hits.push(format!(
+                                "{}:{}: {} (WinHTTP is strictly confined to crates/omenmon-core/src/os/updater.rs)",
+                                path.display(),
+                                line_no + 1,
+                                sym
+                            ));
+                        }
                     }
                 }
             }

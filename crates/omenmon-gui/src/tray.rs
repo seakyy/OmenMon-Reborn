@@ -35,6 +35,7 @@ pub enum TrayAction {
     CopyDiagnostics,
     OpenContributeHwData,
     OpenHelp,
+    CheckForUpdates,
     OpenAbout,
     Exit,
 }
@@ -49,6 +50,7 @@ pub enum TraySettingToggle {
     ThermalPanic,
     BatteryGlitchGuard,
     AcFlickerGuard,
+    OfflineMode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,14 +108,18 @@ pub struct SystemTray {
     chk_set_thermal_panic: CheckMenuItem,
     chk_set_glitch_guard: CheckMenuItem,
     chk_set_flicker_guard: CheckMenuItem,
+    chk_set_offline_mode: CheckMenuItem,
     chk_task_gui: CheckMenuItem,
     chk_task_key: CheckMenuItem,
     chk_task_mux: CheckMenuItem,
+    item_check_updates: MenuItem,
 
     last_program_names: Vec<String>,
     last_preset_names: Vec<String>,
     last_refresh_presets: (u16, u16),
     last_fan_max_freeze: bool,
+    last_update_menu_text: String,
+    last_update_menu_enabled: bool,
     last_icon_key: Option<IconRenderKey>,
     last_tooltip: String,
 }
@@ -314,6 +320,12 @@ impl SystemTray {
             config.ac_flicker_guard,
             None,
         );
+        let chk_set_offline_mode = CheckMenuItem::new(
+            "Disconnect from Internet (Offline Mode)",
+            true,
+            config.network_offline_mode,
+            None,
+        );
 
         let chk_task_gui = CheckMenuItem::new("Start at Sign-In (Gui)", true, false, None);
         let chk_task_key = CheckMenuItem::new("OMEN Key Listener (Key)", true, false, None);
@@ -352,6 +364,10 @@ impl SystemTray {
             TrayAction::ToggleSetting(TraySettingToggle::AcFlickerGuard),
         );
         map.insert(
+            chk_set_offline_mode.id().clone(),
+            TrayAction::ToggleSetting(TraySettingToggle::OfflineMode),
+        );
+        map.insert(
             chk_task_gui.id().clone(),
             TrayAction::ToggleTask(TaskKind::Gui),
         );
@@ -375,15 +391,24 @@ impl SystemTray {
         settings_submenu.append(&chk_set_glitch_guard)?;
         settings_submenu.append(&chk_set_flicker_guard)?;
         settings_submenu.append(&PredefinedMenuItem::separator())?;
+        settings_submenu.append(&chk_set_offline_mode)?;
+        settings_submenu.append(&PredefinedMenuItem::separator())?;
         settings_submenu.append(&chk_task_gui)?;
         settings_submenu.append(&chk_task_key)?;
         settings_submenu.append(&chk_task_mux)?;
 
-        // --- Diagnostics, Auto-Cal, Help, About, Exit ---
+        // --- Diagnostics, Auto-Cal, Help, Updates, About, Exit ---
         let item_autocal = MenuItem::new("Auto-Calibration Wizard...", true, None);
         let item_copy_diag = MenuItem::new("Copy Diagnostics", true, None);
         let item_contribute = MenuItem::new("Contribute Hardware Data...", true, None);
         let item_help = MenuItem::new("Help & Manual (F1)", true, None);
+        let initial_update_text = if config.network_offline_mode {
+            "Check for Updates (Offline)".to_string()
+        } else {
+            "Check for Updates...".to_string()
+        };
+        let initial_update_enabled = !config.network_offline_mode;
+        let item_check_updates = MenuItem::new(&initial_update_text, initial_update_enabled, None);
         let item_about = MenuItem::new("About OmenMon Reborn", true, None);
         let item_exit = MenuItem::new("Exit", true, None);
 
@@ -394,6 +419,7 @@ impl SystemTray {
             TrayAction::OpenContributeHwData,
         );
         map.insert(item_help.id().clone(), TrayAction::OpenHelp);
+        map.insert(item_check_updates.id().clone(), TrayAction::CheckForUpdates);
         map.insert(item_about.id().clone(), TrayAction::OpenAbout);
         map.insert(item_exit.id().clone(), TrayAction::Exit);
 
@@ -416,6 +442,7 @@ impl SystemTray {
         menu.append(&item_copy_diag)?;
         menu.append(&item_contribute)?;
         menu.append(&item_help)?;
+        menu.append(&item_check_updates)?;
         menu.append(&item_about)?;
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&item_exit)?;
@@ -494,9 +521,11 @@ impl SystemTray {
             chk_set_thermal_panic,
             chk_set_glitch_guard,
             chk_set_flicker_guard,
+            chk_set_offline_mode,
             chk_task_gui,
             chk_task_key,
             chk_task_mux,
+            item_check_updates,
             last_program_names: initial_program_names,
             last_preset_names: initial_preset_names,
             last_refresh_presets: (
@@ -504,6 +533,8 @@ impl SystemTray {
                 config.preset_refresh_rate_low,
             ),
             last_fan_max_freeze: false,
+            last_update_menu_text: initial_update_text,
+            last_update_menu_enabled: initial_update_enabled,
             last_icon_key: None,
             last_tooltip: String::new(),
         })
@@ -659,9 +690,21 @@ impl SystemTray {
             .set_checked(snap.config.battery_glitch_guard);
         self.chk_set_flicker_guard
             .set_checked(snap.config.ac_flicker_guard);
+        self.chk_set_offline_mode
+            .set_checked(snap.config.network_offline_mode);
         self.chk_task_gui.set_checked(snap.tasks.gui_enabled);
         self.chk_task_key.set_checked(snap.tasks.key_enabled);
         self.chk_task_mux.set_checked(snap.tasks.mux_enabled);
+
+        let (upd_text, upd_enabled) = compute_update_menu_state(snap);
+        if upd_text != self.last_update_menu_text {
+            self.item_check_updates.set_text(&upd_text);
+            self.last_update_menu_text = upd_text;
+        }
+        if upd_enabled != self.last_update_menu_enabled {
+            self.item_check_updates.set_enabled(upd_enabled);
+            self.last_update_menu_enabled = upd_enabled;
+        }
 
         // 2. Tooltip sync (UTF-8 safe truncation, cached telemetry only)
         let tooltip = format_tray_tooltip(snap);
@@ -694,6 +737,21 @@ impl SystemTray {
             self.last_icon_key = Some(key);
         }
     }
+}
+
+fn compute_update_menu_state(snap: &MonitorSnapshot) -> (String, bool) {
+    let enabled =
+        !snap.config.network_offline_mode && !snap.update.checking && !snap.update.downloading;
+    let label = if snap.config.network_offline_mode {
+        "Check for Updates (Offline)".to_string()
+    } else if !snap.update.available_tag.is_empty() {
+        format!("Update Available ({})...", snap.update.available_tag)
+    } else if snap.update.checking {
+        "Checking for Updates...".to_string()
+    } else {
+        "Check for Updates...".to_string()
+    };
+    (label, enabled)
 }
 
 /// Computes `(enabled, checked)` flags for the Battery Care tray submenu items.
@@ -966,6 +1024,41 @@ mod tests {
                 check_50: false,
                 check_100: true,
             }
+        );
+    }
+
+    #[test]
+    fn test_update_menu_state_offline_available_checking_and_idle() {
+        let mut snap = MonitorSnapshot::default();
+        assert_eq!(
+            compute_update_menu_state(&snap),
+            ("Check for Updates...".to_string(), true)
+        );
+
+        snap.update.checking = true;
+        assert_eq!(
+            compute_update_menu_state(&snap),
+            ("Checking for Updates...".to_string(), false)
+        );
+
+        snap.update.checking = false;
+        snap.update.available_tag = "v2.1.0".into();
+        assert_eq!(
+            compute_update_menu_state(&snap),
+            ("Update Available (v2.1.0)...".to_string(), true)
+        );
+
+        snap.update.downloading = true;
+        assert_eq!(
+            compute_update_menu_state(&snap),
+            ("Update Available (v2.1.0)...".to_string(), false)
+        );
+
+        snap.update.downloading = false;
+        Arc::make_mut(&mut snap.config).network_offline_mode = true;
+        assert_eq!(
+            compute_update_menu_state(&snap),
+            ("Check for Updates (Offline)".to_string(), false)
         );
     }
 }
