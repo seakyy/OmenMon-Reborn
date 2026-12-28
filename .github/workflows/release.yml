@@ -3,13 +3,14 @@
 # //  \\  Copyright © 2023-2026 Piotr Szczepański & seakyy * License: GPL3
 #     //  https://omenmon.github.io/
 #
-# OmenMon Automated Release Workflow
-# Stage 1: Unit Tests
-# Stage 2: Compile Executable
-# Stage 3: Package ZIP, Publish Release & Auto-Merge to Master
+# OmenMon Automated Release Workflow (Rust v2.0.0+)
+# Stage 1 (windows-2022): Tag/SemVer/Manifest Gate, Format/Clippy/Test/Build,
+#                         PE Manifest Verification, Optional Authenticode Sign, Package
+# Stage 2 (ubuntu-latest): SHA-256 Integrity Check, CHANGELOG Extraction,
+#                          SLSA Build Provenance Attestation & GitHub Release Publish
 
 name: "OmenMon Release"
-run-name: "Release ${{ github.ref_name }}"
+run-name: "Release ${{ inputs.tag_name || github.ref_name }}"
 
 on:
   push:
@@ -18,222 +19,550 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: "Tag name to release (e.g. v1.4.7)"
+        description: "Git tag to build and release (e.g. v2.0.0 or v2.0.0-rc1)"
         required: true
         type: string
+      draft:
+        description: "Create or update the GitHub Release as a draft"
+        required: false
+        default: false
+        type: boolean
+      prerelease:
+        description: "Mark as prerelease (auto detects '-' suffix in tag)"
+        required: false
+        default: auto
+        type: choice
+        options:
+          - auto
+          - "true"
+          - "false"
+
+concurrency:
+  group: release-${{ inputs.tag_name || github.ref_name }}
+  cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
-  stage1-unit-tests:
-    name: "Stage 1: Unit Tests"
+  validate-and-build:
+    name: "Stage 1: Validate, Test, Build, Sign & Package (Windows x64)"
     runs-on: windows-2022
-
-    steps:
-      - name: "Checkout code"
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: "Set up .NET 8 SDK"
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: "8.0.x"
-
-      - name: "Run Unit Tests"
-        run: |
-          dotnet test Tests/OmenMon.Tests/OmenMon.Tests.csproj -c Release --nologo
-
-  stage2-compile:
-    name: "Stage 2: Compile Executable"
-    needs: stage1-unit-tests
-    runs-on: windows-2022
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
 
     outputs:
-      tag: ${{ steps.resolve.outputs.tag }}
-      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.gate.outputs.tag }}
+      version: ${{ steps.gate.outputs.version }}
+      is_prerelease: ${{ steps.gate.outputs.is_prerelease }}
+      is_draft: ${{ steps.gate.outputs.is_draft }}
+      signed: ${{ steps.sign.outputs.signed }}
 
     steps:
-      - name: "Checkout code"
-        uses: actions/checkout@v4
+      - name: "Configure Git LF Checkout (Windows)"
+        run: git config --global core.autocrlf false
+
+      - name: "Checkout release tag"
+        uses: actions/checkout@v7
         with:
-          fetch-depth: 0
+          ref: ${{ inputs.tag_name || github.ref }}
+          fetch-depth: 1
 
-      - name: "Resolve Tag and Version"
-        id: resolve
-        shell: bash
-        run: |
-          if [ -n "${{ inputs.tag_name }}" ]; then
-            TAG="${{ inputs.tag_name }}"
-          else
-            TAG="${GITHUB_REF_NAME}"
-          fi
-          VERSION="${TAG#v}"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "Building Release for Tag: $TAG (Version: $VERSION)"
-
-      - name: "Set up .NET 8 SDK"
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: "8.0.x"
-
-      - name: "Set up MSBuild"
-        uses: microsoft/setup-msbuild@v2
-
-      - name: "Build Solution with Root OmenMon.xml (Auto Build-Bump)"
-        run: |
-          msbuild -m -noLogo /restore -p:Configuration=Release -p:AssemblyVersion=${{ steps.resolve.outputs.version }}.${{ github.run_number }} -p:AssemblyVersionWord=reborn -t:Rebuild OmenMon.sln
-
-      - name: "Verify Build Outputs"
-        shell: powershell
-        run: |
-          if (-not (Test-Path "Bin\OmenMon.exe")) { throw "Bin\OmenMon.exe missing!" }
-          if (-not (Test-Path "Bin\OmenMon.xml")) { throw "Bin\OmenMon.xml missing!" }
-
-      - name: "Retrieve & Decode Certificate (Optional)"
+      - name: "Strict Tag, SemVer, Asset & Manifest Gate"
+        id: gate
         env:
-          CODE_SIGN_CERT: ${{ secrets.CODE_SIGN_CERT }}
-        if: ${{ env.CODE_SIGN_CERT != '' }}
-        shell: bash
+          INPUT_TAG: ${{ inputs.tag_name }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          echo "$CODE_SIGN_CERT" > OmenMon-GitHub.pfx.txt
-          certutil -decode OmenMon-GitHub.pfx.txt OmenMon-GitHub.pfx
+          $ErrorActionPreference = "Stop"
 
-      - name: "Sign OmenMon Executable (Optional)"
-        env:
-          CODE_SIGN_CERT: ${{ secrets.CODE_SIGN_CERT }}
-        if: ${{ env.CODE_SIGN_CERT != '' }}
-        run: |
-          & 'C:\Program Files (x86)\Windows Kits\10\bin\10.0.19041.0\x64\signtool.exe' sign /d OmenMon /du https://omenmon.github.io/ /f OmenMon-GitHub.pfx /fd sha256 /td sha256 /tr http://timestamp.digicert.com/ /v Bin\OmenMon.exe
-
-      - name: "Upload Stage 2 Build Artifact"
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-binaries
-          path: |
-            Bin/OmenMon.exe
-            Bin/OmenMon.xml
-          if-no-files-found: error
-
-  stage3-package-and-release:
-    name: "Stage 3: Package ZIP & Publish Release"
-    needs: [stage1-unit-tests, stage2-compile]
-    runs-on: windows-2022
-
-    steps:
-      - name: "Checkout code"
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: "Download Stage 2 Build Artifact"
-        uses: actions/download-artifact@v4
-        with:
-          name: release-binaries
-          path: Bin
-
-      - name: "Extract Release Notes from CHANGELOG.md"
-        id: notes
-        shell: bash
-        run: |
-          TAG="${{ needs.stage2-compile.outputs.tag }}"
-          VERSION="${{ needs.stage2-compile.outputs.version }}"
-          awk -v ver="$VERSION" '
-            BEGIN { found=0 }
-            /^## / {
-              if (found) exit
-              if (index($0, "[" ver "-reborn]") > 0 || index($0, "[" ver "]") > 0) {
-                found=1; next
-              }
-            }
-            found { print }
-          ' CHANGELOG.md > release-notes.md
-
-          if [ ! -s release-notes.md ]; then
-            echo "Release **${TAG}**" > release-notes.md
-            echo "" >> release-notes.md
-            echo "Automated release built by GitHub Actions." >> release-notes.md
-          fi
-
-          echo "--- Release Notes ---"
-          cat release-notes.md
-          echo "---------------------"
-
-      - name: "Package Release Assets (.zip)"
-        shell: powershell
-        run: |
-          $tag = "${{ needs.stage2-compile.outputs.tag }}"
-          $zipName = "OmenMon-$tag-Release.zip"
-
-          if (Test-Path "Bin\OmenMon.exe") {
-            Copy-Item "Bin\OmenMon.exe" -Destination "OmenMon.exe" -Force
-          }
-          if (Test-Path "Bin\OmenMon.xml") {
-            Copy-Item "Bin\OmenMon.xml" -Destination "OmenMon.xml" -Force
+          $tag = if (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
+            $env:INPUT_TAG.Trim()
+          } else {
+            $env:REF_NAME.Trim()
           }
 
-          $filesToZip = @(
-            "ARCHITECTURE.md",
-            "CHANGELOG.md",
-            "INSTRUCTION.md",
-            "LICENSE.md",
-            "MODIFICATIONS.md",
-            "OmenMon.exe",
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+)(-[0-9A-Za-z.-]+)?$') {
+            throw "Invalid release tag '$tag'. Expected SemVer tag matching ^v(\d+\.\d+\.\d+)(-[0-9A-Za-z.-]+)?$ (e.g. v2.0.0 or v2.0.0-rc1)."
+          }
+          $baseVersion = $Matches[1]
+          $prereleaseSuffix = $Matches[2]
+          $fullVersion = $tag.Substring(1)
+
+          foreach ($asset in @(
+            "Resources\LpcACPIEC.bin",
+            "Resources\IoMon.ttf",
+            "Resources\Logo128.png",
             "OmenMon.xml",
-            "README.md",
-            "SECURITY.md"
+            "OmenMon.manifest",
+            "Cargo.toml"
+          )) {
+            if (-not (Test-Path $asset) -or (Get-Item $asset).Length -eq 0) {
+              throw "Required release asset missing or empty: $asset"
+            }
+          }
+
+          $cargoToml = Get-Content -Raw -Path "Cargo.toml"
+          if ($cargoToml -notmatch '(?ms)^\[workspace\.package\]\r?\n(?:(?!^\[).)*?^\s*version\s*=\s*"([^"]+)"') {
+            throw "Could not parse [workspace.package] version from Cargo.toml"
+          }
+          $cargoVersion = $Matches[1]
+          if ($cargoVersion -ne $baseVersion) {
+            throw "Version mismatch: tag '$tag' base version is '$baseVersion', but Cargo.toml [workspace.package] version is '$cargoVersion'."
+          }
+
+          [xml]$manifestXml = Get-Content -Raw -Path "OmenMon.manifest"
+          $nsMgr = [System.Xml.XmlNamespaceManager]::new($manifestXml.NameTable)
+          $nsMgr.AddNamespace("a1", "urn:schemas-microsoft-com:asm.v1")
+          $identity = $manifestXml.SelectSingleNode("//a1:assemblyIdentity", $nsMgr)
+          if (-not $identity) {
+            throw "Could not locate <a1:assemblyIdentity> in OmenMon.manifest"
+          }
+          $manifestVersion = $identity.GetAttribute("version")
+          $expectedManifestVersion = "$baseVersion.0"
+          if ($manifestVersion -ne $expectedManifestVersion) {
+            throw "Manifest mismatch: expected version='$expectedManifestVersion' in OmenMon.manifest, found '$manifestVersion'."
+          }
+
+          $prereleaseChoice = if ([string]::IsNullOrWhiteSpace($env:INPUT_PRERELEASE)) {
+            "auto"
+          } else {
+            $env:INPUT_PRERELEASE.Trim().ToLowerInvariant()
+          }
+          $isPrerelease = switch ($prereleaseChoice) {
+            "true"  { "true" }
+            "false" { "false" }
+            "auto"  { if (-not [string]::IsNullOrEmpty($prereleaseSuffix)) { "true" } else { "false" } }
+            default { throw "Unexpected prerelease mode '$prereleaseChoice'. Expected auto, true, or false." }
+          }
+          $isDraft = if ($env:INPUT_DRAFT -eq "true") { "true" } else { "false" }
+
+          Write-Host "[OK] Gate passed: tag=$tag, version=$fullVersion, base=$baseVersion, manifest=$manifestVersion, prerelease=$isPrerelease, draft=$isDraft"
+
+          $gateOutputs = @(
+            "tag=$tag"
+            "version=$fullVersion"
+            "base_version=$baseVersion"
+            "is_prerelease=$isPrerelease"
+            "is_draft=$isDraft"
+          )
+          [System.IO.File]::AppendAllText(
+            $env:GITHUB_OUTPUT,
+            ($gateOutputs -join "`n") + "`n",
+            [System.Text.UTF8Encoding]::new($false)
           )
 
-          Compress-Archive -Path $filesToZip -DestinationPath $zipName -Force
-          echo "ZIP_NAME=$zipName" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: "Set up Rust stable toolchain (rustfmt, clippy)"
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
-      - name: "Generate SHA-256 Checksums"
-        shell: powershell
-        run: |
-          $zipName = $env:ZIP_NAME
-          $tag = "${{ needs.stage2-compile.outputs.tag }}"
-          $zipHash = (Get-FileHash -Algorithm SHA256 -Path $zipName).Hash.ToLower()
-          $header1 = "# OmenMon-Reborn $tag - SHA-256 checksums"
-          $header2 = "# Verify on Windows: Get-FileHash -Algorithm SHA256 <file>"
-          $lineZip = "$zipHash  $zipName"
-          Set-Content -Path "SHA256SUMS.txt" -Value @($header1, $header2, "", $lineZip)
-          Get-Content "SHA256SUMS.txt"
+      - name: "Restore Cargo cache"
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: omenmon-win-x64
 
-      - name: "Publish GitHub Release"
+      - name: "Check Rust Formatting (rustfmt)"
+        run: cargo fmt --all -- --check
+
+      - name: "Build CLI Crate (Debug, Locked)"
+        run: cargo build --locked -p omenmon-cli
+
+      - name: "Run Clippy Lints (Workspace, All Targets)"
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: "Run Workspace Test Suite"
+        run: cargo test --workspace --locked --no-fail-fast
+
+      - name: "Build Release Binaries (Workspace, Locked)"
+        run: cargo build --release --locked --workspace
+
+      - name: "Verify Release Outputs & Embedded PE Manifests (mt.exe)"
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.stage2-compile.outputs.tag }}
-          ZIP_NAME: ${{ env.ZIP_NAME }}
+          BASE_VERSION: ${{ steps.gate.outputs.base_version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $cliExe = "target\release\omenmon.exe"
+          $guiExe = "target\release\omenmon-gui.exe"
+          $xmlFile = "OmenMon.xml"
+
+          foreach ($path in @($cliExe, $guiExe, $xmlFile)) {
+            if (-not (Test-Path $path) -or (Get-Item $path).Length -eq 0) {
+              throw "Required release output missing or empty: $path"
+            }
+          }
+
+          $expectedManifestVersion = "$($env:BASE_VERSION).0"
+          $mt = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\mt.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $mt) {
+            throw "mt.exe not found in Windows Kits 10!"
+          }
+          Write-Host "Using Windows Kits mt.exe: $mt"
+
+          foreach ($exe in @($cliExe, $guiExe)) {
+            $name = Split-Path -Leaf $exe
+            $extracted = Join-Path $env:RUNNER_TEMP "release-manifest-$name.xml"
+            if (Test-Path $extracted) { Remove-Item $extracted -Force }
+
+            & $mt -nologo "-inputresource:$exe;#1" "-out:$extracted"
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path $extracted)) {
+              throw "Failed to extract embedded #1 manifest from $exe (mt.exe exit $LASTEXITCODE)"
+            }
+
+            $manifestRaw = Get-Content -Raw -Path $extracted
+            if ($manifestRaw -notmatch 'level="requireAdministrator"') {
+              throw "$name embedded manifest missing requireAdministrator"
+            }
+            if ($manifestRaw -notmatch '<[^>]*dpiAwareness>PerMonitorV2</[^>]*dpiAwareness>') {
+              throw "$name embedded manifest missing PerMonitorV2"
+            }
+            if ($manifestRaw -notmatch '<[^>]*activeCodePage>UTF-8</[^>]*activeCodePage>') {
+              throw "$name embedded manifest missing activeCodePage UTF-8"
+            }
+            $verPattern = 'version="' + [regex]::Escape($expectedManifestVersion) + '"'
+            if ($manifestRaw -notmatch $verPattern) {
+              throw "$name embedded manifest version mismatch (expected $expectedManifestVersion)"
+            }
+
+            Write-Host "[OK] Verified embedded PE manifest for $name (v$expectedManifestVersion, requireAdministrator, PerMonitorV2, UTF-8)"
+            Remove-Item $extracted -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: "Sign & Verify Release Executables (Optional Authenticode)"
+        id: sign
+        env:
+          CODE_SIGN_CERT: ${{ secrets.CODE_SIGN_CERT }}
+          CODE_SIGN_PASSWORD: ${{ secrets.CODE_SIGN_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          if ([string]::IsNullOrWhiteSpace($env:CODE_SIGN_CERT)) {
+            Write-Host "CODE_SIGN_CERT secret is not configured; shipping unsigned release binaries."
+            [System.IO.File]::AppendAllText(
+              $env:GITHUB_OUTPUT,
+              "signed=false`n",
+              [System.Text.UTF8Encoding]::new($false)
+            )
+            exit 0
+          }
+
+          $pfxPath = Join-Path $env:RUNNER_TEMP "omenmon-sign.pfx"
+          $certBase64 = $env:CODE_SIGN_CERT -replace '\s+', ''
+          $certBytes = [Convert]::FromBase64String($certBase64)
+          [System.IO.File]::WriteAllBytes($pfxPath, $certBytes)
+
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) {
+            throw "signtool.exe not found in Windows Kits 10!"
+          }
+          Write-Host "Using Windows Kits signtool.exe: $signtool"
+
+          $signArgs = @(
+            "sign",
+            "/d", "OmenMon",
+            "/du", "https://omenmon.github.io/",
+            "/f", $pfxPath,
+            "/fd", "sha256",
+            "/td", "sha256",
+            "/tr", "http://timestamp.digicert.com/",
+            "/v"
+          )
+          if (-not [string]::IsNullOrEmpty($env:CODE_SIGN_PASSWORD)) {
+            $signArgs += @("/p", $env:CODE_SIGN_PASSWORD)
+          }
+          $signArgs += @("target\release\omenmon.exe", "target\release\omenmon-gui.exe")
+
+          & $signtool @signArgs
+          if ($LASTEXITCODE -ne 0) {
+            throw "signtool sign failed with exit code $LASTEXITCODE"
+          }
+
+          & $signtool verify /pa /v target\release\omenmon.exe target\release\omenmon-gui.exe
+          if ($LASTEXITCODE -ne 0) {
+            throw "signtool verify failed with exit code $LASTEXITCODE"
+          }
+
+          Write-Host "[OK] Authenticode signature applied and verified on omenmon.exe & omenmon-gui.exe"
+          [System.IO.File]::AppendAllText(
+            $env:GITHUB_OUTPUT,
+            "signed=true`n",
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+      - name: "Cleanup Temporary Signing Certificate"
+        if: always()
+        run: |
+          $pfxPath = Join-Path $env:RUNNER_TEMP "omenmon-sign.pfx"
+          if (Test-Path $pfxPath) {
+            Remove-Item -Path $pfxPath -Force
+            Write-Host "Removed temporary signing certificate from RUNNER_TEMP."
+          }
+
+      - name: "Package Release Bundle & Generate UTF-8 (No BOM) Checksums"
+        env:
+          TAG: ${{ steps.gate.outputs.tag }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
+
+          $tag = $env:TAG
+          $zipName = "OmenMon-$tag-Release.zip"
+
+          if (Test-Path "stage") { Remove-Item "stage" -Recurse -Force }
+          if (Test-Path "dist") { Remove-Item "dist" -Recurse -Force }
+          New-Item -ItemType Directory -Path "stage\docs" -Force | Out-Null
+          New-Item -ItemType Directory -Path "dist" -Force | Out-Null
+
+          Copy-Item "target\release\omenmon.exe" -Destination "stage\omenmon.exe" -Force
+          Copy-Item "target\release\omenmon-gui.exe" -Destination "stage\omenmon-gui.exe" -Force
+
+          $rootFiles = @(
+            "OmenMon.xml",
+            "README.md",
+            "get-started.md",
+            "CHANGELOG.md",
+            "ARCHITECTURE.md",
+            "LICENSE.md",
+            "SECURITY.md"
+          )
+          foreach ($f in $rootFiles) {
+            if (-not (Test-Path $f)) {
+              throw "Required release file missing: $f"
+            }
+            Copy-Item $f -Destination (Join-Path "stage" $f) -Force
+          }
+
+          if (-not (Test-Path "docs\MANUAL.md")) {
+            throw "Required release file missing: docs\MANUAL.md"
+          }
+          Copy-Item "docs\MANUAL.md" -Destination "stage\docs\MANUAL.md" -Force
+
+          $stageDir = Join-Path (Get-Location) "stage"
+          $zipPath = Join-Path (Get-Location) "dist\$zipName"
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            $stageDir,
+            $zipPath,
+            [System.IO.Compression.CompressionLevel]::Optimal,
+            $false
+          )
+          if (-not (Test-Path $zipPath)) {
+            throw "Failed to create $zipPath"
+          }
+
+          Copy-Item "target\release\omenmon.exe" -Destination "dist\omenmon.exe" -Force
+          Copy-Item "target\release\omenmon-gui.exe" -Destination "dist\omenmon-gui.exe" -Force
+
+          $zipHash = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
+          $cliHash = (Get-FileHash -Algorithm SHA256 -Path "dist\omenmon.exe").Hash.ToLowerInvariant()
+          $guiHash = (Get-FileHash -Algorithm SHA256 -Path "dist\omenmon-gui.exe").Hash.ToLowerInvariant()
+
+          $sumLines = @(
+            "$zipHash  $zipName"
+            "$cliHash  omenmon.exe"
+            "$guiHash  omenmon-gui.exe"
+          )
+          $sumsPath = Join-Path (Get-Location) "dist\SHA256SUMS.txt"
+          [System.IO.File]::WriteAllText(
+            $sumsPath,
+            ($sumLines -join "`n") + "`n",
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+          Write-Host "Packaged release bundle in dist/:"
+          Get-ChildItem "dist" | Select-Object Name, Length
+          Write-Host "--- SHA256SUMS.txt ---"
+          Get-Content $sumsPath
+
+      - name: "Upload Release Bundle Artifact"
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-bundle
+          path: dist/
+          retention-days: 7
+          if-no-files-found: error
+
+  publish-release:
+    name: "Stage 2: Verify Checksums, Attest Provenance & Publish Release (Linux)"
+    needs: validate-and-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: "Checkout release tag"
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.validate-and-build.outputs.tag }}
+          fetch-depth: 1
+
+      - name: "Download Release Bundle Artifact"
+        uses: actions/download-artifact@v8
+        with:
+          name: release-bundle
+          path: dist
+
+      - name: "Verify SHA-256 Checksums (Zero-BOM & Artifact Integrity)"
         shell: bash
         run: |
+          set -euo pipefail
+          ls -la dist
+          if [ "$(od -An -tx1 -N3 dist/SHA256SUMS.txt | tr -d ' \n')" = "efbbbf" ]; then
+            echo "::error::dist/SHA256SUMS.txt contains an unexpected UTF-8 BOM!"
+            exit 1
+          fi
+          if LC_ALL=C grep -q $'\r' dist/SHA256SUMS.txt; then
+            echo "::error::dist/SHA256SUMS.txt contains CRLF line endings!"
+            exit 1
+          fi
+          (cd dist && sha256sum -c --strict SHA256SUMS.txt)
+
+      - name: "Extract Release Notes from CHANGELOG.md & Append Checksums"
+        env:
+          TAG: ${{ needs.validate-and-build.outputs.tag }}
+          VERSION: ${{ needs.validate-and-build.outputs.version }}
+          SIGNED: ${{ needs.validate-and-build.outputs.signed }}
+          REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          extract_section() {
+            local target="$1"
+            awk -v ver="$target" '
+              BEGIN { found=0 }
+              /^## / {
+                if (found) exit
+                if (index($0, "[" ver "-reborn]") > 0 || index($0, "[" ver "]") > 0) {
+                  found=1; next
+                }
+              }
+              found { print }
+            ' CHANGELOG.md
+          }
+
+          extract_section "$VERSION" > release-notes.md
+          if [ ! -s release-notes.md ] && [[ "$VERSION" == *-* ]]; then
+            BASE_VER="${VERSION%%-*}"
+            extract_section "$BASE_VER" > release-notes.md
+          fi
+
+          if [ ! -s release-notes.md ]; then
+            printf 'Release **%s**\n\nAutomated release built by GitHub Actions.\n' "$TAG" > release-notes.md
+          fi
+
+          {
+            echo ""
+            echo "---"
+            echo ""
+            echo "### SHA-256 Checksums & Verification"
+            echo ""
+            echo '```text'
+            cat dist/SHA256SUMS.txt
+            echo '```'
+            echo ""
+            echo "- **Windows PowerShell:** \`Get-FileHash -Algorithm SHA256 .\\OmenMon-${TAG}-Release.zip, .\\omenmon.exe, .\\omenmon-gui.exe\`"
+            echo "- **Linux / macOS / Git Bash:** \`sha256sum -c SHA256SUMS.txt\`"
+            echo "- **GitHub SLSA Build Provenance:** \`gh attestation verify OmenMon-${TAG}-Release.zip --repo ${REPO}\`"
+            if [ "$SIGNED" = "true" ]; then
+              echo "- **Authenticode Code Signature:** Signed & verified (\`signtool verify /pa\`)"
+            else
+              echo "- **Authenticode Code Signature:** Unsigned (verify SHA-256 checksums and SLSA provenance attestation above)"
+            fi
+          } >> release-notes.md
+
+          echo "--- Release Notes Preview ---"
+          cat release-notes.md
+          echo "-----------------------------"
+
+      - name: "Generate SLSA Build Provenance Attestation"
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            dist/OmenMon-*.zip
+            dist/omenmon.exe
+            dist/omenmon-gui.exe
+
+      - name: "Publish or Update GitHub Release"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.validate-and-build.outputs.tag }}
+          VERSION: ${{ needs.validate-and-build.outputs.version }}
+          IS_PRERELEASE: ${{ needs.validate-and-build.outputs.is_prerelease }}
+          IS_DRAFT: ${{ needs.validate-and-build.outputs.is_draft }}
+          SIGNED: ${{ needs.validate-and-build.outputs.signed }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ZIP_PATH="dist/OmenMon-${TAG}-Release.zip"
+          if [ ! -f "$ZIP_PATH" ]; then
+            echo "::error::Expected release archive not found: $ZIP_PATH"
+            exit 1
+          fi
+
           if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG exists. Updating release assets and notes..."
-            gh release edit "$TAG" --draft=false --title "OmenMon $TAG" --notes-file release-notes.md
-            gh release upload "$TAG" "$ZIP_NAME" SHA256SUMS.txt --clobber
+            echo "Release ${TAG} already exists; updating metadata and clobbering assets..."
+            gh release edit "$TAG" \
+              --title "OmenMon ${TAG}" \
+              --notes-file release-notes.md \
+              --draft="${IS_DRAFT}" \
+              --prerelease="${IS_PRERELEASE}"
+            gh release upload "$TAG" \
+              "$ZIP_PATH" \
+              dist/omenmon.exe \
+              dist/omenmon-gui.exe \
+              dist/SHA256SUMS.txt \
+              --clobber
           else
-            echo "Creating new GitHub Release $TAG..."
-            gh release create "$TAG" "$ZIP_NAME" SHA256SUMS.txt \
-              --title "OmenMon $TAG" \
+            echo "Creating new GitHub Release ${TAG}..."
+            CREATE_ARGS=(
+              "$TAG"
+              "$ZIP_PATH"
+              dist/omenmon.exe
+              dist/omenmon-gui.exe
+              dist/SHA256SUMS.txt
+              --title "OmenMon ${TAG}"
               --notes-file release-notes.md
+            )
+            if [ "$IS_DRAFT" = "true" ]; then
+              CREATE_ARGS+=(--draft)
+            fi
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              CREATE_ARGS+=(--prerelease)
+            fi
+            gh release create "${CREATE_ARGS[@]}"
           fi
 
-      - name: "Auto-merge release into master branch"
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.stage2-compile.outputs.tag }}
-        shell: bash
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git fetch origin master
-          git checkout master
-          if git merge --ff-only "${{ github.sha }}"; then
-            echo "Fast-forward merge successful."
-          else
-            echo "Performing merge commit..."
-            git merge --no-ff "${{ github.sha }}" -m "chore: auto-merge release $TAG into master"
-          fi
-          git push origin master || echo "Note: Push to master skipped because master branch is protected by PR rules."
+          {
+            echo "## OmenMon Release Summary (${TAG})"
+            echo ""
+            echo "- **Tag:** \`${TAG}\` (version \`${VERSION}\`)"
+            echo "- **Draft:** \`${IS_DRAFT}\` | **Prerelease:** \`${IS_PRERELEASE}\`"
+            echo "- **Authenticode Signed:** \`${SIGNED}\` | **SLSA Provenance Attested:** \`true\`"
+            echo ""
+            echo "| Asset | Size (bytes) | SHA-256 |"
+            echo "|---|---:|---|"
+            while read -r hash fname; do
+              [ -z "$hash" ] && continue
+              size=$(stat -c%s "dist/${fname}")
+              echo "| \`${fname}\` | ${size} | \`${hash}\` |"
+            done < dist/SHA256SUMS.txt
+          } >> "$GITHUB_STEP_SUMMARY"

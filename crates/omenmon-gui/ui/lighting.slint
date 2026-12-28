@@ -1,0 +1,864 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Card, ActionChip, AuroraButton, AuroraSwitch, AuroraInput, AuroraSlider, PillBadge } from "common.slint";
+
+component KeyCap inherits Rectangle {
+    in property <string> label;
+    in property <int> zone-id;
+    in property <color> zone-color;
+    in property <bool> selected: false;
+    in property <bool> backlight-on: true;
+    in property <bool> enabled: true;
+    callback pick(int);
+
+    height: 20px;
+    min-width: 0px;
+    border-radius: Theme.r-xs;
+    background: !root.backlight-on
+        ? Theme.bg-1
+        : root.zone-color.transparentize(root.selected ? 66% : 80%);
+    border-width: root.selected ? 1.5px : 1px;
+    border-color: root.selected
+        ? Theme.aurora-1
+        : (root.backlight-on ? root.zone-color.transparentize(35%) : Theme.hairline);
+
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.pick(root.zone-id); }
+    }
+
+    Text {
+        text: root.label;
+        color: root.backlight-on ? Theme.fg-0 : Theme.fg-3;
+        font-family: Theme.font-mono;
+        font-size: 8px;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: clip;
+    }
+}
+
+export component LightingView inherits VerticalLayout {
+    in property <bool> advanced-mode: false;
+    in property <bool> kbd-anim-supported: false;
+
+    in-out property <bool> backlight-enabled: true;
+    in-out property <int> backlight-brightness: 100;
+    in-out property <int> anim-mode: 0;
+    in-out property <int> anim-speed: 50;
+
+    in property <bool> kbd-color-supported: true;
+    in property <bool> kbd-backlight-supported: true;
+    in property <string> kbd-unsupported-reason: "";
+
+    // Canonical HP 4-zone order: 0=Right, 1=Mid, 2=Left, 3=WASD
+    in property <color> zone0-color: #0080ff;
+    in property <color> zone1-color: #00ff00;
+    in property <color> zone2-color: #00ff00;
+    in property <color> zone3-color: #ffffff;
+    in-out property <int> selected-zone: 3;
+
+    in-out property <int> slider-r: 255;
+    in-out property <int> slider-g: 255;
+    in-out property <int> slider-b: 255;
+    in-out property <bool> rgb-slider-dragging: false;
+    in-out property <bool> brightness-slider-dragging: false;
+    in-out property <bool> anim-slider-dragging: false;
+    in-out property <float> slider-r-val: 255;
+    in-out property <float> slider-g-val: 255;
+    in-out property <float> slider-b-val: 255;
+    in-out property <float> brightness-slider-val: 100;
+    in-out property <float> anim-speed-val: 50;
+
+    in-out property <string> hex-input: "0080FF:00FF00:00FF00:FFFFFF";
+    in-out property <bool> hex-dirty: false;
+    in-out property <string> preset-name-input: "";
+    in-out property <string> selected-preset-name: "";
+    in-out property <string> pending-delete-preset: "";
+    in property <[string]> color-preset-names;
+    in-out property <bool> show-experimental-anim: false;
+
+    init => {
+        root.rgb-slider-dragging = false;
+        root.brightness-slider-dragging = false;
+        root.anim-slider-dragging = false;
+        root.slider-r-val = root.slider-r;
+        root.slider-g-val = root.slider-g;
+        root.slider-b-val = root.slider-b;
+        root.brightness-slider-val = root.backlight-brightness;
+        root.anim-speed-val = root.anim-speed;
+    }
+
+    changed slider-r => {
+        if Math.round(root.slider-r-val) != root.slider-r {
+            root.slider-r-val = root.slider-r;
+        }
+    }
+    changed slider-g => {
+        if Math.round(root.slider-g-val) != root.slider-g {
+            root.slider-g-val = root.slider-g;
+        }
+    }
+    changed slider-b => {
+        if Math.round(root.slider-b-val) != root.slider-b {
+            root.slider-b-val = root.slider-b;
+        }
+    }
+    changed backlight-brightness => {
+        if Math.round(root.brightness-slider-val) != root.backlight-brightness {
+            root.brightness-slider-val = root.backlight-brightness;
+        }
+    }
+    changed anim-speed => {
+        if Math.round(root.anim-speed-val) != root.anim-speed {
+            root.anim-speed-val = root.anim-speed;
+        }
+    }
+
+    function zone-color(z: int) -> color {
+        if z == 0 { return root.zone0-color; }
+        if z == 1 { return root.zone1-color; }
+        if z == 2 { return root.zone2-color; }
+        return root.zone3-color;
+    }
+
+    function select-zone(z: int) {
+        root.selected-zone = z;
+        if z == 0 {
+            root.slider-r = root.zone0-color.red;
+            root.slider-g = root.zone0-color.green;
+            root.slider-b = root.zone0-color.blue;
+        } else if z == 1 {
+            root.slider-r = root.zone1-color.red;
+            root.slider-g = root.zone1-color.green;
+            root.slider-b = root.zone1-color.blue;
+        } else if z == 2 {
+            root.slider-r = root.zone2-color.red;
+            root.slider-g = root.zone2-color.green;
+            root.slider-b = root.zone2-color.blue;
+        } else {
+            root.slider-r = root.zone3-color.red;
+            root.slider-g = root.zone3-color.green;
+            root.slider-b = root.zone3-color.blue;
+        }
+    }
+
+    callback toggle-backlight();
+    callback set-zone-rgb(int, int, int, int);
+    callback set-all-zones-rgb(int, int, int);
+    callback apply-hex-colors(string);
+    callback apply-color-preset(string);
+    callback save-color-preset(string, string);
+    callback delete-color-preset(string);
+    callback set-brightness(int);
+    callback set-animation(int, int);
+
+    spacing: 14px;
+
+    // Unsupported keyboard status banner (PerKeyRgb / Transcend 14 8E41 / no BIOS support)
+    if !root.kbd-color-supported : Rectangle {
+        background: #2a200a;
+        border-radius: Theme.r-sm;
+        border-width: 1px;
+        border-color: #854d0e;
+        HorizontalLayout {
+            padding: 12px;
+            Text {
+                text: root.kbd-unsupported-reason != ""
+                    ? root.kbd-unsupported-reason
+                    : "4-zone BIOS keyboard RGB control is unavailable on this hardware.";
+                color: Theme.warn-text;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    Card {
+        VerticalLayout {
+            padding: 14px;
+            spacing: 10px;
+
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: 10px;
+                VerticalLayout {
+                    spacing: 2px;
+                    horizontal-stretch: 1;
+                    Text {
+                        text: "4-Zone Keyboard Lighting";
+                        color: Theme.fg-0;
+                        font-size: 15px;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: "Click any keycap or zone below to customize its color — untouched zones stay preserved.";
+                        color: Theme.fg-2;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    AuroraSwitch {
+                        text: root.backlight-enabled ? "Backlight ON" : "Backlight OFF";
+                        stretch-label: false;
+                        horizontal-stretch: 0;
+                        enabled: root.kbd-backlight-supported;
+                        checked <=> root.backlight-enabled;
+                        toggled => { root.toggle-backlight(); }
+                    }
+                }
+            }
+
+            // 6-Row Vector Keyboard Preview (canonical HP zones: 3=WASD, 2=Left, 1=Mid, 0=Right)
+            Rectangle {
+                background: Theme.bg-0;
+                border-radius: Theme.r-sm;
+                border-width: 1px;
+                border-color: Theme.hairline-strong;
+                opacity: root.kbd-color-supported ? 1.0 : 0.42;
+
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 3px;
+
+                    // Row 1: Function row (stretch sum 14.6)
+                    HorizontalLayout {
+                        spacing: 3px;
+                        for k in [
+                            { l: "Esc", z: 2, s: 1.2 }, { l: "F1", z: 2, s: 1.0 }, { l: "F2", z: 2, s: 1.0 },
+                            { l: "F3", z: 2, s: 1.0 }, { l: "F4", z: 2, s: 1.0 }, { l: "F5", z: 2, s: 1.0 },
+                            { l: "F6", z: 1, s: 1.0 }, { l: "F7", z: 1, s: 1.0 }, { l: "F8", z: 1, s: 1.0 },
+                            { l: "F9", z: 1, s: 1.0 }, { l: "F10", z: 0, s: 1.0 }, { l: "F11", z: 0, s: 1.0 },
+                            { l: "F12", z: 0, s: 1.0 }, { l: "Del", z: 0, s: 1.4 }
+                        ] : KeyCap {
+                            label: k.l;
+                            zone-id: k.z;
+                            zone-color: root.zone-color(k.z);
+                            selected: root.selected-zone == k.z;
+                            backlight-on: root.backlight-enabled;
+                            enabled: root.kbd-color-supported;
+                            horizontal-stretch: k.s;
+                            pick(z) => { root.select-zone(z); }
+                        }
+                    }
+
+                    // Row 2: Number row
+                    HorizontalLayout {
+                        spacing: 3px;
+                        for k in [
+                            { l: "`", z: 2, s: 1.0 }, { l: "1", z: 2, s: 1.0 }, { l: "2", z: 2, s: 1.0 },
+                            { l: "3", z: 2, s: 1.0 }, { l: "4", z: 2, s: 1.0 }, { l: "5", z: 2, s: 1.0 },
+                            { l: "6", z: 1, s: 1.0 }, { l: "7", z: 1, s: 1.0 }, { l: "8", z: 1, s: 1.0 },
+                            { l: "9", z: 1, s: 1.0 }, { l: "0", z: 0, s: 1.0 }, { l: "-", z: 0, s: 1.0 },
+                            { l: "=", z: 0, s: 1.0 }, { l: "Bksp", z: 0, s: 1.6 }
+                        ] : KeyCap {
+                            label: k.l;
+                            zone-id: k.z;
+                            zone-color: root.zone-color(k.z);
+                            selected: root.selected-zone == k.z;
+                            backlight-on: root.backlight-enabled;
+                            enabled: root.kbd-color-supported;
+                            horizontal-stretch: k.s;
+                            pick(z) => { root.select-zone(z); }
+                        }
+                    }
+
+                    // Row 3: QWERTY (W = Zone 3 WASD)
+                    HorizontalLayout {
+                        spacing: 3px;
+                        for k in [
+                            { l: "Tab", z: 2, s: 1.5 }, { l: "Q", z: 2, s: 1.0 }, { l: "W", z: 3, s: 1.0 },
+                            { l: "E", z: 2, s: 1.0 }, { l: "R", z: 2, s: 1.0 }, { l: "T", z: 2, s: 1.0 },
+                            { l: "Y", z: 1, s: 1.0 }, { l: "U", z: 1, s: 1.0 }, { l: "I", z: 1, s: 1.0 },
+                            { l: "O", z: 1, s: 1.0 }, { l: "P", z: 0, s: 1.0 }, { l: "[", z: 0, s: 1.0 },
+                            { l: "]", z: 0, s: 1.0 }, { l: "\\", z: 0, s: 1.1 }
+                        ] : KeyCap {
+                            label: k.l;
+                            zone-id: k.z;
+                            zone-color: root.zone-color(k.z);
+                            selected: root.selected-zone == k.z;
+                            backlight-on: root.backlight-enabled;
+                            enabled: root.kbd-color-supported;
+                            horizontal-stretch: k.s;
+                            pick(z) => { root.select-zone(z); }
+                        }
+                    }
+
+                    // Row 4: ASDF (A, S, D = Zone 3 WASD)
+                    HorizontalLayout {
+                        spacing: 3px;
+                        for k in [
+                            { l: "Caps", z: 2, s: 1.7 }, { l: "A", z: 3, s: 1.0 }, { l: "S", z: 3, s: 1.0 },
+                            { l: "D", z: 3, s: 1.0 }, { l: "F", z: 2, s: 1.0 }, { l: "G", z: 2, s: 1.0 },
+                            { l: "H", z: 1, s: 1.0 }, { l: "J", z: 1, s: 1.0 }, { l: "K", z: 1, s: 1.0 },
+                            { l: "L", z: 1, s: 1.0 }, { l: ";", z: 0, s: 1.0 }, { l: "'", z: 0, s: 1.0 },
+                            { l: "Ent", z: 0, s: 1.9 }
+                        ] : KeyCap {
+                            label: k.l;
+                            zone-id: k.z;
+                            zone-color: root.zone-color(k.z);
+                            selected: root.selected-zone == k.z;
+                            backlight-on: root.backlight-enabled;
+                            enabled: root.kbd-color-supported;
+                            horizontal-stretch: k.s;
+                            pick(z) => { root.select-zone(z); }
+                        }
+                    }
+
+                    // Row 5: ZXCV
+                    HorizontalLayout {
+                        spacing: 3px;
+                        for k in [
+                            { l: "Shift", z: 2, s: 2.1 }, { l: "Z", z: 2, s: 1.0 }, { l: "X", z: 2, s: 1.0 },
+                            { l: "C", z: 2, s: 1.0 }, { l: "V", z: 2, s: 1.0 }, { l: "B", z: 2, s: 1.0 },
+                            { l: "N", z: 1, s: 1.0 }, { l: "M", z: 1, s: 1.0 }, { l: ",", z: 1, s: 1.0 },
+                            { l: ".", z: 0, s: 1.0 }, { l: "/", z: 0, s: 1.0 }, { l: "Shift", z: 0, s: 2.5 }
+                        ] : KeyCap {
+                            label: k.l;
+                            zone-id: k.z;
+                            zone-color: root.zone-color(k.z);
+                            selected: root.selected-zone == k.z;
+                            backlight-on: root.backlight-enabled;
+                            enabled: root.kbd-color-supported;
+                            horizontal-stretch: k.s;
+                            pick(z) => { root.select-zone(z); }
+                        }
+                    }
+
+                    // Row 6: Modifiers & Arrows (stretch sum 14.6)
+                    HorizontalLayout {
+                        spacing: 3px;
+                        for k in [
+                            { l: "Ctrl", z: 2, s: 1.3 }, { l: "Fn", z: 2, s: 1.0 }, { l: "Win", z: 2, s: 1.0 },
+                            { l: "Alt", z: 2, s: 1.2 }, { l: "Space", z: 2, s: 4.7 }, { l: "Alt", z: 1, s: 1.0 },
+                            { l: "Fn", z: 1, s: 1.0 }, { l: "Ctrl", z: 0, s: 1.0 }, { l: "<", z: 0, s: 0.8 },
+                            { l: "v", z: 0, s: 0.8 }, { l: ">", z: 0, s: 0.8 }
+                        ] : KeyCap {
+                            label: k.l;
+                            zone-id: k.z;
+                            zone-color: root.zone-color(k.z);
+                            selected: root.selected-zone == k.z;
+                            backlight-on: root.backlight-enabled;
+                            enabled: root.kbd-color-supported;
+                            horizontal-stretch: k.s;
+                            pick(z) => { root.select-zone(z); }
+                        }
+                    }
+                }
+            }
+
+            // 4-Zone Legend Strip (WASD Z3 | Left Z2 | Mid Z1 | Right Z0)
+            HorizontalLayout {
+                spacing: 6px;
+                for zinfo in [
+                    { z: 3, tag: "Z3", name: "WASD" },
+                    { z: 2, tag: "Z2", name: "Left" },
+                    { z: 1, tag: "Z1", name: "Mid" },
+                    { z: 0, tag: "Z0", name: "Right" }
+                ] : Rectangle {
+                    height: 24px;
+                    horizontal-stretch: 1;
+                    border-radius: 5px;
+                    opacity: root.kbd-color-supported ? 1.0 : 0.48;
+                    background: root.selected-zone == zinfo.z ? Theme.aurora-1.transparentize(84%) : Theme.bg-1;
+                    border-width: 1px;
+                    border-color: root.selected-zone == zinfo.z ? Theme.aurora-1 : Theme.hairline-strong;
+
+                    TouchArea {
+                        enabled: root.kbd-color-supported;
+                        mouse-cursor: root.kbd-color-supported ? pointer : default;
+                        clicked => { root.select-zone(zinfo.z); }
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        spacing: 6px;
+                        alignment: center;
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 10px;
+                                height: 10px;
+                                border-radius: 2px;
+                                background: root.backlight-enabled ? root.zone-color(zinfo.z) : Theme.bg-3;
+                                border-width: 1px;
+                                border-color: Theme.hairline-strong;
+                            }
+                        }
+                        Text {
+                            text: zinfo.tag + " · " + zinfo.name;
+                            color: root.selected-zone == zinfo.z ? Theme.fg-0 : Theme.fg-1;
+                            font-family: Theme.font-mono;
+                            font-size: 10px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+
+            // RGB Sliders + Live Preview Swatch
+            HorizontalLayout {
+                spacing: 14px;
+
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 64px;
+                        height: 68px;
+                        border-radius: Theme.r-sm;
+                        opacity: root.kbd-color-supported ? 1.0 : 0.48;
+                        background: root.kbd-color-supported ? Colors.rgb(root.slider-r, root.slider-g, root.slider-b) : #263047;
+                        border-width: 2px;
+                        border-color: Theme.hairline-strong;
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 4px;
+                    horizontal-stretch: 1;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text { text: "R: " + root.slider-r; color: root.kbd-color-supported ? Theme.danger-soft : Theme.fg-3; font-family: Theme.font-mono; width: 52px; font-size: 12px; vertical-alignment: center; }
+                        r-slider := AuroraSlider {
+                            enabled: root.kbd-color-supported;
+                            minimum: 0;
+                            maximum: 255;
+                            step: 1;
+                            value <=> root.slider-r-val;
+                            fill-brush: Theme.danger-soft;
+                            dragging-changed(_) => { root.rgb-slider-dragging = r-slider.dragging || g-slider.dragging || b-slider.dragging; }
+                            changed(v) => { root.slider-r = Math.round(v); }
+                            committed(v) => { root.slider-r = Math.round(v); }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text { text: "G: " + root.slider-g; color: root.kbd-color-supported ? Theme.aurora-1 : Theme.fg-3; font-family: Theme.font-mono; width: 52px; font-size: 12px; vertical-alignment: center; }
+                        g-slider := AuroraSlider {
+                            enabled: root.kbd-color-supported;
+                            minimum: 0;
+                            maximum: 255;
+                            step: 1;
+                            value <=> root.slider-g-val;
+                            fill-brush: Theme.aurora-1;
+                            dragging-changed(_) => { root.rgb-slider-dragging = r-slider.dragging || g-slider.dragging || b-slider.dragging; }
+                            changed(v) => { root.slider-g = Math.round(v); }
+                            committed(v) => { root.slider-g = Math.round(v); }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text { text: "B: " + root.slider-b; color: root.kbd-color-supported ? Theme.aurora-2 : Theme.fg-3; font-family: Theme.font-mono; width: 52px; font-size: 12px; vertical-alignment: center; }
+                        b-slider := AuroraSlider {
+                            enabled: root.kbd-color-supported;
+                            minimum: 0;
+                            maximum: 255;
+                            step: 1;
+                            value <=> root.slider-b-val;
+                            fill-brush: Theme.aurora-2;
+                            dragging-changed(_) => { root.rgb-slider-dragging = r-slider.dragging || g-slider.dragging || b-slider.dragging; }
+                            changed(v) => { root.slider-b = Math.round(v); }
+                            committed(v) => { root.slider-b = Math.round(v); }
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                AuroraButton {
+                    text: "Apply to Zone";
+                    primary: true;
+                    enabled: root.kbd-color-supported;
+                    clicked => {
+                        root.rgb-slider-dragging = false;
+                        root.hex-dirty = false;
+                        root.set-zone-rgb(root.selected-zone, root.slider-r, root.slider-g, root.slider-b);
+                    }
+                }
+                AuroraButton {
+                    text: "Apply to All Zones";
+                    enabled: root.kbd-color-supported;
+                    clicked => {
+                        root.rgb-slider-dragging = false;
+                        root.hex-dirty = false;
+                        root.set-all-zones-rgb(root.slider-r, root.slider-g, root.slider-b);
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Rectangle { width: 24px; height: 24px; border-radius: 12px; opacity: root.kbd-color-supported ? 1.0 : 0.45; background: root.kbd-color-supported ? Theme.aurora-1 : #334155; TouchArea { enabled: root.kbd-color-supported; clicked => { root.rgb-slider-dragging = false; root.slider-r = 3; root.slider-g = 239; root.slider-b = 155; root.hex-dirty = false; root.set-zone-rgb(root.selected-zone, 3, 239, 155); } mouse-cursor: root.kbd-color-supported ? pointer : default; } }
+                        Rectangle { width: 24px; height: 24px; border-radius: 12px; opacity: root.kbd-color-supported ? 1.0 : 0.45; background: root.kbd-color-supported ? Theme.aurora-2 : #334155; TouchArea { enabled: root.kbd-color-supported; clicked => { root.rgb-slider-dragging = false; root.slider-r = 65; root.slider-g = 130; root.slider-b = 201; root.hex-dirty = false; root.set-zone-rgb(root.selected-zone, 65, 130, 201); } mouse-cursor: root.kbd-color-supported ? pointer : default; } }
+                        Rectangle { width: 24px; height: 24px; border-radius: 12px; opacity: root.kbd-color-supported ? 1.0 : 0.45; background: root.kbd-color-supported ? Theme.aurora-3 : #334155; TouchArea { enabled: root.kbd-color-supported; clicked => { root.rgb-slider-dragging = false; root.slider-r = 136; root.slider-g = 4; root.slider-b = 255; root.hex-dirty = false; root.set-zone-rgb(root.selected-zone, 136, 4, 255); } mouse-cursor: root.kbd-color-supported ? pointer : default; } }
+                        Rectangle { width: 24px; height: 24px; border-radius: 12px; opacity: root.kbd-color-supported ? 1.0 : 0.45; background: root.kbd-color-supported ? Theme.danger : #334155; TouchArea { enabled: root.kbd-color-supported; clicked => { root.rgb-slider-dragging = false; root.slider-r = 255; root.slider-g = 8; root.slider-b = 2; root.hex-dirty = false; root.set-zone-rgb(root.selected-zone, 255, 8, 2); } mouse-cursor: root.kbd-color-supported ? pointer : default; } }
+                        Rectangle { width: 24px; height: 24px; border-radius: 12px; opacity: root.kbd-color-supported ? 1.0 : 0.45; background: root.kbd-color-supported ? Theme.warn : #334155; TouchArea { enabled: root.kbd-color-supported; clicked => { root.rgb-slider-dragging = false; root.slider-r = 245; root.slider-g = 158; root.slider-b = 11; root.hex-dirty = false; root.set-zone-rgb(root.selected-zone, 245, 158, 11); } mouse-cursor: root.kbd-color-supported ? pointer : default; } }
+                        Rectangle { width: 24px; height: 24px; border-radius: 12px; opacity: root.kbd-color-supported ? 1.0 : 0.45; background: root.kbd-color-supported ? #ffffff : #334155; TouchArea { enabled: root.kbd-color-supported; clicked => { root.rgb-slider-dragging = false; root.slider-r = 255; root.slider-g = 255; root.slider-b = 255; root.hex-dirty = false; root.set-zone-rgb(root.selected-zone, 255, 255, 255); } mouse-cursor: root.kbd-color-supported ? pointer : default; } }
+                    }
+                }
+            }
+
+            // Direct Hex Input (HP order R:M:L:W)
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: "All 4 Zones Hex (R:M:L:W):";
+                    color: Theme.fg-2;
+                    font-family: Theme.font-mono;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                }
+                AuroraInput {
+                    enabled: root.kbd-color-supported;
+                    placeholder-text: "RRGGBB:RRGGBB:RRGGBB:RRGGBB";
+                    text <=> root.hex-input;
+                    edited(_) => { root.hex-dirty = true; }
+                    accepted(h) => {
+                        root.hex-dirty = false;
+                        root.apply-hex-colors(h);
+                    }
+                }
+                AuroraButton {
+                    text: "Apply Hex";
+                    enabled: root.kbd-color-supported;
+                    clicked => {
+                        root.hex-dirty = false;
+                        root.apply-hex-colors(root.hex-input);
+                    }
+                }
+            }
+        }
+    }
+
+    // Card 2: Color Presets CRUD
+    Card {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 12px;
+
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: 8px;
+                Text {
+                    text: "Color Presets";
+                    color: root.kbd-color-supported ? Theme.fg-0 : Theme.fg-3;
+                    font-size: 14px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                if root.selected-preset-name != "" && root.kbd-color-supported : HorizontalLayout {
+                    spacing: 6px;
+                    alignment: end;
+                    VerticalLayout {
+                        alignment: center;
+                        PillBadge {
+                            text: "Selected: " + root.selected-preset-name;
+                            accent: Theme.aurora-1;
+                        }
+                    }
+                    ActionChip {
+                        text: "× Delete";
+                        active: root.pending-delete-preset == root.selected-preset-name;
+                        active-accent: Theme.danger-btn;
+                        clicked => {
+                            if root.pending-delete-preset == root.selected-preset-name {
+                                root.pending-delete-preset = "";
+                            } else {
+                                root.pending-delete-preset = root.selected-preset-name;
+                            }
+                        }
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    Text { text: "Presets:"; color: root.kbd-color-supported ? Theme.fg-2 : Theme.fg-3; font-size: 12px; }
+                }
+                if root.color-preset-names.length <= 5 : VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
+                        for name in root.color-preset-names : ActionChip {
+                            text: name;
+                            enabled: root.kbd-color-supported;
+                            active: root.selected-preset-name == name;
+                            clicked => {
+                                root.selected-preset-name = name;
+                                root.preset-name-input = name;
+                                root.pending-delete-preset = "";
+                                root.hex-dirty = false;
+                                root.apply-color-preset(name);
+                            }
+                        }
+                    }
+                }
+                if root.color-preset-names.length > 5 : ScrollView {
+                    height: 30px;
+                    min-width: 100px;
+                    horizontal-stretch: 1;
+                    vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+                    HorizontalLayout {
+                        height: 28px;
+                        spacing: 6px;
+                        alignment: start;
+                        for name in root.color-preset-names : ActionChip {
+                            text: name;
+                            enabled: root.kbd-color-supported;
+                            active: root.selected-preset-name == name;
+                            clicked => {
+                                root.selected-preset-name = name;
+                                root.preset-name-input = name;
+                                root.pending-delete-preset = "";
+                                root.hex-dirty = false;
+                                root.apply-color-preset(name);
+                            }
+                        }
+                    }
+                }
+            }
+            if root.pending-delete-preset != "" && root.kbd-color-supported : Rectangle {
+                background: #3b1313;
+                border-radius: Theme.r-sm;
+                border-width: 1px;
+                border-color: Theme.danger-btn;
+                HorizontalLayout {
+                    padding: 10px;
+                    spacing: 8px;
+                    alignment: space-between;
+                    Text {
+                        text: "Delete color preset '" + root.pending-delete-preset + "' from OmenMon.xml?";
+                        color: Theme.danger-text;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        horizontal-stretch: 0;
+                        ActionChip {
+                            text: "Confirm Delete";
+                            active: true;
+                            active-accent: Theme.danger-btn;
+                            clicked => {
+                                root.delete-color-preset(root.pending-delete-preset);
+                                root.pending-delete-preset = "";
+                                root.selected-preset-name = "";
+                                root.preset-name-input = "";
+                            }
+                        }
+                        ActionChip {
+                            text: "Cancel";
+                            clicked => {
+                                root.pending-delete-preset = "";
+                            }
+                        }
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                AuroraInput {
+                    enabled: root.kbd-color-supported;
+                    placeholder-text: "Preset name to save or overwrite...";
+                    text <=> root.preset-name-input;
+                    edited(_) => {
+                        root.pending-delete-preset = "";
+                    }
+                    accepted(n) => {
+                        if n != "" {
+                            root.save-color-preset(n, root.hex-dirty ? root.hex-input : "");
+                            root.selected-preset-name = n;
+                            root.pending-delete-preset = "";
+                            root.hex-dirty = false;
+                        }
+                    }
+                }
+                AuroraButton {
+                    text: "Save Preset";
+                    primary: true;
+                    enabled: root.kbd-color-supported && root.preset-name-input != "";
+                    clicked => {
+                        if root.preset-name-input != "" {
+                            root.save-color-preset(root.preset-name-input, root.hex-dirty ? root.hex-input : "");
+                            root.selected-preset-name = root.preset-name-input;
+                            root.pending-delete-preset = "";
+                            root.hex-dirty = false;
+                        }
+                    }
+                }
+                AuroraButton {
+                    text: (root.pending-delete-preset != "" && root.pending-delete-preset == root.selected-preset-name)
+                        ? "Confirm Delete"
+                        : "Delete Selected";
+                    danger: true;
+                    enabled: root.kbd-color-supported
+                        && root.selected-preset-name != ""
+                        && root.preset-name-input != ""
+                        && root.preset-name-input == root.selected-preset-name;
+                    clicked => {
+                        if root.pending-delete-preset == root.selected-preset-name {
+                            root.delete-color-preset(root.selected-preset-name);
+                            root.pending-delete-preset = "";
+                            root.selected-preset-name = "";
+                            root.preset-name-input = "";
+                        } else {
+                            root.pending-delete-preset = root.selected-preset-name;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Card 3: Collapsed-by-default Experimental Firmware Effects (AnimTable 0x07)
+    Card {
+        VerticalLayout {
+            padding: 14px;
+            spacing: 10px;
+
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: 8px;
+                VerticalLayout {
+                    spacing: 3px;
+                    horizontal-stretch: 1;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        Text {
+                            text: "Experimental Firmware Effects (AnimTable 0x07)";
+                            color: Theme.fg-1;
+                            font-size: 13px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                        PillBadge {
+                            text: root.kbd-anim-supported ? "SUPPORTED" : "EXPERIMENTAL";
+                            accent: root.kbd-anim-supported ? Theme.aurora-1 : Theme.warn;
+                        }
+                    }
+                    Text {
+                        text: root.advanced-mode
+                            ? "Most HP 4-zone BIOS firmwares ignore AnimTable (0x07) writes and do not expose brightness or animation readback."
+                            : "Enable Advanced Mode in Settings to reveal experimental BIOS AnimTable (0x07) controls (ignored by most HP 4-zone firmwares).";
+                        color: Theme.fg-2;
+                        font-size: 10px;
+                        wrap: word-wrap;
+                    }
+                }
+                if root.advanced-mode : VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    ActionChip {
+                        text: root.show-experimental-anim ? "Hide" : "Show";
+                        active: root.show-experimental-anim;
+                        active-accent: Theme.warn;
+                        clicked => { root.show-experimental-anim = !root.show-experimental-anim; }
+                    }
+                }
+            }
+
+            if root.advanced-mode && root.show-experimental-anim : VerticalLayout {
+                spacing: 10px;
+
+                Rectangle {
+                    background: #2b1f09;
+                    border-radius: Theme.r-sm;
+                    border-width: 1px;
+                    border-color: Theme.warn.transparentize(35%);
+                    HorizontalLayout {
+                        padding: 10px;
+                        Text {
+                            text: root.kbd-anim-supported
+                                ? "Note: AnimTable (0x07) firmware effects are experimental; verify physical keyboard behavior after applying."
+                                : "Warning: HP 4-zone BIOS WMI AnimTable (0x07) is reported unsupported and is a known firmware no-op on most Omen/Victus laptops. Brightness and effect state are verified via readback and are not persisted by BIOS.";
+                            color: Theme.warn-text;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 12px;
+                    Text {
+                        text: "Brightness: " + root.backlight-brightness + "%";
+                        color: (root.kbd-color-supported && (root.kbd-anim-supported || root.advanced-mode)) ? Theme.fg-1 : Theme.fg-3;
+                        width: 118px;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                    }
+                    br-slider := AuroraSlider {
+                        enabled: root.kbd-color-supported && (root.kbd-anim-supported || root.advanced-mode);
+                        minimum: 0;
+                        maximum: 100;
+                        step: 1;
+                        value <=> root.brightness-slider-val;
+                        fill-brush: Theme.aurora-1;
+                        dragging-changed(_) => { root.brightness-slider-dragging = br-slider.dragging; }
+                        changed(v) => { root.backlight-brightness = Math.round(v); }
+                        committed(v) => {
+                            root.backlight-brightness = Math.round(v);
+                            root.set-brightness(root.backlight-brightness);
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    Text {
+                        text: "Effect:";
+                        color: (root.kbd-color-supported && (root.kbd-anim-supported || root.advanced-mode)) ? Theme.fg-2 : Theme.fg-3;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                    }
+                    ActionChip { text: "Static"; enabled: root.kbd-color-supported && (root.kbd-anim-supported || root.advanced-mode); active: root.anim-mode == 0; clicked => { root.anim-mode = 0; root.set-animation(0, root.anim-speed); } }
+                    ActionChip { text: "Breathing"; enabled: root.kbd-color-supported && (root.kbd-anim-supported || root.advanced-mode); active: root.anim-mode == 1; clicked => { root.anim-mode = 1; root.set-animation(1, root.anim-speed); } }
+                    ActionChip { text: "Color Cycle"; enabled: root.kbd-color-supported && (root.kbd-anim-supported || root.advanced-mode); active: root.anim-mode == 2; clicked => { root.anim-mode = 2; root.set-animation(2, root.anim-speed); } }
+                    ActionChip { text: "Wave"; enabled: root.kbd-color-supported && (root.kbd-anim-supported || root.advanced-mode); active: root.anim-mode == 3; clicked => { root.anim-mode = 3; root.set-animation(3, root.anim-speed); } }
+                }
+
+                if root.anim-mode != 0 : HorizontalLayout {
+                    spacing: 12px;
+                    Text {
+                        text: "Effect Speed: " + root.anim-speed + "%";
+                        color: (root.kbd-color-supported && (root.kbd-anim-supported || root.advanced-mode)) ? Theme.fg-1 : Theme.fg-3;
+                        width: 118px;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                    }
+                    anim-slider := AuroraSlider {
+                        enabled: root.kbd-color-supported && (root.kbd-anim-supported || root.advanced-mode);
+                        minimum: 0;
+                        maximum: 100;
+                        step: 1;
+                        value <=> root.anim-speed-val;
+                        fill-brush: Theme.aurora-2;
+                        dragging-changed(_) => { root.anim-slider-dragging = anim-slider.dragging; }
+                        changed(v) => { root.anim-speed = Math.round(v); }
+                        committed(v) => {
+                            root.anim-speed = Math.round(v);
+                            root.set-animation(root.anim-mode, root.anim-speed);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

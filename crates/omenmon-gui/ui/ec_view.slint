@@ -1,0 +1,261 @@
+import { Theme } from "theme.slint";
+import { Card, ActionChip, AuroraButton, AuroraCheckBox, AuroraInput, EcByteCell, EcTraceRow } from "common.slint";
+
+export component EcRegistersView inherits VerticalLayout {
+    in property <bool> ec-available: false;
+    in property <bool> in-resume-grace: false;
+    in property <[EcByteCell]> ec-bytes;
+    in property <[EcTraceRow]> ec-trace-rows;
+    in property <string> ec-last-read-str: "--";
+
+    in-out property <bool> ec-dump-paused: false;
+    in-out property <int> selected-ec-addr: -1;
+    in-out property <string> input-reg-hex: "57";
+    in-out property <string> input-val-hex: "00";
+    in-out property <bool> unlock-ec-writes: false;
+
+    callback refresh-ec-dump();
+    callback set-ec-dump-paused(bool);
+    callback ec-read-hex(string);
+    callback ec-write-hex(string, string);
+    callback select-ec-register(int);
+
+    spacing: 14px;
+    alignment: start;
+
+    Card {
+        vertical-stretch: 0;
+        VerticalLayout {
+            padding: 14px;
+            spacing: 10px;
+
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: 8px;
+                VerticalLayout {
+                    spacing: 2px;
+                    horizontal-stretch: 1;
+                    Text {
+                        text: "Live 16x16 Embedded Controller (EC) Hex Map";
+                        color: Theme.fg-0;
+                        font-size: 14px;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: root.ec-available
+                            ? (root.ec-dump-paused
+                                ? "Live dump paused (1 Hz throttled when active). Click any cell to read. Last read: " + root.ec-last-read-str
+                                : "Changed bytes highlight in amber (1 Hz poll). Click any cell to inspect. Last read: " + root.ec-last-read-str)
+                            : "EC unavailable — run as Administrator with PawnIO installed to inspect live registers.";
+                        color: root.ec-available ? Theme.fg-2 : Theme.warn-soft;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        ActionChip {
+                            text: root.ec-dump-paused ? "Resume Live Dump" : "Pause Live Dump";
+                            active: root.ec-dump-paused;
+                            active-accent: Theme.warn;
+                            enabled: root.ec-available;
+                            clicked => {
+                                root.ec-dump-paused = !root.ec-dump-paused;
+                                root.set-ec-dump-paused(root.ec-dump-paused);
+                            }
+                        }
+                        AuroraButton {
+                            text: "Refresh Dump";
+                            enabled: root.ec-available;
+                            clicked => { root.refresh-ec-dump(); }
+                        }
+                    }
+                }
+            }
+
+            if root.ec-bytes.length != 256 : Text {
+                text: "Waiting for 256-byte EC snapshot (click Refresh Dump to sample live EC memory)...";
+                color: Theme.fg-2;
+                font-family: Theme.font-mono;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+
+            if root.ec-bytes.length == 256 : VerticalLayout {
+                spacing: 3px;
+
+                // Column headers
+                HorizontalLayout {
+                    spacing: 3px;
+                    Text { text: "    "; font-family: Theme.font-mono; font-size: 10px; width: 34px; horizontal-stretch: 0; }
+                    for col in ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F"] : Rectangle {
+                        horizontal-stretch: 1;
+                        height: 16px;
+                        Text {
+                            text: "0" + col;
+                            color: Theme.fg-3;
+                            font-family: Theme.font-mono;
+                            font-size: 10px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                // 16 rows x 16 cols (safely guarded by ec-bytes.length == 256)
+                for row in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] : HorizontalLayout {
+                    spacing: 3px;
+                    Text {
+                        text: row == 0 ? "0x00" : row == 1 ? "0x10" : row == 2 ? "0x20" : row == 3 ? "0x30" :
+                              row == 4 ? "0x40" : row == 5 ? "0x50" : row == 6 ? "0x60" : row == 7 ? "0x70" :
+                              row == 8 ? "0x80" : row == 9 ? "0x90" : row == 10 ? "0xA0" : row == 11 ? "0xB0" :
+                              row == 12 ? "0xC0" : row == 13 ? "0xD0" : row == 14 ? "0xE0" : "0xF0";
+                        color: Theme.fg-3;
+                        font-family: Theme.font-mono;
+                        font-size: 10px;
+                        width: 34px;
+                        horizontal-stretch: 0;
+                        vertical-alignment: center;
+                    }
+                    for col in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] : Rectangle {
+                        property <int> idx: row * 16 + col;
+                        property <bool> is-selected: root.selected-ec-addr == idx;
+                        horizontal-stretch: 1;
+                        height: 19px;
+                        border-radius: 3px;
+                        background: is-selected
+                            ? Theme.aurora-1.transparentize(82%)
+                            : (root.ec-bytes[idx].changed
+                                ? #78350f
+                                : (cell-touch.has-hover ? Theme.bg-3 : Theme.bg-0));
+                        border-width: (is-selected || root.ec-bytes[idx].changed) ? 1px : 0px;
+                        border-color: is-selected ? Theme.aurora-1 : Theme.warn;
+                        cell-touch := TouchArea {
+                            enabled: root.ec-available;
+                            mouse-cursor: root.ec-available ? pointer : default;
+                            clicked => {
+                                root.selected-ec-addr = idx;
+                                root.select-ec-register(idx);
+                            }
+                        }
+                        Text {
+                            text: root.ec-bytes[idx].hex;
+                            color: is-selected
+                                ? Theme.aurora-1
+                                : (root.ec-bytes[idx].changed
+                                    ? #fef08a
+                                    : (root.ec-bytes[idx].hex == "00" ? Theme.fg-3 : Theme.fg-1));
+                            font-family: Theme.font-mono;
+                            font-size: 10px;
+                            font-weight: is-selected ? 700 : 400;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Guarded Manual EC Read/Write
+    Card {
+        vertical-stretch: 0;
+        VerticalLayout {
+            padding: 14px;
+            spacing: 10px;
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: 8px;
+                Text {
+                    text: "Guarded Manual EC Register Read / Write";
+                    color: Theme.fg-0;
+                    font-size: 13px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: "Last read: " + root.ec-last-read-str;
+                    color: Theme.aurora-1;
+                    font-family: Theme.font-mono;
+                    font-size: 11px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                Text { text: "Register (hex): 0x"; color: Theme.fg-2; font-family: Theme.font-mono; font-size: 12px; width: 132px; vertical-alignment: center; }
+                AuroraInput {
+                    width: 68px;
+                    horizontal-stretch: 0;
+                    enabled: root.ec-available;
+                    text <=> root.input-reg-hex;
+                    accepted(r) => { root.ec-read-hex(r); }
+                }
+                AuroraButton {
+                    text: "Read Byte";
+                    enabled: root.ec-available;
+                    clicked => { root.ec-read-hex(root.input-reg-hex); }
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                Text { text: "Write Value: 0x"; color: Theme.fg-2; font-family: Theme.font-mono; font-size: 12px; width: 132px; vertical-alignment: center; }
+                AuroraInput {
+                    width: 68px;
+                    horizontal-stretch: 0;
+                    enabled: root.ec-available;
+                    text <=> root.input-val-hex;
+                    accepted(v) => {
+                        if root.unlock-ec-writes && root.ec-available && !root.in-resume-grace {
+                            root.ec-write-hex(root.input-reg-hex, v);
+                        }
+                    }
+                }
+                AuroraCheckBox {
+                    text: "Unlock Raw Write (Advanced)";
+                    checked <=> root.unlock-ec-writes;
+                }
+                AuroraButton {
+                    text: "Write Byte";
+                    danger: true;
+                    enabled: root.unlock-ec-writes && root.ec-available && !root.in-resume-grace;
+                    clicked => { root.ec-write-hex(root.input-reg-hex, root.input-val-hex); }
+                }
+            }
+        }
+    }
+
+    // EcTrace Ring Buffer Viewer
+    Card {
+        vertical-stretch: 0;
+        VerticalLayout {
+            padding: 14px;
+            spacing: 8px;
+            Text {
+                text: "Recent EC I/O Trace (Last 24 Operations)";
+                color: Theme.fg-0;
+                font-size: 13px;
+                font-weight: 700;
+            }
+            if root.ec-trace-rows.length == 0 : Text {
+                text: "No EC I/O trace entries recorded yet.";
+                color: Theme.fg-3;
+                font-size: 11px;
+            }
+            for row in root.ec-trace-rows : HorizontalLayout {
+                spacing: 12px;
+                Text { text: row.delta; color: Theme.fg-3; font-family: Theme.font-mono; font-size: 11px; width: 70px; }
+                Text { text: row.op; color: row.op == "WRITE" ? Theme.danger-soft : Theme.aurora-1; font-family: Theme.font-mono; font-size: 11px; width: 52px; }
+                Text { text: row.reg; color: Theme.aurora-2; font-family: Theme.font-mono; font-size: 11px; width: 52px; }
+                Text { text: row.val; color: Theme.fg-1; font-family: Theme.font-mono; font-size: 11px; }
+            }
+        }
+    }
+}

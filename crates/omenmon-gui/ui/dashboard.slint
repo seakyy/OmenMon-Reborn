@@ -1,0 +1,800 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Card, StatCard, ModeButton, ActionChip, PillBadge, AuroraSlider, SensorItem } from "common.slint";
+
+export component DashboardView inherits VerticalLayout {
+    in property <bool> compact-layout: false;
+    in property <bool> has-max-fan-freeze: false;
+    in property <bool> unknown-model: false;
+    in property <string> board-id: "?";
+    in property <string> power-source: "AC Adapter";
+    in property <string> active-guards-summary: "Glitch + AC Guard";
+    in property <string> temp-policy-label: "CPU Package (EC + BIOS Peak)";
+    in property <string> status-message: "";
+
+    in property <int> fan-countdown-secs: -1;
+    in property <string> adapter-status-str: "";
+    in property <bool> adapter-ok: true;
+    in property <bool> throttling-active: false;
+
+    in property <string> temp-unit: "°C";
+    in property <string> cpu-temp-str: "--";
+    in property <float> cpu-temp-progress: 0.0;
+    in property <string> cpu-temp-spark-line: "";
+    in property <string> cpu-temp-spark-fill: "";
+    in property <string> gpu-temp-str: "N/A";
+    in property <float> gpu-temp-progress: 0.0;
+    in property <string> gpu-temp-spark-line: "";
+    in property <string> gpu-temp-spark-fill: "";
+    in property <bool> gpu-parked: true;
+    in property <bool> gpu-temp-observed: false;
+    in property <string> cpu-rpm-str: "0";
+    in property <float> cpu-rpm-progress: 0.0;
+    in property <string> cpu-rpm-spark-line: "";
+    in property <string> cpu-rpm-spark-fill: "";
+    in property <string> gpu-rpm-str: "0";
+    in property <float> gpu-rpm-progress: 0.0;
+    in property <string> gpu-rpm-spark-line: "";
+    in property <string> gpu-rpm-spark-fill: "";
+    in property <int> fan-rpm-scale: 5500;
+
+    in property <[SensorItem]> sensors;
+    in-out property <bool> show-all-sensors: false;
+
+    in property <string> current-fan-mode: "Default";
+    in property <bool> is-fan-max: false;
+    in property <bool> is-fan-off: false;
+    in property <bool> manual-override-active: false;
+    in property <string> active-fan-program: "";
+    in property <[string]> fan-program-names;
+
+    in-out property <bool> manual-fan-linked: true;
+    in-out property <int> manual-fan-percent: 0;
+    in-out property <int> manual-fan-cpu-percent: 0;
+    in-out property <int> manual-fan-gpu-percent: 0;
+    in-out property <bool> manual-fan-dragging: false;
+    in-out property <float> manual-cpu-slider-val: 0;
+    in-out property <float> manual-gpu-slider-val: 0;
+
+    in property <int> fan-level-cpu: 0;
+    in property <int> fan-level-gpu: 0;
+    in property <int> fan-writable-ceiling: 55;
+
+    init => {
+        root.manual-fan-dragging = false;
+        if root.manual-fan-cpu-percent == 0 && root.manual-fan-gpu-percent == 0 && root.manual-fan-percent > 0 {
+            root.manual-fan-cpu-percent = root.manual-fan-percent;
+            root.manual-fan-gpu-percent = root.manual-fan-percent;
+        }
+        root.manual-cpu-slider-val = root.manual-fan-cpu-percent;
+        root.manual-gpu-slider-val = root.manual-fan-gpu-percent;
+    }
+
+    changed manual-fan-percent => {
+        if root.manual-fan-linked {
+            if root.manual-fan-cpu-percent != root.manual-fan-percent {
+                root.manual-fan-cpu-percent = root.manual-fan-percent;
+            }
+            if root.manual-fan-gpu-percent != root.manual-fan-percent {
+                root.manual-fan-gpu-percent = root.manual-fan-percent;
+            }
+        }
+    }
+
+    changed manual-fan-cpu-percent => {
+        if Math.round(root.manual-cpu-slider-val) != root.manual-fan-cpu-percent {
+            root.manual-cpu-slider-val = root.manual-fan-cpu-percent;
+        }
+    }
+
+    changed manual-fan-gpu-percent => {
+        if Math.round(root.manual-gpu-slider-val) != root.manual-fan-gpu-percent {
+            root.manual-gpu-slider-val = root.manual-fan-gpu-percent;
+        }
+    }
+
+    callback set-fan-mode(string);
+    callback toggle-fan-max();
+    callback request-fan-max-confirm();
+    callback toggle-fan-off();
+    callback set-manual-fan-percent(int);
+    callback set-manual-fan-percents(int, int);
+    callback run-fan-program(string);
+    callback stop-fan-program();
+    callback run-autodetect();
+    callback open-autocal-dialog();
+    callback open-contribute-dialog();
+    callback toggle-show-all-sensors(bool);
+
+    spacing: 11px;
+
+    // Active-State Summary Strip (wraps cleanly on compact widths with XFCD / Adapter / Throttling pills)
+    VerticalLayout {
+        spacing: 6px;
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            PillBadge {
+                text: root.active-fan-program != ""
+                    ? "Cooling: Program (" + root.active-fan-program + ")"
+                    : (root.is-fan-max
+                        ? (root.has-max-fan-freeze ? "Cooling: Safe Max (98%)" : "Cooling: Max Fan (100%)")
+                        : (root.is-fan-off
+                            ? "Cooling: Fan Off"
+                            : (root.manual-override-active
+                                ? (root.manual-fan-cpu-percent == root.manual-fan-gpu-percent
+                                    ? "Cooling: Manual (" + root.manual-fan-cpu-percent + "%)"
+                                    : "Cooling: Manual (" + root.manual-fan-cpu-percent + "% / " + root.manual-fan-gpu-percent + "%)")
+                                : "Cooling: " + root.current-fan-mode + " Mode")));
+                accent: root.is-fan-max ? Theme.danger-btn : (root.active-fan-program != "" ? Theme.aurora-1 : Theme.aurora-2);
+            }
+            PillBadge {
+                text: "Power: " + root.power-source;
+                accent: Theme.fg-2;
+            }
+            if !root.compact-layout && root.active-guards-summary != "" : PillBadge {
+                text: "Guards: " + root.active-guards-summary;
+                accent: Theme.aurora-1;
+            }
+        }
+
+        if (root.compact-layout && root.active-guards-summary != "")
+            || root.fan-countdown-secs >= 0
+            || root.adapter-status-str != ""
+            || root.throttling-active : HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            if root.compact-layout && root.active-guards-summary != "" : PillBadge {
+                text: "Guards: " + root.active-guards-summary;
+                accent: Theme.aurora-1;
+            }
+            if root.fan-countdown-secs >= 0 : PillBadge {
+                text: "Countdown: " + root.fan-countdown-secs + "s";
+                accent: Theme.aurora-2;
+            }
+            if root.adapter-status-str != "" : PillBadge {
+                text: "Adapter: " + root.adapter-status-str;
+                accent: root.adapter-ok ? Theme.aurora-1 : Theme.warn;
+            }
+            if root.throttling-active : PillBadge {
+                text: "THROTTLING";
+                accent: Theme.danger-btn;
+            }
+        }
+    }
+
+    // Unknown model prompt bar (stacked cleanly so 880px never clips)
+    if root.unknown-model : Rectangle {
+        background: #132145;
+        border-radius: Theme.r-sm;
+        border-width: 1px;
+        border-color: Theme.aurora-2;
+        VerticalLayout {
+            padding: 12px;
+            spacing: 8px;
+            Text {
+                text: "Motherboard " + root.board-id + " is not in the built-in profile database yet. Run a safe read-only scan or auto-calibrate fan sensors.";
+                color: #dbeafe;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                ActionChip {
+                    text: "Auto-Detect (Read-Only)";
+                    active: true;
+                    clicked => { root.run-autodetect(); }
+                }
+                ActionChip {
+                    text: "Auto-Calibrate";
+                    clicked => { root.open-autocal-dialog(); }
+                }
+                ActionChip {
+                    text: "Contribute HW Data";
+                    clicked => { root.open-contribute-dialog(); }
+                }
+            }
+        }
+    }
+
+    // 2x2 Primary Telemetry Gauges with IoMon figures, 60s Sparklines & Aurora Gradients
+    HorizontalLayout {
+        spacing: 12px;
+        StatCard {
+            title: "CPU TEMPERATURE";
+            value: root.cpu-temp-str;
+            unit: root.cpu-temp-str == "--" ? "" : root.temp-unit;
+            progress: root.cpu-temp-progress;
+            accent-color: root.cpu-temp-progress > 0.8 ? Theme.danger : (root.cpu-temp-progress > 0.65 ? Theme.hot : Theme.aurora-1);
+            bar-brush: Theme.temp-bar-grad;
+            show-sparkline: true;
+            spark-line: root.cpu-temp-spark-line;
+            spark-fill: root.cpu-temp-spark-fill;
+            spark-color: root.cpu-temp-progress > 0.8 ? Theme.danger : (root.cpu-temp-progress > 0.65 ? Theme.hot : Theme.aurora-1);
+            spark-empty-label: "60s CPU thermal";
+            subtitle: root.cpu-temp-progress > 0.85 ? "High Thermal Load" : root.temp-policy-label;
+        }
+        StatCard {
+            title: "GPU TEMPERATURE";
+            value: root.gpu-parked ? "N/A" : root.gpu-temp-str;
+            unit: root.gpu-parked ? "" : root.temp-unit;
+            badge: root.gpu-parked ? "ASLEEP" : "ACTIVE";
+            badge-color: root.gpu-parked ? Theme.fg-3 : Theme.aurora-2;
+            progress: root.gpu-parked ? 0.0 : root.gpu-temp-progress;
+            accent-color: root.gpu-temp-progress > 0.8 ? Theme.danger : (root.gpu-temp-progress > 0.65 ? Theme.hot : Theme.aurora-2);
+            bar-brush: Theme.temp-bar-grad;
+            show-sparkline: true;
+            spark-line: root.gpu-parked ? "" : root.gpu-temp-spark-line;
+            spark-fill: root.gpu-parked ? "" : root.gpu-temp-spark-fill;
+            spark-color: root.gpu-temp-progress > 0.8 ? Theme.danger : (root.gpu-temp-progress > 0.65 ? Theme.hot : Theme.aurora-2);
+            spark-empty-label: root.gpu-parked ? "dGPU asleep" : "60s GPU thermal";
+            subtitle: root.gpu-parked ? "Discrete GPU Asleep (Power Saving)" : "Discrete Graphics Core";
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 12px;
+        StatCard {
+            title: "CPU FAN SPEED";
+            value: root.cpu-rpm-str;
+            unit: "RPM";
+            progress: root.cpu-rpm-progress;
+            accent-color: Theme.aurora-1;
+            bar-brush: Theme.cpu-bar-grad;
+            show-sparkline: true;
+            spark-line: root.cpu-rpm-spark-line;
+            spark-fill: root.cpu-rpm-spark-fill;
+            spark-color: Theme.aurora-1;
+            spark-empty-label: "60s CPU RPM";
+            subtitle: Math.round(root.fan-level-cpu * 100 / Math.max(1, root.fan-writable-ceiling))
+                + "% (L" + root.fan-level-cpu + "/" + root.fan-writable-ceiling
+                + " · " + Math.max(1, root.fan-rpm-scale) + " max)";
+        }
+        StatCard {
+            title: "GPU FAN SPEED";
+            value: root.gpu-rpm-str;
+            unit: "RPM";
+            progress: root.gpu-rpm-progress;
+            accent-color: Theme.warm-dark;
+            bar-brush: Theme.gpu-bar-grad;
+            show-sparkline: true;
+            spark-line: root.gpu-rpm-spark-line;
+            spark-fill: root.gpu-rpm-spark-fill;
+            spark-color: Theme.warm-dark;
+            spark-empty-label: "60s GPU RPM";
+            subtitle: Math.round(root.fan-level-gpu * 100 / Math.max(1, root.fan-writable-ceiling))
+                + "% (L" + root.fan-level-gpu + "/" + root.fan-writable-ceiling
+                + " · " + Math.max(1, root.fan-rpm-scale) + " max)";
+        }
+    }
+
+    // Cooling & Fan Control Card (3-tier hierarchy: BIOS Modes, Fan Programs, Independent/Linked Manual Override)
+    Card {
+        VerticalLayout {
+            padding: 13px;
+            spacing: 10px;
+
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: 8px;
+                VerticalLayout {
+                    spacing: 2px;
+                    horizontal-stretch: 1;
+                    Text {
+                        text: "Cooling & Fan Control";
+                        color: Theme.fg-0;
+                        font-size: 14px;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: root.active-fan-program != ""
+                            ? "Custom Fan Program '" + root.active-fan-program + "' is actively controlling fan speeds."
+                            : (root.manual-override-active
+                                ? "Manual speed override active. Click a preset mode or Return to Auto to restore automatic curves."
+                                : (root.has-max-fan-freeze
+                                    ? "Freeze-safe limit active: max manual speed capped at 98% (Level " + root.fan-writable-ceiling + "/55) on board " + root.board-id + "."
+                                    : "Choose a 1-click cooling preset, activate a custom fan curve, or adjust manual speeds below."));
+                        color: root.has-max-fan-freeze ? Theme.warn-soft : Theme.fg-2;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                }
+                if root.active-fan-program != "" || root.is-fan-max || root.is-fan-off || root.manual-override-active : VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    ActionChip {
+                        text: "Return to Auto";
+                        active: true;
+                        clicked => { root.set-fan-mode("Default"); }
+                    }
+                }
+            }
+
+            // Tier 1: 4 BIOS Cooling Modes
+            HorizontalLayout {
+                spacing: 8px;
+                ModeButton {
+                    text: "Default";
+                    subtext: "Balanced Auto";
+                    active: root.current-fan-mode == "Default" && !root.is-fan-max && !root.is-fan-off && !root.manual-override-active && root.active-fan-program == "";
+                    clicked => { root.set-fan-mode("Default"); }
+                }
+                ModeButton {
+                    text: "Performance";
+                    subtext: "Max Power";
+                    active: root.current-fan-mode == "Performance" && !root.is-fan-max && !root.is-fan-off && !root.manual-override-active && root.active-fan-program == "";
+                    clicked => { root.set-fan-mode("Performance"); }
+                }
+                ModeButton {
+                    text: "Cool";
+                    subtext: "Lower Temps";
+                    active: root.current-fan-mode == "Cool" && !root.is-fan-max && !root.is-fan-off && !root.manual-override-active && root.active-fan-program == "";
+                    clicked => { root.set-fan-mode("Cool"); }
+                }
+                ModeButton {
+                    text: "Quiet";
+                    subtext: "Low Noise";
+                    active: root.current-fan-mode == "Quiet" && !root.is-fan-max && !root.is-fan-off && !root.manual-override-active && root.active-fan-program == "";
+                    clicked => { root.set-fan-mode("Quiet"); }
+                }
+            }
+
+            // Tier 2: Custom Fan Programs + Quick Emergency Overrides (stacks cleanly at <960px to prevent 880px overflow!)
+            if !root.compact-layout : HorizontalLayout {
+                spacing: 8px;
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    horizontal-stretch: 1;
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        Text {
+                            text: "Fan Curves:";
+                            color: Theme.fg-2;
+                            font-size: 12px;
+                        }
+                    }
+                    if root.fan-program-names.length <= 3 : VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+                            for pname in root.fan-program-names : ActionChip {
+                                text: pname;
+                                active: root.active-fan-program == pname;
+                                clicked => { root.run-fan-program(pname); }
+                            }
+                            if root.active-fan-program != "" : ActionChip {
+                                text: "Stop";
+                                clicked => { root.stop-fan-program(); }
+                            }
+                        }
+                    }
+                    if root.fan-program-names.length > 3 : ScrollView {
+                        height: 30px;
+                        min-width: 100px;
+                        horizontal-stretch: 1;
+                        vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+                        HorizontalLayout {
+                            height: 28px;
+                            spacing: 6px;
+                            alignment: start;
+                            for pname in root.fan-program-names : ActionChip {
+                                text: pname;
+                                active: root.active-fan-program == pname;
+                                clicked => { root.run-fan-program(pname); }
+                            }
+                            if root.active-fan-program != "" : ActionChip {
+                                text: "Stop";
+                                clicked => { root.stop-fan-program(); }
+                            }
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: end;
+                        ActionChip {
+                            text: root.has-max-fan-freeze ? "Max Fan (Safe 98%)" : "Max Fan (100%)";
+                            active: root.is-fan-max;
+                            active-accent: Theme.danger-btn;
+                            clicked => {
+                                if root.has-max-fan-freeze && !root.is-fan-max {
+                                    root.request-fan-max-confirm();
+                                } else {
+                                    root.toggle-fan-max();
+                                }
+                            }
+                        }
+                        ActionChip {
+                            text: "Fan Off (0 RPM)";
+                            active: root.is-fan-off;
+                            active-accent: Theme.aurora-3;
+                            clicked => { root.toggle-fan-off(); }
+                        }
+                    }
+                }
+            }
+
+            if root.compact-layout : VerticalLayout {
+                spacing: 8px;
+                HorizontalLayout {
+                    spacing: 6px;
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        Text { text: "Fan Curves:"; color: Theme.fg-2; font-size: 12px; }
+                    }
+                    if root.fan-program-names.length <= 3 : VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+                            for pname in root.fan-program-names : ActionChip {
+                                text: pname;
+                                active: root.active-fan-program == pname;
+                                clicked => { root.run-fan-program(pname); }
+                            }
+                            if root.active-fan-program != "" : ActionChip {
+                                text: "Stop";
+                                clicked => { root.stop-fan-program(); }
+                            }
+                        }
+                    }
+                    if root.fan-program-names.length > 3 : ScrollView {
+                        height: 30px;
+                        min-width: 100px;
+                        horizontal-stretch: 1;
+                        vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+                        HorizontalLayout {
+                            height: 28px;
+                            spacing: 6px;
+                            alignment: start;
+                            for pname in root.fan-program-names : ActionChip {
+                                text: pname;
+                                active: root.active-fan-program == pname;
+                                clicked => { root.run-fan-program(pname); }
+                            }
+                            if root.active-fan-program != "" : ActionChip {
+                                text: "Stop";
+                                clicked => { root.stop-fan-program(); }
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+                    ActionChip {
+                        text: root.has-max-fan-freeze ? "Max Fan (Safe 98%)" : "Max Fan (100%)";
+                        active: root.is-fan-max;
+                        active-accent: Theme.danger-btn;
+                        clicked => {
+                            if root.has-max-fan-freeze && !root.is-fan-max {
+                                root.request-fan-max-confirm();
+                            } else {
+                                root.toggle-fan-max();
+                            }
+                        }
+                    }
+                    ActionChip {
+                        text: "Fan Off (0 RPM)";
+                        active: root.is-fan-off;
+                        active-accent: Theme.aurora-3;
+                        clicked => { root.toggle-fan-off(); }
+                    }
+                }
+            }
+
+            // Tier 3: Independent CPU & GPU Manual Fan Sliders with Link Toggle
+            VerticalLayout {
+                spacing: 6px;
+                HorizontalLayout {
+                    alignment: space-between;
+                    spacing: 8px;
+                    Text {
+                        text: "Manual Fan Speed Override";
+                        color: Theme.fg-1;
+                        font-size: 12px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: end;
+                        ActionChip {
+                            text: root.manual-fan-linked ? "Linked: CPU+GPU" : "Independent: CPU / GPU";
+                            active: root.manual-fan-linked;
+                            active-accent: Theme.aurora-2;
+                            clicked => {
+                                root.manual-fan-linked = !root.manual-fan-linked;
+                                if root.manual-fan-linked {
+                                    root.manual-fan-gpu-percent = root.manual-fan-cpu-percent;
+                                    root.manual-gpu-slider-val = root.manual-fan-cpu-percent;
+                                    root.manual-fan-percent = root.manual-fan-cpu-percent;
+                                }
+                            }
+                        }
+                        ActionChip {
+                            text: "Apply";
+                            active: root.manual-override-active;
+                            clicked => {
+                                root.manual-fan-dragging = false;
+                                root.set-manual-fan-percents(root.manual-fan-cpu-percent, root.manual-fan-gpu-percent);
+                            }
+                        }
+                    }
+                }
+
+                // CPU Manual Fan Slider
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text {
+                        text: "CPU";
+                        color: Theme.aurora-1;
+                        font-family: Theme.font-mono;
+                        font-size: 11px;
+                        font-weight: 700;
+                        width: 30px;
+                        vertical-alignment: center;
+                    }
+                    cpu-slider := AuroraSlider {
+                        minimum: 0;
+                        maximum: 100;
+                        step: 1;
+                        value <=> root.manual-cpu-slider-val;
+                        fill-brush: Theme.cpu-bar-grad;
+                        dragging-changed(_) => {
+                            root.manual-fan-dragging = cpu-slider.dragging || gpu-slider.dragging;
+                        }
+                        changed(val) => {
+                            root.manual-fan-cpu-percent = Math.round(val);
+                            if root.manual-fan-linked {
+                                root.manual-fan-gpu-percent = root.manual-fan-cpu-percent;
+                                root.manual-gpu-slider-val = root.manual-fan-cpu-percent;
+                                root.manual-fan-percent = root.manual-fan-cpu-percent;
+                            } else {
+                                root.manual-fan-percent = Math.max(root.manual-fan-cpu-percent, root.manual-fan-gpu-percent);
+                            }
+                        }
+                        committed(val) => {
+                            root.manual-fan-cpu-percent = Math.round(val);
+                            if root.manual-fan-linked {
+                                root.manual-fan-gpu-percent = root.manual-fan-cpu-percent;
+                                root.manual-gpu-slider-val = root.manual-fan-cpu-percent;
+                                root.manual-fan-percent = root.manual-fan-cpu-percent;
+                            } else {
+                                root.manual-fan-percent = Math.max(root.manual-fan-cpu-percent, root.manual-fan-gpu-percent);
+                            }
+                            root.set-manual-fan-percents(root.manual-fan-cpu-percent, root.manual-fan-gpu-percent);
+                        }
+                    }
+                    Text {
+                        text: root.manual-fan-cpu-percent + "% (L"
+                            + Math.round(root.manual-fan-cpu-percent * root.fan-writable-ceiling / 100)
+                            + "/" + root.fan-writable-ceiling + ")";
+                        color: Theme.fg-0;
+                        font-family: Theme.font-mono;
+                        font-size: 11px;
+                        font-weight: 700;
+                        width: 108px;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+                }
+
+                // GPU Manual Fan Slider
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text {
+                        text: "GPU";
+                        color: Theme.gpu-curve;
+                        font-family: Theme.font-mono;
+                        font-size: 11px;
+                        font-weight: 700;
+                        width: 30px;
+                        vertical-alignment: center;
+                    }
+                    gpu-slider := AuroraSlider {
+                        minimum: 0;
+                        maximum: 100;
+                        step: 1;
+                        value <=> root.manual-gpu-slider-val;
+                        fill-brush: Theme.gpu-bar-grad;
+                        dragging-changed(_) => {
+                            root.manual-fan-dragging = cpu-slider.dragging || gpu-slider.dragging;
+                        }
+                        changed(val) => {
+                            root.manual-fan-gpu-percent = Math.round(val);
+                            if root.manual-fan-linked {
+                                root.manual-fan-cpu-percent = root.manual-fan-gpu-percent;
+                                root.manual-cpu-slider-val = root.manual-fan-gpu-percent;
+                                root.manual-fan-percent = root.manual-fan-gpu-percent;
+                            } else {
+                                root.manual-fan-percent = Math.max(root.manual-fan-cpu-percent, root.manual-fan-gpu-percent);
+                            }
+                        }
+                        committed(val) => {
+                            root.manual-fan-gpu-percent = Math.round(val);
+                            if root.manual-fan-linked {
+                                root.manual-fan-cpu-percent = root.manual-fan-gpu-percent;
+                                root.manual-cpu-slider-val = root.manual-fan-gpu-percent;
+                                root.manual-fan-percent = root.manual-fan-gpu-percent;
+                            } else {
+                                root.manual-fan-percent = Math.max(root.manual-fan-cpu-percent, root.manual-fan-gpu-percent);
+                            }
+                            root.set-manual-fan-percents(root.manual-fan-cpu-percent, root.manual-fan-gpu-percent);
+                        }
+                    }
+                    Text {
+                        text: root.manual-fan-gpu-percent + "% (L"
+                            + Math.round(root.manual-fan-gpu-percent * root.fan-writable-ceiling / 100)
+                            + "/" + root.fan-writable-ceiling + ")";
+                        color: Theme.fg-0;
+                        font-family: Theme.font-mono;
+                        font-size: 11px;
+                        font-weight: 700;
+                        width: 108px;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            Text {
+                text: "Status: " + root.status-message;
+                color: Theme.fg-2;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    // Collapsible Thermal Sensors Card (safe for any sensor count 1..=9)
+    Card {
+        VerticalLayout {
+            padding: 12px;
+            spacing: 8px;
+            HorizontalLayout {
+                alignment: space-between;
+                VerticalLayout {
+                    spacing: 2px;
+                    Text {
+                        text: "Thermal Sensors";
+                        color: Theme.fg-0;
+                        font-size: 13px;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: root.show-all-sensors
+                            ? "Showing all " + root.sensors.length + " sensors (disabled auxiliary sensors are ignored by cooling logic)."
+                            : "Showing " + (root.sensors.length < 5 ? root.sensors.length : 5) + " primary hardware sensors (auxiliary sensors TNT2–TNT5 disabled by default).";
+                        color: Theme.fg-2;
+                        font-size: 10px;
+                        wrap: word-wrap;
+                    }
+                }
+                if root.sensors.length > 5 : VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    ActionChip {
+                        text: root.show-all-sensors ? "Show Primary (5)" : "Show All " + root.sensors.length + " Sensors";
+                        active: root.show-all-sensors;
+                        clicked => {
+                            root.show-all-sensors = !root.show-all-sensors;
+                            root.toggle-show-all-sensors(root.show-all-sensors);
+                        }
+                    }
+                }
+            }
+
+            // Primary sensors row (indices 0..5, safe for any sensor count >= 1)
+            if root.sensors.length > 0 : HorizontalLayout {
+                spacing: 8px;
+                for idx in [0, 1, 2, 3, 4] : Rectangle {
+                    height: 60px;
+                    min-width: 0px;
+                    preferred-width: 60px;
+                    horizontal-stretch: 1;
+                    background: idx < root.sensors.length
+                        ? (root.sensors[idx].use-flag ? Theme.bg-1 : Theme.bg-0)
+                        : Colors.transparent;
+                    border-radius: 6px;
+                    border-width: idx < root.sensors.length ? 1px : 0px;
+                    border-color: idx < root.sensors.length
+                        ? ((root.sensors[idx].use-flag && root.sensors[idx].hot)
+                            ? Theme.danger
+                            : (root.sensors[idx].use-flag ? Theme.hairline-strong : Theme.hairline))
+                        : Colors.transparent;
+                    if idx < root.sensors.length : VerticalLayout {
+                        padding: 6px;
+                        spacing: 2px;
+                        alignment: center;
+                        Text {
+                            text: root.sensors[idx].friendly-name;
+                            color: root.sensors[idx].use-flag ? Theme.fg-1 : Theme.fg-3;
+                            font-size: 11px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: root.sensors[idx].temp-str;
+                            color: (root.sensors[idx].use-flag && root.sensors[idx].hot)
+                                ? Theme.danger-soft
+                                : (root.sensors[idx].use-flag ? Theme.fg-0 : Theme.fg-3);
+                            font-family: Theme.font-figure;
+                            font-size: 14px;
+                            horizontal-alignment: center;
+                        }
+                        Text {
+                            text: root.sensors[idx].name + (root.sensors[idx].use-flag ? "" : " · OFF");
+                            color: root.sensors[idx].use-flag ? Theme.aurora-1 : Theme.fg-3;
+                            font-family: Theme.font-mono;
+                            font-size: 9px;
+                            horizontal-alignment: center;
+                        }
+                    }
+                }
+            }
+
+            // Auxiliary sensors row (indices 5..10, safe for any sensor count 6..=10)
+            if root.show-all-sensors && root.sensors.length > 5 : HorizontalLayout {
+                spacing: 8px;
+                for idx in [5, 6, 7, 8, 9] : Rectangle {
+                    height: 60px;
+                    min-width: 0px;
+                    preferred-width: 60px;
+                    horizontal-stretch: 1;
+                    background: idx < root.sensors.length
+                        ? (root.sensors[idx].use-flag ? Theme.bg-1 : Theme.bg-0)
+                        : Colors.transparent;
+                    border-radius: 6px;
+                    border-width: idx < root.sensors.length ? 1px : 0px;
+                    border-color: idx < root.sensors.length
+                        ? ((root.sensors[idx].use-flag && root.sensors[idx].hot)
+                            ? Theme.danger
+                            : (root.sensors[idx].use-flag ? Theme.hairline-strong : Theme.hairline))
+                        : Colors.transparent;
+                    if idx < root.sensors.length : VerticalLayout {
+                        padding: 6px;
+                        spacing: 2px;
+                        alignment: center;
+                        Text {
+                            text: root.sensors[idx].friendly-name;
+                            color: root.sensors[idx].use-flag ? Theme.fg-1 : Theme.fg-3;
+                            font-size: 11px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: root.sensors[idx].temp-str;
+                            color: (root.sensors[idx].use-flag && root.sensors[idx].hot)
+                                ? Theme.danger-soft
+                                : (root.sensors[idx].use-flag ? Theme.fg-0 : Theme.fg-3);
+                            font-family: Theme.font-figure;
+                            font-size: 13px;
+                            horizontal-alignment: center;
+                        }
+                        Text {
+                            text: root.sensors[idx].name + (root.sensors[idx].use-flag ? " · ON" : " · IGNORED");
+                            color: root.sensors[idx].use-flag ? Theme.aurora-1 : Theme.fg-3;
+                            font-family: Theme.font-mono;
+                            font-size: 9px;
+                            horizontal-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

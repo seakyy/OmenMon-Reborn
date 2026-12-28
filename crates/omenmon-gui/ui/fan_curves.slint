@@ -1,0 +1,763 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Card, ActionChip, AuroraButton, AuroraSwitch, AuroraInput, PillBadge, CurvePointItem } from "common.slint";
+
+export component FanCurvesView inherits VerticalLayout {
+    in property <bool> compact-layout: false;
+    in property <[string]> fan-program-names;
+    in-out property <string> selected-program-name: "Power";
+    in property <string> active-fan-program: "";
+    in-out property <string> editing-fan-mode: "Performance";
+    in-out property <string> editing-gpu-power: "Maximum";
+    in-out property <bool> shared-temperature: false;
+    in-out property <bool> curve-dirty: false;
+    in property <bool> use-fahrenheit: false;
+    in property <bool> gpu-parked: false;
+    in property <int> fan-writable-ceiling: 55;
+    in property <int> current-cpu-temp: 0;
+    in property <int> current-gpu-temp: 0;
+    in property <[CurvePointItem]> curve-points;
+
+    in-out property <bool> pen-is-gpu: false;
+    in-out property <int> hover-temp: 0;
+    in-out property <int> hover-level: 0;
+    in-out property <bool> show-direct-xml-path: false;
+    in-out property <string> pending-select-program: "";
+
+    in-out property <string> new-program-name: "";
+    in-out property <string> new-point-temp: "60";
+    in-out property <string> new-point-cpu: "30";
+    in-out property <string> new-point-gpu: "30";
+    in-out property <string> profile-xml-path: "OmenMonFanProfile.xml";
+
+    callback select-program(string);
+    callback run-program(string);
+    callback stop-program();
+    callback create-program(string);
+    callback delete-program(string);
+    callback save-selected-program(string, string, string);
+    callback apply-curve-template(string);
+    callback update-curve-point(int, int, int, int);
+    callback begin-curve-drag(bool, int, int);
+    callback drag-curve-canvas(bool, int, int);
+    callback end-curve-drag();
+    callback add-curve-point-raw(string, string, string);
+    callback remove-curve-point(int);
+    callback toggle-shared-temperature(bool);
+    callback browse-import-profile();
+    callback browse-export-profile(string);
+    callback import-profile-path(string);
+    callback export-profile-path(string, string);
+
+    function fmt-temp(c: int) -> string {
+        if root.use-fahrenheit {
+            return Math.round(c * 9.0 / 5.0 + 32.0) + " °F";
+        }
+        return c + " °C";
+    }
+
+    function fmt-live-temp(c: int) -> string {
+        if c <= 0 {
+            return "--";
+        }
+        return root.fmt-temp(c);
+    }
+
+    function request-select-program(name: string) {
+        if name == root.selected-program-name {
+            root.pending-select-program = "";
+            return;
+        }
+        if root.curve-dirty {
+            root.pending-select-program = name;
+        } else {
+            root.pending-select-program = "";
+            root.selected-program-name = name;
+            root.select-program(name);
+        }
+    }
+
+    spacing: 14px;
+
+    // Card 1: Fan Programs & Profile Metadata
+    Card {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: 8px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: "Fan Programs & Custom Curves";
+                        color: Theme.fg-0;
+                        font-size: 15px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                    if root.curve-dirty : VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        PillBadge {
+                            text: "● Unsaved Changes";
+                            accent: Theme.warn;
+                        }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    AuroraSwitch {
+                        text: "Link CPU & GPU Temp";
+                        stretch-label: false;
+                        horizontal-stretch: 0;
+                        checked <=> root.shared-temperature;
+                        toggled => {
+                            root.toggle-shared-temperature(root.shared-temperature);
+                        }
+                    }
+                }
+            }
+
+            // Program selector chips (scroll strip kicks in early at compact widths to avoid 880px overflow)
+            if (root.compact-layout ? root.fan-program-names.length <= 3 : root.fan-program-names.length <= 5) : HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                for name in root.fan-program-names : ActionChip {
+                    text: name == root.active-fan-program ? name + " (ACTIVE)" : name;
+                    active: name == root.selected-program-name;
+                    clicked => { root.request-select-program(name); }
+                }
+            }
+            if (root.compact-layout ? root.fan-program-names.length > 3 : root.fan-program-names.length > 5) : ScrollView {
+                height: 30px;
+                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+                HorizontalLayout {
+                    height: 28px;
+                    spacing: 8px;
+                    alignment: start;
+                    for name in root.fan-program-names : ActionChip {
+                        text: name == root.active-fan-program ? name + " (ACTIVE)" : name;
+                        active: name == root.selected-program-name;
+                        clicked => { root.request-select-program(name); }
+                    }
+                }
+            }
+
+            // Inline unsaved-changes confirmation bar when switching profiles while curve-dirty
+            if root.pending-select-program != "" && root.curve-dirty : Rectangle {
+                background: #2b1f09;
+                border-radius: Theme.r-sm;
+                border-width: 1px;
+                border-color: Theme.warn;
+                HorizontalLayout {
+                    padding: 10px;
+                    spacing: 8px;
+                    alignment: space-between;
+                    Text {
+                        text: "Unsaved changes in '" + root.selected-program-name + "'. Save before switching to '" + root.pending-select-program + "'?";
+                        color: Theme.warn-text;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        horizontal-stretch: 0;
+                        ActionChip {
+                            text: "Save & Switch";
+                            active: true;
+                            clicked => {
+                                root.save-selected-program(
+                                    root.selected-program-name,
+                                    root.editing-fan-mode,
+                                    root.editing-gpu-power,
+                                );
+                                root.selected-program-name = root.pending-select-program;
+                                root.select-program(root.pending-select-program);
+                                root.pending-select-program = "";
+                            }
+                        }
+                        ActionChip {
+                            text: "Discard";
+                            active-accent: Theme.danger-btn;
+                            clicked => {
+                                root.curve-dirty = false;
+                                root.selected-program-name = root.pending-select-program;
+                                root.select-program(root.pending-select-program);
+                                root.pending-select-program = "";
+                            }
+                        }
+                        ActionChip {
+                            text: "Cancel";
+                            clicked => { root.pending-select-program = ""; }
+                        }
+                    }
+                }
+            }
+
+            // Program CRUD controls
+            HorizontalLayout {
+                spacing: 8px;
+                AuroraInput {
+                    placeholder-text: "Create a new profile name...";
+                    text <=> root.new-program-name;
+                    accepted(txt) => {
+                        if txt != "" {
+                            root.pending-select-program = "";
+                            root.create-program(txt);
+                            root.new-program-name = "";
+                        }
+                    }
+                }
+                AuroraButton {
+                    text: "Create";
+                    clicked => {
+                        if root.new-program-name != "" {
+                            root.pending-select-program = "";
+                            root.create-program(root.new-program-name);
+                            root.new-program-name = "";
+                        }
+                    }
+                }
+                AuroraButton {
+                    text: root.curve-dirty ? "Save & Run" : "Run";
+                    primary: true;
+                    clicked => {
+                        root.pending-select-program = "";
+                        if root.curve-dirty {
+                            root.save-selected-program(
+                                root.selected-program-name,
+                                root.editing-fan-mode,
+                                root.editing-gpu-power,
+                            );
+                        }
+                        root.run-program(root.selected-program-name);
+                    }
+                }
+                if root.active-fan-program != "" : AuroraButton {
+                    text: "Stop";
+                    clicked => { root.stop-program(); }
+                }
+                AuroraButton {
+                    text: "Delete";
+                    danger: true;
+                    enabled: root.fan-program-names.length > 1;
+                    clicked => {
+                        root.pending-select-program = "";
+                        root.delete-program(root.selected-program-name);
+                    }
+                }
+            }
+
+            // Stacked Base Mode & GPU Power metadata rows
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                Text { text: "Base BIOS Mode:"; color: Theme.fg-2; font-size: 12px; width: 112px; vertical-alignment: center; }
+                for m in ["Default", "Performance", "Cool", "Quiet"] : ActionChip {
+                    text: m;
+                    active: root.editing-fan-mode == m;
+                    clicked => {
+                        root.editing-fan-mode = m;
+                        root.curve-dirty = true;
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                Text { text: "GPU Power Limit:"; color: Theme.fg-2; font-size: 12px; width: 112px; vertical-alignment: center; }
+                ActionChip {
+                    text: "Eco (Min)";
+                    active: root.editing-gpu-power == "Minimum";
+                    clicked => { root.editing-gpu-power = "Minimum"; root.curve-dirty = true; }
+                }
+                ActionChip {
+                    text: "Balanced (Med)";
+                    active: root.editing-gpu-power == "Medium";
+                    clicked => { root.editing-gpu-power = "Medium"; root.curve-dirty = true; }
+                }
+                ActionChip {
+                    text: "Maximum";
+                    active: root.editing-gpu-power == "Maximum";
+                    clicked => { root.editing-gpu-power = "Maximum"; root.curve-dirty = true; }
+                }
+            }
+        }
+    }
+
+    // Card 2: Interactive 2D Fan-Curve Chart + 1-Click Templates
+    Card {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: 8px;
+                VerticalLayout {
+                    spacing: 2px;
+                    horizontal-stretch: 1;
+                    Text {
+                        text: "Interactive 2D Fan Curve";
+                        color: Theme.fg-0;
+                        font-size: 14px;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: "Click or drag anywhere on the graph to adjust the nearest temperature step.";
+                        color: Theme.fg-2;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: end;
+                        ActionChip {
+                            text: "Edit: CPU Fan";
+                            active: !root.pen-is-gpu;
+                            active-accent: Theme.aurora-1;
+                            clicked => { root.pen-is-gpu = false; }
+                        }
+                        ActionChip {
+                            text: "Edit: GPU Fan";
+                            active: root.pen-is-gpu;
+                            active-accent: Theme.gpu-curve;
+                            clicked => { root.pen-is-gpu = true; }
+                        }
+                    }
+                }
+            }
+
+            // 1-Click Curve Templates + Live/Cursor Readout (stacks on <980px to avoid elision!)
+            if !root.compact-layout : HorizontalLayout {
+                alignment: space-between;
+                spacing: 8px;
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+                    horizontal-stretch: 0;
+                    Text { text: "Templates:"; color: Theme.fg-2; font-size: 11px; vertical-alignment: center; }
+                    ActionChip { text: "Quiet"; clicked => { root.pending-select-program = ""; root.apply-curve-template("Quiet"); } }
+                    ActionChip { text: "Balanced"; clicked => { root.pending-select-program = ""; root.apply-curve-template("Balanced"); } }
+                    ActionChip { text: "Performance"; clicked => { root.pending-select-program = ""; root.apply-curve-template("Performance"); } }
+                    ActionChip { text: "Reset"; clicked => { root.pending-select-program = ""; root.apply-curve-template("Reset"); } }
+                }
+                Text {
+                    horizontal-stretch: 1;
+                    horizontal-alignment: right;
+                    overflow: elide;
+                    text: (canvas-touch.has-hover || canvas-touch.pressed)
+                        ? "Cursor: " + root.fmt-temp(root.hover-temp) + "  ->  Level " + root.hover-level + "/" + root.fan-writable-ceiling
+                        : "Live: CPU " + root.fmt-live-temp(root.current-cpu-temp)
+                          + "  |  GPU " + (root.gpu-parked || root.current-gpu-temp <= 0 ? "Asleep" : root.fmt-live-temp(root.current-gpu-temp));
+                    color: (canvas-touch.has-hover || canvas-touch.pressed) ? Theme.aurora-1 : Theme.fg-2;
+                    font-family: Theme.font-mono;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                }
+            }
+
+            if root.compact-layout : VerticalLayout {
+                spacing: 6px;
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+                    Text { text: "Templates:"; color: Theme.fg-2; font-size: 11px; vertical-alignment: center; }
+                    ActionChip { text: "Quiet"; clicked => { root.pending-select-program = ""; root.apply-curve-template("Quiet"); } }
+                    ActionChip { text: "Balanced"; clicked => { root.pending-select-program = ""; root.apply-curve-template("Balanced"); } }
+                    ActionChip { text: "Performance"; clicked => { root.pending-select-program = ""; root.apply-curve-template("Performance"); } }
+                    ActionChip { text: "Reset"; clicked => { root.pending-select-program = ""; root.apply-curve-template("Reset"); } }
+                }
+                Text {
+                    text: (canvas-touch.has-hover || canvas-touch.pressed)
+                        ? "Cursor: " + root.fmt-temp(root.hover-temp) + "  ->  Level " + root.hover-level + "/" + root.fan-writable-ceiling
+                        : "Live: CPU " + root.fmt-live-temp(root.current-cpu-temp)
+                          + "  |  GPU " + (root.gpu-parked || root.current-gpu-temp <= 0 ? "Asleep" : root.fmt-live-temp(root.current-gpu-temp));
+                    color: (canvas-touch.has-hover || canvas-touch.pressed) ? Theme.aurora-1 : Theme.fg-2;
+                    font-family: Theme.font-mono;
+                    font-size: 11px;
+                }
+            }
+
+            // 2D Chart Surface
+            chart := Rectangle {
+                height: 214px;
+                background: Theme.bg-0;
+                border-radius: Theme.r-sm;
+                border-width: 1px;
+                border-color: Theme.hairline-strong;
+                clip: true;
+
+                property <length> pad-l: 38px;
+                property <length> pad-r: 16px;
+                property <length> pad-t: 22px;
+                property <length> pad-b: 26px;
+                property <length> plot-w: Math.max(1px, self.width - self.pad-l - self.pad-r);
+                property <length> plot-h: Math.max(1px, self.height - self.pad-t - self.pad-b);
+                property <float> ceil-f: Math.max(1.0, root.fan-writable-ceiling);
+
+                // Inline chart legend
+                HorizontalLayout {
+                    x: chart.pad-l + 4px;
+                    y: 4px;
+                    spacing: 12px;
+                    alignment: start;
+                    Text { text: "■ CPU Curve & Temp"; color: Theme.aurora-1; font-family: Theme.font-mono; font-size: 9px; font-weight: 700; }
+                    Text { text: "■ GPU Curve & Temp"; color: Theme.gpu-curve; font-family: Theme.font-mono; font-size: 9px; font-weight: 700; }
+                }
+
+                // Horizontal gridlines
+                for frac in [0, 25, 50, 75, 100] : Rectangle {
+                    x: chart.pad-l;
+                    y: chart.pad-t + chart.plot-h * (1.0 - frac / 100.0);
+                    width: chart.plot-w;
+                    height: 1px;
+                    background: Theme.hairline;
+                }
+                for frac in [0, 50, 100] : Text {
+                    x: 4px;
+                    y: chart.pad-t + chart.plot-h * (1.0 - frac / 100.0) - 6px;
+                    width: 30px;
+                    text: Math.round(root.fan-writable-ceiling * frac / 100);
+                    color: Theme.fg-3;
+                    font-family: Theme.font-mono;
+                    font-size: 10px;
+                    horizontal-alignment: right;
+                }
+
+                // Vertical temperature gridlines & X-axis labels
+                for deg in [0, 20, 40, 60, 80, 100] : Rectangle {
+                    x: chart.pad-l + chart.plot-w * (deg / 100.0);
+                    y: chart.pad-t;
+                    width: 1px;
+                    height: chart.plot-h;
+                    background: #ffffff.transparentize(94%);
+                }
+                for deg in [0, 20, 40, 60, 80, 100] : Text {
+                    x: deg == 0
+                        ? chart.pad-l + 2px
+                        : (deg == 100
+                            ? chart.pad-l + chart.plot-w - 34px
+                            : chart.pad-l + chart.plot-w * (deg / 100.0) - 17px);
+                    y: chart.pad-t + chart.plot-h + 6px;
+                    width: 34px;
+                    text: root.use-fahrenheit ? Math.round(deg * 9.0 / 5.0 + 32.0) + "°" : deg + "°";
+                    color: deg >= 80 ? Theme.danger-soft : (deg >= 60 ? Theme.warn-soft : Theme.fg-3);
+                    font-family: Theme.font-mono;
+                    font-size: 10px;
+                    horizontal-alignment: deg == 0 ? left : (deg == 100 ? right : center);
+                }
+
+                // Live CPU & GPU temperature vertical indicators
+                if root.current-cpu-temp > 0 : Rectangle {
+                    x: chart.pad-l + chart.plot-w * (Math.min(100, root.current-cpu-temp) / 100.0);
+                    y: chart.pad-t;
+                    width: 1px;
+                    height: chart.plot-h;
+                    background: Theme.aurora-1.transparentize(40%);
+                }
+                if !root.gpu-parked && root.current-gpu-temp > 0 : Rectangle {
+                    x: chart.pad-l + chart.plot-w * (Math.min(100, root.current-gpu-temp) / 100.0);
+                    y: chart.pad-t;
+                    width: 1px;
+                    height: chart.plot-h;
+                    background: Theme.gpu-curve.transparentize(45%);
+                }
+
+                // Ghost curve line + vertical step-risers for inactive fan
+                for pt[idx] in root.curve-points : Rectangle {
+                    property <int> lvl: root.pen-is-gpu ? pt.cpu : pt.gpu;
+                    property <length> raw-y: chart.pad-t + chart.plot-h * (1.0 - Math.min(chart.ceil-f, Math.max(0.0, lvl)) / chart.ceil-f);
+                    property <length> cur-y: Math.min(chart.pad-t + chart.plot-h - 2px, Math.max(chart.pad-t, raw-y));
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    background: Colors.transparent;
+
+                    Rectangle {
+                        x: chart.pad-l + chart.plot-w * (Math.min(100, pt.temp) / 100.0);
+                        y: cur-y;
+                        width: Math.max(2px, chart.plot-w * ((Math.min(100, pt.next-temp) - Math.min(100, pt.temp)) / 100.0));
+                        height: 2px;
+                        background: (root.pen-is-gpu ? Theme.aurora-1 : Theme.gpu-curve).transparentize(55%);
+                    }
+
+                    if idx + 1 < root.curve-points.length : Rectangle {
+                        property <int> next-lvl: root.pen-is-gpu ? root.curve-points[idx + 1].cpu : root.curve-points[idx + 1].gpu;
+                        property <length> raw-next-y: chart.pad-t + chart.plot-h * (1.0 - Math.min(chart.ceil-f, Math.max(0.0, next-lvl)) / chart.ceil-f);
+                        property <length> next-y: Math.min(chart.pad-t + chart.plot-h - 2px, Math.max(chart.pad-t, raw-next-y));
+                        x: chart.pad-l + chart.plot-w * (Math.min(100, pt.next-temp) / 100.0) - 1px;
+                        y: Math.min(cur-y, next-y);
+                        width: 2px;
+                        height: Math.abs(next-y - cur-y);
+                        background: (root.pen-is-gpu ? Theme.aurora-1 : Theme.gpu-curve).transparentize(55%);
+                    }
+                }
+
+                // Active shaded area + bright step cap + vertical step-risers
+                for pt[idx] in root.curve-points : Rectangle {
+                    property <int> lvl: root.pen-is-gpu ? pt.gpu : pt.cpu;
+                    property <length> raw-y: chart.pad-t + chart.plot-h * (1.0 - Math.min(chart.ceil-f, Math.max(0.0, lvl)) / chart.ceil-f);
+                    property <length> top-y: Math.min(chart.pad-t + chart.plot-h - 2px, Math.max(chart.pad-t, raw-y));
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    background: Colors.transparent;
+
+                    Rectangle {
+                        x: chart.pad-l + chart.plot-w * (Math.min(100, pt.temp) / 100.0);
+                        y: top-y;
+                        width: Math.max(2px, chart.plot-w * ((Math.min(100, pt.next-temp) - Math.min(100, pt.temp)) / 100.0));
+                        height: Math.max(2px, (chart.pad-t + chart.plot-h) - top-y);
+                        background: (root.pen-is-gpu ? Theme.gpu-curve : Theme.aurora-1).transparentize(84%);
+
+                        Rectangle {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            height: 2px;
+                            background: root.pen-is-gpu ? Theme.gpu-curve : Theme.aurora-1;
+                        }
+                    }
+
+                    if idx + 1 < root.curve-points.length : Rectangle {
+                        property <int> next-lvl: root.pen-is-gpu ? root.curve-points[idx + 1].gpu : root.curve-points[idx + 1].cpu;
+                        property <length> raw-next-y: chart.pad-t + chart.plot-h * (1.0 - Math.min(chart.ceil-f, Math.max(0.0, next-lvl)) / chart.ceil-f);
+                        property <length> next-y: Math.min(chart.pad-t + chart.plot-h - 2px, Math.max(chart.pad-t, raw-next-y));
+                        x: chart.pad-l + chart.plot-w * (Math.min(100, pt.next-temp) / 100.0) - 1px;
+                        y: Math.min(top-y, next-y);
+                        width: 2px;
+                        height: Math.abs(next-y - top-y);
+                        background: root.pen-is-gpu ? Theme.gpu-curve : Theme.aurora-1;
+                    }
+                }
+
+                // Draggable circular node handles
+                for pt in root.curve-points : Rectangle {
+                    property <int> lvl: root.pen-is-gpu ? pt.gpu : pt.cpu;
+                    property <length> raw-y: chart.pad-t + chart.plot-h * (1.0 - Math.min(chart.ceil-f, Math.max(0.0, lvl)) / chart.ceil-f);
+                    property <length> line-y: Math.min(chart.pad-t + chart.plot-h - 2px, Math.max(chart.pad-t, raw-y));
+                    x: chart.pad-l + chart.plot-w * (Math.min(100, pt.temp) / 100.0) - 5px;
+                    y: line-y - 4px;
+                    width: 10px;
+                    height: 10px;
+                    border-radius: 5px;
+                    background: root.pen-is-gpu ? Theme.gpu-curve : Theme.aurora-1;
+                    border-width: 2px;
+                    border-color: Theme.bg-0;
+                }
+
+                // Interactive click & drag TouchArea (0..100 aligned with plot / 100.0, clamped 0..99)
+                canvas-touch := TouchArea {
+                    mouse-cursor: crosshair;
+
+                    function compute-temp(mx: length) -> int {
+                        return Math.min(99, Math.max(0, Math.round(Math.min(1.0, Math.max(0.0, (mx - chart.pad-l) / chart.plot-w)) * 100.0)));
+                    }
+
+                    function compute-level(my: length) -> int {
+                        return Math.round(Math.min(1.0, Math.max(0.0, 1.0 - (my - chart.pad-t) / chart.plot-h)) * chart.ceil-f);
+                    }
+
+                    pointer-event(ev) => {
+                        if ev.kind == PointerEventKind.down {
+                            root.hover-temp = self.compute-temp(self.mouse-x);
+                            root.hover-level = self.compute-level(self.mouse-y);
+                            root.begin-curve-drag(root.pen-is-gpu, root.hover-temp, root.hover-level);
+                        } else if ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel {
+                            root.end-curve-drag();
+                        }
+                    }
+
+                    moved => {
+                        root.hover-temp = self.compute-temp(self.mouse-x);
+                        root.hover-level = self.compute-level(self.mouse-y);
+                        if self.pressed {
+                            root.drag-curve-canvas(root.pen-is-gpu, root.hover-temp, root.hover-level);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Card 3: Curve Stop Points Table
+    Card {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: 8px;
+                Text {
+                    text: "Curve Stop Points (Safe Ceiling: 0.." + root.fan-writable-ceiling + ")";
+                    color: Theme.fg-0;
+                    font-size: 13px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                AuroraButton {
+                    text: root.curve-dirty ? "Save Changes" : "Save Curve";
+                    primary: true;
+                    clicked => {
+                        root.pending-select-program = "";
+                        root.save-selected-program(
+                            root.selected-program-name,
+                            root.editing-fan-mode,
+                            root.editing-gpu-power,
+                        );
+                    }
+                }
+            }
+
+            for pt[idx] in root.curve-points : Rectangle {
+                background: Theme.bg-1;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Theme.hairline;
+                HorizontalLayout {
+                    padding: 8px;
+                    spacing: 8px;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text { text: root.fmt-temp(pt.temp); color: Theme.warn-soft; font-family: Theme.font-mono; font-size: 12px; font-weight: 700; vertical-alignment: center; width: 62px; }
+                        ActionChip { text: "-5°"; clicked => { root.update-curve-point(idx, Math.max(0, pt.temp - 5), pt.cpu, pt.gpu); } }
+                        ActionChip { text: "+5°"; clicked => { root.update-curve-point(idx, Math.min(99, pt.temp + 5), pt.cpu, pt.gpu); } }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text { text: "CPU " + pt.cpu; color: Theme.aurora-1; font-family: Theme.font-mono; font-size: 12px; font-weight: 700; vertical-alignment: center; width: 56px; }
+                        ActionChip { text: "-"; clicked => { root.update-curve-point(idx, pt.temp, Math.max(0, pt.cpu - 2), pt.gpu); } }
+                        ActionChip { text: "+"; clicked => { root.update-curve-point(idx, pt.temp, Math.min(root.fan-writable-ceiling, pt.cpu + 2), pt.gpu); } }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text { text: "GPU " + pt.gpu; color: Theme.gpu-curve; font-family: Theme.font-mono; font-size: 12px; font-weight: 700; vertical-alignment: center; width: 56px; }
+                        ActionChip { text: "-"; clicked => { root.update-curve-point(idx, pt.temp, pt.cpu, Math.max(0, pt.gpu - 2)); } }
+                        ActionChip { text: "+"; clicked => { root.update-curve-point(idx, pt.temp, pt.cpu, Math.min(root.fan-writable-ceiling, pt.gpu + 2)); } }
+                    }
+
+                    ActionChip {
+                        text: "Remove";
+                        enabled: root.curve-points.length > 1;
+                        clicked => { root.remove-curve-point(idx); }
+                    }
+                }
+            }
+
+            // Add new point row (°F-aware label when use-fahrenheit is active)
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: root.use-fahrenheit ? "Add Stop (°F / CPU / GPU):" : "Add Stop (°C / CPU / GPU):";
+                    color: Theme.fg-2;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                }
+                AuroraInput {
+                    width: 60px;
+                    horizontal-stretch: 0;
+                    text <=> root.new-point-temp;
+                    accepted(_) => { root.add-curve-point-raw(root.new-point-temp, root.new-point-cpu, root.new-point-gpu); }
+                }
+                AuroraInput {
+                    width: 60px;
+                    horizontal-stretch: 0;
+                    text <=> root.new-point-cpu;
+                    accepted(_) => { root.add-curve-point-raw(root.new-point-temp, root.new-point-cpu, root.new-point-gpu); }
+                }
+                AuroraInput {
+                    width: 60px;
+                    horizontal-stretch: 0;
+                    text <=> root.new-point-gpu;
+                    accepted(_) => { root.add-curve-point-raw(root.new-point-temp, root.new-point-cpu, root.new-point-gpu); }
+                }
+                AuroraButton {
+                    text: "Add Point";
+                    clicked => {
+                        root.add-curve-point-raw(
+                            root.new-point-temp,
+                            root.new-point-cpu,
+                            root.new-point-gpu,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Card 4: Shareable XML Import / Export
+    Card {
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: 8px;
+                VerticalLayout {
+                    spacing: 2px;
+                    horizontal-stretch: 1;
+                    Text {
+                        text: "Import / Export Fan Profiles";
+                        color: Theme.fg-0;
+                        font-size: 13px;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: "Back up or share OmenMon XML fan curves across laptops.";
+                        color: Theme.fg-2;
+                        font-size: 11px;
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    AuroraButton {
+                        text: "Import XML...";
+                        clicked => { root.browse-import-profile(); }
+                    }
+                    AuroraButton {
+                        text: "Export As...";
+                        clicked => { root.browse-export-profile(root.selected-program-name); }
+                    }
+                    ActionChip {
+                        text: root.show-direct-xml-path ? "Hide Path" : "Direct Path";
+                        active: root.show-direct-xml-path;
+                        clicked => { root.show-direct-xml-path = !root.show-direct-xml-path; }
+                    }
+                }
+            }
+            if root.show-direct-xml-path : HorizontalLayout {
+                spacing: 8px;
+                AuroraInput {
+                    placeholder-text: "Direct XML file path...";
+                    text <=> root.profile-xml-path;
+                    accepted(p) => { root.import-profile-path(p); }
+                }
+                AuroraButton {
+                    text: "Import Path";
+                    clicked => { root.import-profile-path(root.profile-xml-path); }
+                }
+                AuroraButton {
+                    text: "Export Path";
+                    clicked => { root.export-profile-path(root.selected-program-name, root.profile-xml-path); }
+                }
+            }
+        }
+    }
+}

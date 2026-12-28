@@ -1,0 +1,808 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Card, AuroraButton, AuroraCheckBox, AuroraInput } from "common.slint";
+
+export component DialogOverlays inherits Rectangle {
+    // 0 = none
+    // 1 = AutoCal Wizard
+    // 2 = Diagnostics / Contribute
+    // 3 = About
+    // 4 = HasMaxFanFreeze Safety Confirmation
+    // 5 = Reboot System Confirmation
+    // 6 = Unknown Model Auto-Detect Offer
+    // 7 = Reset Settings to Safe Defaults Confirmation
+    // 8 = Update Available & SHA-256 Installer
+    in-out property <int> active-dialog: 0;
+
+    // AutoCal state
+    in property <bool> autocal-running: false;
+    in property <string> autocal-phase: "";
+    in property <string> autocal-detail: "Ready to run a 4-step freeze-safe EC tachometer calibration sweep.";
+    in property <int> autocal-percent: 0;
+    in property <string> autocal-report: "";
+    in property <bool> has-max-fan-freeze: false;
+    in property <int> fan-writable-ceiling: 55;
+
+    // Diagnostics / Contribute modal
+    in property <string> diag-title: "Diagnostics & Hardware Contribution";
+    in property <string> diag-markdown: "";
+    in-out property <bool> diag-include-serial: false;
+    in-out property <bool> diag-is-probe: false;
+    in-out property <string> diag-save-path: "OmenMon-Diag.md";
+
+    // About / Board info
+    in property <string> product-name: "HP Omen / Victus";
+    in property <string> board-id: "?";
+    in property <string> preset-display-name: "Default";
+    in property <bool> ec-available: false;
+    in property <bool> bios-available: false;
+
+    // Updates & SHA-256 Installer
+    in property <bool> network-offline-mode: false;
+    in property <bool> update-checking: false;
+    in property <bool> update-downloading: false;
+    in property <int> update-download-percent: 0;
+    in property <string> update-status-text: "Automatic update checks are off.";
+    in property <string> update-error-text: "";
+    in property <bool> update-available: false;
+    in property <string> update-available-tag: "";
+    in property <string> update-available-version: "";
+    in property <bool> update-available-prerelease: false;
+    in property <string> update-release-notes: "";
+    in property <string> update-release-url: "";
+
+    callback start-autocal();
+    callback cancel-autocal();
+    callback generate-diag(bool);
+    callback generate-probe(bool);
+    callback browse-save-diag();
+    callback save-diag-file(string);
+    callback copy-text(string);
+    callback confirm-fan-max-safe();
+    callback confirm-restart-system();
+    callback confirm-reset-defaults();
+    callback run-autodetect();
+    callback open-help-manual();
+    callback check-for-updates();
+    callback download-and-install-update();
+    callback cancel-update();
+    callback skip-update-version(string);
+    callback open-release-notes-url(string);
+
+    visible: root.active-dialog != 0;
+    background: #000000.transparentize(30%);
+
+    changed active-dialog => {
+        if root.active-dialog != 0 {
+            modal-focus.focus();
+        }
+    }
+
+    TouchArea { }
+
+    modal-focus := FocusScope {
+        width: 100%;
+        height: 100%;
+        enabled: root.active-dialog != 0;
+
+    // 1: Auto-Calibration Wizard
+    if root.active-dialog == 1 : Card {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: Math.min(680px, parent.width - 48px);
+        height: Math.min(500px, parent.height - 48px);
+        border-radius: Theme.r-lg;
+
+        VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: "Auto-Calibration Wizard (4-Step EC Sweep)";
+                    color: Theme.fg-0;
+                    font-size: 16px;
+                    font-weight: 700;
+                }
+                AuroraButton {
+                    text: "Close";
+                    enabled: !root.autocal-running;
+                    clicked => { root.active-dialog = 0; }
+                }
+            }
+
+            Text {
+                text: root.has-max-fan-freeze
+                    ? "Freeze-safe profile active: sweep steps capped strictly below 100% (0%, 30%, 70%, 95%) with automatic fan state restore."
+                    : "Sweeps fans through 0%, 30%, 70%, 100% plus return-to-idle verification to detect tachometer registers & save OmenMon-AutoCal.xml.";
+                color: Theme.fg-2;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+
+            Rectangle {
+                height: 10px;
+                background: Theme.bg-3;
+                border-radius: 5px;
+                clip: true;
+                Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width * (Math.min(100, Math.max(0, root.autocal-percent)) / 100);
+                    height: parent.height;
+                    background: Theme.aurora-grad;
+                    border-radius: 5px;
+                    animate width { duration: 150ms; easing: ease-out; }
+                }
+            }
+
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: root.autocal-detail;
+                    color: Theme.fg-1;
+                    font-size: 12px;
+                    horizontal-stretch: 1;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: root.autocal-percent + "%";
+                    color: Theme.aurora-1;
+                    font-family: Theme.font-mono;
+                    font-size: 12px;
+                    font-weight: 700;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: start;
+                AuroraButton {
+                    text: "Start Calibration Sweep";
+                    primary: true;
+                    enabled: !root.autocal-running;
+                    clicked => { root.start-autocal(); }
+                }
+                AuroraButton {
+                    text: "Cancel & Restore Fans";
+                    danger: true;
+                    enabled: root.autocal-running;
+                    clicked => { root.cancel-autocal(); }
+                }
+                if root.autocal-report != "" : AuroraButton {
+                    text: "Copy Report";
+                    clicked => { root.copy-text(root.autocal-report); }
+                }
+            }
+
+            Rectangle {
+                background: Theme.bg-input;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Theme.hairline;
+                ScrollView {
+                    VerticalLayout {
+                        padding: 10px;
+                        TextInput {
+                            read-only: true;
+                            wrap: word-wrap;
+                            color: Theme.fg-1;
+                            selection-background-color: Theme.aurora-2;
+                            selection-foreground-color: #ffffff;
+                            font-family: Theme.font-mono;
+                            font-size: 11px;
+                            text: root.autocal-report == "" ? "Calibration report will appear here after the sweep finishes." : root.autocal-report;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2: Diagnostics & Contribute HW Data Modal
+    if root.active-dialog == 2 : Card {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: Math.min(720px, parent.width - 48px);
+        height: Math.min(540px, parent.height - 48px);
+        border-radius: Theme.r-lg;
+
+        VerticalLayout {
+            padding: 20px;
+            spacing: 10px;
+
+            HorizontalLayout {
+                alignment: space-between;
+                Text {
+                    text: root.diag-title;
+                    color: Theme.fg-0;
+                    font-size: 16px;
+                    font-weight: 700;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+                AuroraButton {
+                    text: "Close";
+                    clicked => { root.active-dialog = 0; }
+                }
+            }
+
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: 8px;
+                Text {
+                    text: root.diag-include-serial
+                        ? "Warning: Unredacted motherboard serial will be included."
+                        : "Serial numbers and local usernames are redacted to [REDACTED] by default.";
+                    color: root.diag-include-serial ? Theme.warn-soft : Theme.aurora-1;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    wrap: word-wrap;
+                }
+                AuroraCheckBox {
+                    text: "Include Serial";
+                    checked <=> root.diag-include-serial;
+                    toggled => {
+                        if root.diag-is-probe {
+                            root.generate-probe(root.diag-include-serial);
+                        } else {
+                            root.generate-diag(root.diag-include-serial);
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                AuroraButton {
+                    text: "Full Diagnostics";
+                    primary: true;
+                    clicked => {
+                        root.diag-is-probe = false;
+                        root.generate-diag(root.diag-include-serial);
+                    }
+                }
+                AuroraButton {
+                    text: "Contribute Probe";
+                    clicked => {
+                        root.diag-is-probe = true;
+                        root.generate-probe(root.diag-include-serial);
+                    }
+                }
+                AuroraButton {
+                    text: "Copy";
+                    clicked => { root.copy-text(root.diag-markdown); }
+                }
+                AuroraButton {
+                    text: "Save As...";
+                    clicked => { root.browse-save-diag(); }
+                }
+            }
+
+            Rectangle {
+                background: Theme.bg-input;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Theme.hairline;
+                ScrollView {
+                    VerticalLayout {
+                        padding: 10px;
+                        TextInput {
+                            read-only: true;
+                            wrap: word-wrap;
+                            color: Theme.fg-1;
+                            selection-background-color: Theme.aurora-2;
+                            selection-foreground-color: #ffffff;
+                            font-family: Theme.font-mono;
+                            font-size: 11px;
+                            text: root.diag-markdown == "" ? "Click Full Diagnostics or Contribute Probe to generate a Markdown bundle." : root.diag-markdown;
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                AuroraInput {
+                    placeholder-text: "Or enter output Markdown path...";
+                    text <=> root.diag-save-path;
+                    accepted(p) => { root.save-diag-file(p); }
+                }
+                AuroraButton {
+                    text: "Save Path";
+                    clicked => { root.save-diag-file(root.diag-save-path); }
+                }
+            }
+        }
+    }
+
+    // 3: About Dialog (with Aurora brand gradient hairline accent)
+    if root.active-dialog == 3 : Card {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: Math.min(520px, parent.width - 48px);
+        height: Math.min(self.preferred-height, parent.height - 48px);
+        border-radius: Theme.r-lg;
+        clip: true;
+
+        VerticalLayout {
+            spacing: 0px;
+
+            Rectangle {
+                height: 3px;
+                background: Theme.aurora-grad;
+            }
+
+            VerticalLayout {
+                padding: 22px;
+                spacing: 10px;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Image {
+                            source: @image-url("../../../Resources/Logo128.png");
+                            width: 28px;
+                            height: 28px;
+                            image-fit: contain;
+                        }
+                        Text {
+                            text: "About OmenMon Reborn";
+                            color: Theme.fg-0;
+                            font-size: 17px;
+                            font-weight: 800;
+                            vertical-alignment: center;
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        AuroraButton {
+                            text: "Close";
+                            clicked => { root.active-dialog = 0; }
+                        }
+                    }
+                }
+
+                Text {
+                    text: "Version 2.0.0 — Rust + Slint + PawnIO Hardware Monitor & Control";
+                    color: Theme.aurora-1;
+                    font-size: 12px;
+                    font-weight: 700;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: "License: GPL-3.0-or-later\nOriginal OmenMon: Copyright (c) 2023-2024 Piotr Szczepanski\nOmenMon-Reborn: Copyright (c) 2026 OmenMon Contributors\nRepository: https://github.com/seakyy/OmenMon-Reborn";
+                    color: Theme.fg-1;
+                    font-size: 11px;
+                    wrap: word-wrap;
+                }
+                Rectangle { height: 1px; background: Theme.hairline; }
+                Text {
+                    text: "System: " + root.product-name
+                        + "\nBoard ID: " + root.board-id + " (" + root.preset-display-name + ")"
+                        + "\nBIOS WMI: " + (root.bios-available ? "Connected" : "Unavailable")
+                        + "   |   EC (PawnIO): " + (root.ec-available ? "Connected" : "Unavailable");
+                    color: Theme.fg-2;
+                    font-family: Theme.font-mono;
+                    font-size: 11px;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    AuroraButton {
+                        text: root.network-offline-mode
+                            ? "Updates (Offline)"
+                            : (root.update-checking ? "Checking..." : "Check for Updates");
+                        enabled: !root.network-offline-mode && !root.update-checking && !root.update-downloading;
+                        clicked => { root.check-for-updates(); }
+                    }
+                    AuroraButton {
+                        text: "Open Help & Manual (F1)";
+                        primary: true;
+                        clicked => {
+                            root.active-dialog = 0;
+                            root.open-help-manual();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4: HasMaxFanFreeze Safety Confirmation Modal
+    if root.active-dialog == 4 : Card {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: Math.min(520px, parent.width - 48px);
+        height: Math.min(self.preferred-height, parent.height - 48px);
+        border-radius: Theme.r-lg;
+        border-color: #ea580c;
+
+        VerticalLayout {
+            padding: 22px;
+            spacing: 12px;
+
+            Text {
+                text: "Fan Safety Warning — Board " + root.board-id;
+                color: Theme.warn-soft;
+                font-size: 16px;
+                font-weight: 800;
+                wrap: word-wrap;
+            }
+            Text {
+                text: "Model " + root.board-id + " has a known HP firmware issue where setting fans to true 100% via BIOS Max Fan can lock the Embedded Controller until a hard reboot.\n\nOmenMon will instead engage the freeze-safe maximum ceiling (98% — Level " + root.fan-writable-ceiling + "/55) and cleanly release it when turned off.";
+                color: Theme.fg-1;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: end;
+                AuroraButton {
+                    text: "Cancel";
+                    clicked => { root.active-dialog = 0; }
+                }
+                AuroraButton {
+                    text: "Engage Safe Max (Level " + root.fan-writable-ceiling + "/55)";
+                    danger: true;
+                    clicked => {
+                        root.active-dialog = 0;
+                        root.confirm-fan-max-safe();
+                    }
+                }
+            }
+        }
+    }
+
+    // 5: System Reboot Confirmation Modal (for GPU MUX switch)
+    if root.active-dialog == 5 : Card {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: Math.min(460px, parent.width - 48px);
+        height: Math.min(self.preferred-height, parent.height - 48px);
+        border-radius: Theme.r-lg;
+        border-color: Theme.aurora-2;
+
+        VerticalLayout {
+            padding: 22px;
+            spacing: 12px;
+
+            Text {
+                text: "Restart Windows Now?";
+                color: Theme.fg-0;
+                font-size: 16px;
+                font-weight: 800;
+            }
+            Text {
+                text: "Switching the hardware GPU MUX mode takes effect on the next boot. Save all open work before restarting.";
+                color: Theme.fg-1;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: end;
+                AuroraButton {
+                    text: "Cancel";
+                    clicked => { root.active-dialog = 0; }
+                }
+                AuroraButton {
+                    text: "Restart System";
+                    danger: true;
+                    clicked => {
+                        root.active-dialog = 0;
+                        root.confirm-restart-system();
+                    }
+                }
+            }
+        }
+    }
+
+    // 6: Unknown Model First-Show Auto-Detect Modal
+    if root.active-dialog == 6 : Card {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: Math.min(540px, parent.width - 48px);
+        height: Math.min(self.preferred-height, parent.height - 48px);
+        border-radius: Theme.r-lg;
+        border-color: Theme.aurora-2;
+
+        VerticalLayout {
+            padding: 22px;
+            spacing: 12px;
+
+            Text {
+                text: "Unknown HP Model Detected (" + root.board-id + ")";
+                color: Theme.fg-0;
+                font-size: 16px;
+                font-weight: 800;
+                wrap: word-wrap;
+            }
+            Text {
+                text: "Motherboard " + root.board-id + " is not in the built-in OmenMon.xml database yet.\n\nYou can run a strictly read-only EC heuristic scan (zero hardware writes) to verify whether your laptop matches the standard register layout and save it automatically, or run the 4-step Auto-Calibration Wizard.";
+                color: Theme.fg-1;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+                AuroraButton {
+                    text: "Dismiss";
+                    clicked => { root.active-dialog = 0; }
+                }
+                AuroraButton {
+                    text: "Contribute";
+                    clicked => {
+                        root.diag-include-serial = false;
+                        root.diag-is-probe = true;
+                        root.active-dialog = 2;
+                        root.generate-probe(false);
+                    }
+                }
+                AuroraButton {
+                    text: "Auto-Calibrate...";
+                    clicked => { root.active-dialog = 1; }
+                }
+                AuroraButton {
+                    text: "Run Read-Only Scan";
+                    primary: true;
+                    clicked => {
+                        root.active-dialog = 0;
+                        root.run-autodetect();
+                    }
+                }
+            }
+        }
+    }
+
+    // 7: Reset Settings to Safe Defaults Confirmation Modal
+    if root.active-dialog == 7 : Card {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: Math.min(480px, parent.width - 48px);
+        height: Math.min(self.preferred-height, parent.height - 48px);
+        border-radius: Theme.r-lg;
+        border-color: Theme.danger-btn;
+
+        VerticalLayout {
+            padding: 22px;
+            spacing: 12px;
+
+            Text {
+                text: "Reset Settings to Safe Defaults?";
+                color: Theme.fg-0;
+                font-size: 16px;
+                font-weight: 800;
+            }
+            Text {
+                text: "This restores recommended hardware safety guards (Battery Glitch, AC Flicker, Battery-Safe Keep-Alive), default sensor toggles (TNT2–TNT5 off), OMEN Key behavior, and UI preferences.\n\nYour built-in and detected motherboard database will be preserved.";
+                color: Theme.fg-1;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: end;
+                AuroraButton {
+                    text: "Cancel";
+                    clicked => { root.active-dialog = 0; }
+                }
+                AuroraButton {
+                    text: "Reset Safe Defaults";
+                    danger: true;
+                    clicked => {
+                        root.active-dialog = 0;
+                        root.confirm-reset-defaults();
+                    }
+                }
+            }
+        }
+    }
+
+    // 8: Update Available & SHA-256 Installer Modal
+    if root.active-dialog == 8 : Card {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: Math.min(620px, parent.width - 48px);
+        height: Math.min(520px, parent.height - 48px);
+        border-radius: Theme.r-lg;
+        border-color: Theme.aurora-1;
+
+        VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: 8px;
+                Text {
+                    text: "Update Available — OmenMon " + (root.update-available-tag != "" ? root.update-available-tag : root.update-available-version);
+                    color: Theme.fg-0;
+                    font-size: 16px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+                if root.update-available-prerelease : VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    Rectangle {
+                        height: 20px;
+                        border-radius: Theme.r-xs;
+                        background: Theme.warn.transparentize(82%);
+                        border-width: 1px;
+                        border-color: Theme.warn.transparentize(35%);
+                        HorizontalLayout {
+                            padding-left: 7px;
+                            padding-right: 7px;
+                            Text {
+                                text: "PRE-RELEASE";
+                                color: Theme.warn-soft;
+                                font-family: Theme.font-mono;
+                                font-size: 9px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    AuroraButton {
+                        text: "Close";
+                        enabled: !root.update-downloading;
+                        clicked => { root.active-dialog = 0; }
+                    }
+                }
+            }
+
+            // Version & Safety callout strip
+            Rectangle {
+                background: Theme.bg-2;
+                border-radius: Theme.r-sm;
+                border-width: 1px;
+                border-color: Theme.aurora-1.transparentize(65%);
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 4px;
+                    Text {
+                        text: "Current: v2.0.0  ->  New: " + (root.update-available-tag != "" ? root.update-available-tag : root.update-available-version);
+                        color: Theme.aurora-1;
+                        font-family: Theme.font-mono;
+                        font-size: 12px;
+                        font-weight: 700;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: "SHA-256 verified against SHA256SUMS.txt. Your OmenMon.xml, AutoCal, and fan profiles are preserved.";
+                        color: Theme.fg-2;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            // Scrollable Release Notes container
+            Rectangle {
+                background: Theme.bg-input;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Theme.hairline;
+                vertical-stretch: 1;
+                min-height: 80px;
+                ScrollView {
+                    VerticalLayout {
+                        padding: 12px;
+                        Text {
+                            wrap: word-wrap;
+                            color: Theme.fg-1;
+                            font-size: 12px;
+                            text: root.update-release-notes != ""
+                                ? root.update-release-notes
+                                : "No release notes provided.";
+                        }
+                    }
+                }
+            }
+
+            // Optional error box
+            if root.update-error-text != "" : Rectangle {
+                background: #3b1219;
+                border-radius: Theme.r-sm;
+                border-width: 1px;
+                border-color: Theme.danger-btn;
+                VerticalLayout {
+                    padding: 10px;
+                    Text {
+                        text: root.update-error-text;
+                        color: Theme.danger-text;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            // Download & SHA-256 Verification progress section
+            if root.update-downloading : VerticalLayout {
+                spacing: 6px;
+                Rectangle {
+                    height: 10px;
+                    background: Theme.bg-3;
+                    border-radius: 5px;
+                    clip: true;
+                    Rectangle {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width * (Math.min(100, Math.max(0, root.update-download-percent)) / 100);
+                        height: parent.height;
+                        background: Theme.aurora-grad;
+                        border-radius: 5px;
+                        animate width { duration: 150ms; easing: ease-out; }
+                    }
+                }
+                HorizontalLayout {
+                    alignment: space-between;
+                    spacing: 8px;
+                    Text {
+                        text: root.update-status-text;
+                        color: Theme.fg-1;
+                        font-size: 12px;
+                        horizontal-stretch: 1;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: root.update-download-percent + "%";
+                        color: Theme.aurora-1;
+                        font-family: Theme.font-mono;
+                        font-size: 12px;
+                        font-weight: 700;
+                    }
+                }
+            }
+
+            // Footer button row
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: 10px;
+                AuroraButton {
+                    text: "Skip This Version";
+                    enabled: !root.update-downloading && root.update-available-tag != "";
+                    clicked => {
+                        root.skip-update-version(root.update-available-tag);
+                        root.active-dialog = 0;
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+                    AuroraButton {
+                        text: "Open on GitHub";
+                        enabled: !root.network-offline-mode && root.update-release-url != "";
+                        clicked => { root.open-release-notes-url(root.update-release-url); }
+                    }
+                    if root.update-downloading : AuroraButton {
+                        text: "Cancel Download";
+                        danger: true;
+                        clicked => { root.cancel-update(); }
+                    }
+                    if !root.update-downloading : AuroraButton {
+                        text: "Download & Install";
+                        primary: true;
+                        enabled: !root.network-offline-mode && root.update-available && !root.update-downloading;
+                        clicked => { root.download-and-install-update(); }
+                    }
+                }
+            }
+        }
+    }
+    }
+}
