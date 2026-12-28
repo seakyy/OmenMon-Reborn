@@ -11,6 +11,7 @@ thiserror.workspace = true
 serde.workspace = true
 toml.workspace = true
 quick-xml.workspace = true
+serde_json.workspace = true
 tracing.workspace = true
 
 [dependencies.windows]
@@ -27,6 +28,8 @@ features = [
     "Win32_Storage_FileSystem",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Networking_WinHttp",
     "Win32_System_Variant",
     "Win32_System_Ole",
     "Win32_System_Rpc",
