@@ -1,7 +1,7 @@
 # OmenMon Reborn v2.0.0 — Pre-Release Hardware Test Report
 
-> **v2.0.0 FINAL RELEASE STATUS: ALL 15 PRE-RELEASE DEFECTS (`BUG-01`–`BUG-15`) FIXED, AURORA UI COMPLETE, P0/P1/P2 HARDENED & VERIFIED.**
-> The original M1/M2 pre-release hardware audit (2026-11-14) catalogued 15 defects below. All 15 defects — including both release blockers (`BUG-07` and `BUG-11`) — plus Slint 1.18 software-only Aurora UI completion & P3 UX/tray polish, P0/P1/P2 fan/AutoCal/ThermalPanic/`XFCD`/WMI/Task Scheduler fixes, Win32 SDDL security boundaries, and offline Linux `man`-style documentation (`docs/MANUAL.md`, `omenmon man`, GUI `Help & Manual`) have been implemented and verified under **555 passing automated tests** (0 failed, 3 live-hardware ignored), **0 clippy warnings**, and **21 visually audited screenshots**.
+> **v2.0.0 FINAL RELEASE STATUS: ALL 15 PRE-RELEASE DEFECTS (`BUG-01`–`BUG-15`) FIXED, AURORA UI COMPLETE, P0/P1/P2 HARDENED, OPT-IN AUTO-UPDATER & OFFLINE MODE VERIFIED.**
+> The original M1/M2 pre-release hardware audit (2026-11-14) catalogued 15 defects below. All 15 defects — including both release blockers (`BUG-07` and `BUG-11`) — plus Slint 1.18 software-only Aurora UI completion & P3 UX/tray polish, P0/P1/P2 fan/AutoCal/ThermalPanic/`XFCD`/WMI/Task Scheduler fixes, Win32 SDDL security boundaries, offline Linux `man`-style documentation (`docs/MANUAL.md`, `omenmon man`, GUI `Help & Manual`), CI/security upgrades (`quick-xml 0.41`, `serde_json 1.0.157`, `url 2.5.9`, `.cargo/audit.toml`, `.gitattributes`), and the Morphe-style opt-in WinHTTP + CNG SHA-256 Auto-Updater & hard Offline Mode kill-switch (Issue #270) have been implemented and verified under **578 passing automated tests** (0 failed, 3 live-hardware ignored), **0 clippy warnings**, and **25 visually audited screenshots**.
 
 ## v2.0.0 Final Resolution Matrix (`BUG-01` – `BUG-15`)
 
@@ -27,21 +27,22 @@
 
 | Verification Target | Passed | Failed | Ignored | Key Coverage |
 |---|---:|---:|---:|---|
-| `omenmon-core` (unit) | **207** | 0 | 3 | Win32 SDDL DACLs (`SDDL_EC_MUTEX`, `SDDL_FAN_DATA_PIPE`, `SDDL_ADMIN_ONLY_PIPE`), `release_manual_fan_control`/`apply_preset`, `FanProgramRunner` mode-restore/pause, `FanCurveError::OutOfOrder`, `AutoCalStore` wide-spaced boards, WMI COM `VT_I4` & event reconnect, UTF-16LE Task Scheduler XML, crash log rotation, 18-topic `manual.rs` |
+| `omenmon-core` (unit) | **221** | 0 | 3 | Win32 SDDL DACLs (`SDDL_EC_MUTEX`, `SDDL_FAN_DATA_PIPE`, `SDDL_ADMIN_ONLY_PIPE`), audited native WinHTTP opt-in auto-updater (`os/updater.rs`: Offline Mode hard gate, TLS 1.2/1.3, strict GitHub host/redirect allowlist, SemVer, pure-Win32 `MoveFileExW` atomic swap + rollback) & CNG `BCrypt` SHA-256 (`os/sha256.rs`, NIST FIPS 180-4), `quick-xml 0.41`, `release_manual_fan_control`/`apply_preset`, `FanProgramRunner` mode-restore/pause, `FanCurveError::OutOfOrder`, `AutoCalStore` wide-spaced boards, WMI COM `VT_I4` & event reconnect, UTF-16LE Task Scheduler XML, crash log rotation, 18-topic CRLF-normalized `manual.rs` |
 | `omenmon-cli` (unit) | **80** | 0 | 0 | `man`/`-Man`, `batcare --password-stdin`, `bios --fantable` ceiling, `baseboard` redaction, `CTRL_LOGOFF/SHUTDOWN_EVENT`, `ecmon` overflow/history caps, `DiagEnvOptions::from_live_host_with_ec`, trusted sibling GUI lookup |
-| `omenmon-gui` (`lib` + `bin` unit) | **58** | 0 | 0 | `lib` **49** + `bin` **9**: Slint 1.18 software renderer (zero dGPU wakeup), `AuroraSlider`, Lucide icons, 60s sparklines & dynamic RPM headroom, `XFCD`/Adapter/Throttling pills, independent CPU/GPU manual sliders, `Detected:` refresh-rate quick-pick chips, 6-row keyboard grid + two-step preset delete UX, collapsed `AnimTable 0x07`, `Pause Live Dump`, absolute app-dir default export/diag paths, decoupled switch saves, tray Battery Care submenu + GPU-mode reboot balloon, `SDDL_ADMIN_ONLY_PIPE`, P0–P2 `HardwareActor` state machine, 21-screenshot visual verification |
-| `omenmon-e2e` (`lib` + Tiers 1–5) | **210** | 0 | 0 | Feature contracts (75), boundaries (75), pairwise (16), stress scenarios (15), adversarial & manual parity (`t5_001`–`t5_028`, 28 tests) |
-| **Workspace Total** | **555** | **0** | **3** | **Clippy (`--all-targets -- -D warnings`): 0 warnings** |
+| `omenmon-gui` (`lib` + `bin` unit) | **65** | 0 | 0 | `lib` **55** + `bin` **10**: Slint 1.18 software renderer (zero dGPU wakeup), `AuroraSlider`, Lucide icons, 60s sparklines & dynamic RPM headroom, `XFCD`/Adapter/Throttling pills, independent CPU/GPU manual sliders, `Detected:` refresh-rate quick-pick chips, 6-row keyboard grid + two-step preset delete UX, collapsed `AnimTable 0x07`, `Pause Live Dump`, absolute app-dir default export/diag paths, decoupled switch saves, Settings **Updates & Internet Access** card + **Update Available & SHA-256 Installer** modal (Dialog 8) + System Tray `Disconnect from Internet (Offline Mode)` / `Check for Updates...` + Battery Care submenu + GPU-mode reboot balloon, `SDDL_ADMIN_ONLY_PIPE`, P0–P2 `HardwareActor` state machine, 25-screenshot visual verification |
+| `omenmon-e2e` (`lib` + Tiers 1–5) | **212** | 0 | 0 | Feature contracts (75), boundaries (75), pairwise (16), stress scenarios & audited WinHTTP confinement (15), adversarial, manual parity & updater/offline verification (`t5_001`–`t5_030`, 30 tests) |
+| **Workspace Total** | **578** | **0** | **3** | **581 total tests; Clippy (`--all-targets -- -D warnings`): 0 warnings** |
 
 #### Release Binary & Security Gate Summary (`v2.0.0`)
 - **Release Binaries (`cargo build --release --locked --workspace`, `opt-level = "z"`, `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, `overflow-checks = true`, embedded `OmenMon.manifest`):**
-  - `target/release/omenmon.exe`: **2,454,528 bytes (~2.34 MiB)**
-  - `target/release/omenmon-gui.exe`: **18,986,496 bytes (~18.11 MiB)**
-- **GUI Renderer & Memory Hygiene:** Slint 1.18 `renderer-software` + `backend-winit` (`default-features = false`, zero OpenGL/FemtoVG/dGPU wakeup), downscaled `Logo128.png` + embedded `IoMon.ttf`, `SLINT_DESTROY_WINDOW_ON_HIDE=1` + `EmptyWorkingSet` on tray hide, **21/21** rendered PNGs (`tab0..6` `1100×720`, `narrow_tab0..6` `880×600`, `dialog0..6`) visually audited.
-- **Win32 SDDL Security Boundary (`crates/omenmon-core/src/os/security.rs`):**
+  - `target/release/omenmon.exe`: **~2.34 MiB**
+  - `target/release/omenmon-gui.exe`: **~18.11 MiB**
+- **GUI Renderer & Memory Hygiene:** Slint 1.18 `renderer-software` + `backend-winit` (`default-features = false`, zero OpenGL/FemtoVG/dGPU wakeup), downscaled `Logo128.png` + embedded `IoMon.ttf`, `SLINT_DESTROY_WINDOW_ON_HIDE=1` + `EmptyWorkingSet` on tray hide, **25/25** rendered PNGs (`tab0..6`, `tab5_settings_updates`, `tab5_settings_offline` at `1100×720`; `narrow_tab0..6`, `narrow_tab5_updates` at `880×600`; `dialog0..7` at `1100×720`) visually audited.
+- **Win32 SDDL & Updater Security Boundaries (`crates/omenmon-core/src/os/{security,updater,sha256}.rs`):**
   - `Global\Access_EC` mutex: `SDDL_EC_MUTEX` (`BA`/`SY` full control, `WD` `0x001F0001` for cross-app EC synchronization).
   - `\\.\pipe\OmenMon_FanData`: `SDDL_FAN_DATA_PIPE` (`BA`/`SY` full control, `AU` `GENERIC_READ` read-only for overlays/DeltaT).
   - `\\.\pipe\OmenMon_GUI_IPC`: `SDDL_ADMIN_ONLY_PIPE` (`BA`/`SY` only when elevated; rejects non-elevated IPC clients).
+  - **Opt-In Auto-Updater & Offline Mode:** Zero external network crates; WinHTTP confined exclusively to `crates/omenmon-core/src/os/updater.rs` behind `if policy.offline_mode` (`t4_005`), default `AutoUpdateEnabled=false` (zero silent network calls on fresh install), CNG `BCrypt` constant-time SHA-256 verification against `SHA256SUMS.txt`, and pure-Win32 `MoveFileExW` atomic swap preserving `OmenMon.xml` and `OmenMon-AutoCal.xml` (`t5_029`, `t5_030`).
 
 ---
 

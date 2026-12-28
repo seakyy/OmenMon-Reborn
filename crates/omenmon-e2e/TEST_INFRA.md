@@ -52,13 +52,13 @@
   - `src/process.rs` — sibling binary locator (`omenmon.exe`) & safe non-mutating CLI runner with timeout & hardware-mutation blocklist
   - `src/pipe.rs` — Win32 named-pipe test client/server helpers for `OmenMon_FanData` & `OmenMon_GUI_IPC` wire contracts
   - `src/validators.rs` — hand-rolled XXE-safe XML tokenizer and schema validators (`validate_omenmon_xml`, `validate_autocal_xml`, `validate_fan_profile_xml`, `validate_manifest`) plus `serde_json` `AppConfig` round-trip validator (`roundtrip_app_config_json`)
-  - `src/safety.rs` — safety invariant checkers (`AutoDetector` write=0, `TNT2–5` `Use=false`, `8E41` 12-op bypass, zero outbound network telemetry scan)
+  - `src/safety.rs` — safety invariant checkers (`AutoDetector` write=0, `TNT2–5` `Use=false`, `8E41` 12-op bypass, workspace zero-telemetry & audited WinHTTP confinement scan enforcing `WinHttp*` exclusively in `crates/omenmon-core/src/os/updater.rs` + `if policy.offline_mode` hard gate)
   - `tests/tier1_features.rs` — Tier 1 isolated happy-path & contract tests (`75` tests)
   - `tests/tier2_boundaries.rs` — Tier 2 boundary, edge & negative-input tests (`75` tests)
   - `tests/tier3_pairwise.rs` — Tier 3 pairwise cross-feature combination tests (`16` tests)
   - `tests/tier4_scenarios.rs` — Tier 4 real-world multi-feature application & stress/invariant scenarios (`15` tests)
-  - `tests/tier5_adversarial.rs` — Tier 5 production M3/M5 engines, adversarial fuzz/storms, Post-M6 Core/CLI/GUI regressions, Enterprise hardening & Core/CLI/GUI `man` parity (`28` tests, `t5_001`–`t5_028`)
-  - `TEST_READY.md` — release readiness summary and exact verification counts (**`210` E2E tests**; **`555` passing workspace tests, `3` live-hardware ignored** across all 4 crates)
+  - `tests/tier5_adversarial.rs` — Tier 5 production M3/M5 engines, adversarial fuzz/storms, Post-M6 Core/CLI/GUI regressions, Enterprise hardening, Core/CLI/GUI `man` parity & opt-in auto-updater / Offline Mode adversarial tests (`30` tests, `t5_001`–`t5_030`)
+  - `TEST_READY.md` — release readiness summary and exact verification counts (**`212` E2E tests**; **`578` passing workspace tests, `3` live-hardware ignored** across all 4 crates)
 
 ## Real-World Application Scenarios (Tier 4)
 | # | Scenario | Features Exercised | Complexity |
@@ -67,7 +67,7 @@
 | 2 | 23-board `HasMaxFanFreeze` ceiling & `OmenMon.xml` cross-check | FA-01, FA-05, FA-15 | Medium |
 | 3 | 12-op `8E41` Transcend 14 freeze-guard matrix | FA-09, FA-15 | High |
 | 4 | `TNT2–5` default exclusion under extreme sensor readings (`99 °C`) | FA-03, FA-15 | Medium |
-| 5 | Workspace-wide zero outbound network telemetry static audit | FA-15 | Medium |
+| 5 | Workspace-wide zero telemetry & audited WinHTTP updater confinement static audit | FA-15 | Medium |
 | 6 | Guard Ledger & 69-model `OmenMon.xml` full schema + config round-trip | FA-01, FA-15 | High |
 | 7 | Concurrent 8-thread EC R/W/Dump stress & 1024-entry `EcTrace` integrity | FA-08 | High |
 | 8 | Torn-read fault injection stress across 16-bit EC tachometer reads | FA-08 | High |
@@ -86,5 +86,5 @@ For `N = 15` feature areas:
 - **Tier 2**: `>= 5 * N = 75` tests (actual: **75**)
 - **Tier 3**: `>= N = 15` tests (actual: **16**)
 - **Tier 4**: `>= max(5, N / 2) = 8` tests (actual: **15**)
-- **Tier 5**: M3/M5 engines, adversarial fuzz/storms, regressions & `man` parity (actual: **28**)
-- **Total E2E**: **210** passing E2E tests (Tiers 1–5 + `lib`), part of **555** passing automated workspace tests (+ `3` live-hardware `#[ignore]`d tests in `omenmon-core`).
+- **Tier 5**: M3/M5 engines, adversarial fuzz/storms, regressions, `man` parity & updater/offline verification (actual: **30**)
+- **Total E2E**: **212** passing E2E tests (Tiers 1–5 + `lib`), part of **578** passing automated workspace tests (+ `3` live-hardware `#[ignore]`d tests in `omenmon-core`).
