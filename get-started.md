@@ -36,7 +36,7 @@ OmenMon Reborn provides fine-grained control over HP cooling profiles, custom fa
 
 ## Key Features & Highlights
 
-- **Pure Native Rust (Edition 2024)**: Compiled natively to Windows x64 (`omenmon.exe` ~2.4 MiB and `omenmon-gui.exe` ~18.8 MiB) with `[profile.release] overflow-checks = true`, thin LTO, zero `.NET Framework` runtime dependency, zero telemetry & zero silent network calls on fresh install, `quick-xml 0.41` / `serde_json 1.0.157` / `url 2.5.9` security upgrades, WiX v4 MSI + Portable ZIP packaging, and CycloneDX SBOM / SLSA provenance.
+- **Pure Native Rust (Edition 2024)**: Compiled natively to Windows x64 (`omenmon.exe` 2.63 MiB / `2,753,024` bytes and `omenmon-gui.exe` 19.12 MiB / `20,043,776` bytes) with `[profile.release] overflow-checks = true`, thin LTO, zero `.NET Framework` runtime dependency, zero telemetry & zero silent network calls on fresh install, `quick-xml 0.41` / `serde_json 1.0.157` / `url 2.5.9` security upgrades, WiX v4 MSI + Portable ZIP packaging, CycloneDX SBOM / SLSA provenance, and **625 passing automated tests** (0 failed, 3 live-hardware ignored).
 - **Opt-In Auto-Updater & Hard Offline Mode Kill-Switch**: Strictly opt-in GitHub Releases updater (`<AutoUpdateEnabled>false</AutoUpdateEnabled>` by default — zero silent background requests on fresh install) with configurable frequency (`Every Startup` / `Daily (24h)` / `Weekly (7d)`), optional pre-releases, `Skip This Version`, CLI support (`omenmon update check|install`), and a hard **Disconnect from Internet (Offline Mode)** kill-switch (`<NetworkOfflineMode>` / `omenmon config set offline-mode true`) in Settings and the System Tray that blocks all outbound WinHTTP calls before `WinHttpOpen` is ever called. Uses zero external network crates — only Windows native WinHTTP (TLS 1.2/1.3, strict GitHub HTTPS host/redirect allowlist, zero identifying headers), CNG `BCrypt` constant-time SHA-256 + `WinVerifyTrust` Authenticode downgrade protection, TOCTOU-safe unique owner+SYSTEM staging directory, and pure-Win32 `MoveFileExW` atomic binary swap (zero `.bat`/PowerShell scripts) preserving `OmenMon.xml`, `OmenMon-AutoCal.xml`, and custom fan profiles.
 - **Dual Interface, Slint 1.18 Software Renderer & Offline `man` Pages**:
   - Full-featured **Command-Line Interface** (`omenmon.exe`, `asInvoker` manifest) supporting both modern subcommands (`bios`, `fan`, `ec`, `ecmon`, `prog`, `probe`, `diag`, `cal`, `batcare`, `task`, `run`, `gui`, `man`, `update`, `config`, `display`, `completions`) and legacy chainable `-Verb` syntax, plus `--json`, `--no-color`/`NO_COLOR`, and C# v1.6.2 exit codes (`0`–`4`).
@@ -70,8 +70,8 @@ OmenMon Reborn provides fine-grained control over HP cooling profiles, custom fa
 - **Portable ZIP (`OmenMon-v2.0.0-Release.zip`):** Extract to any writable folder and run directly; configuration saves side-by-side in `<exe_dir>\OmenMon.xml`.
 
 ### Binary & Configuration Layout
-- `omenmon.exe` (~2.4 MiB release, `asInvoker`) — Command-line interface. Invoking bare `omenmon` with no arguments wakes an already-running GUI window via named-pipe IPC or launches sibling `omenmon-gui.exe` (falling back to printing `omenmon fan` status if `--json` is passed or `omenmon-gui.exe` is absent).
-- `omenmon-gui.exe` (~18.8 MiB release, `requireAdministrator`) — Slint 1.18 software-rendered desktop GUI and System Tray application (`--minimize` / `-m` starts hidden in tray; `--toggle` / `-t` toggles window visibility).
+- `omenmon.exe` (2.63 MiB / `2,753,024` bytes release, `asInvoker`) — Command-line interface. Invoking bare `omenmon` with no arguments wakes an already-running GUI window via named-pipe IPC or launches sibling `omenmon-gui.exe` (falling back to printing `omenmon fan` status if `--json` is passed or `omenmon-gui.exe` is absent).
+- `omenmon-gui.exe` (19.12 MiB / `20,043,776` bytes release, `requireAdministrator`) — Slint 1.18 software-rendered desktop GUI and System Tray application (`--minimize` / `-m` starts hidden in tray; `--toggle` / `-t` toggles window visibility).
 - `OmenMon.xml` — Resolved in deterministic order: `--config <path>` / `OMENMON_CONFIG` -> writable portable `<exe_dir>\OmenMon.xml` -> `%PROGRAMDATA%\OmenMon\OmenMon.xml` (for `Program Files` MSI installs) -> `%APPDATA%\OmenMon\OmenMon.xml`. Run `omenmon config path` to check the active path.
 - `LpcACPIEC.bin` *(embedded-only)* — Official namazso-signed PawnIO ACPI EC module compiled directly into both binaries via `include_bytes!`. No sidecar `LpcACPIEC.bin` file is loaded from disk at runtime; `PawnIOLib.dll` is resolved strictly in trust order (`HKLM -> Program Files -> Authenticode-verified sidecar`).
 - `OmenMon-AutoCal.xml` *(generated automatically if you run Auto-Calibration)* — Persisted tachometer offset sidecar with self-healing mismatch detection.
@@ -81,7 +81,7 @@ OmenMon Reborn provides fine-grained control over HP cooling profiles, custom fa
 ```powershell
 cargo build --locked -p omenmon-cli              # Fresh debug CLI required before E2E
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked --no-fail-fast
+cargo test --workspace --locked --no-fail-fast   # 625 passed, 0 failed, 3 ignored
 cargo build --release --locked --workspace       # Release binaries (GUI requireAdministrator, CLI asInvoker)
 ```
 

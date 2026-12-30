@@ -296,9 +296,9 @@ fn scan_dir_recursive(
     Ok(())
 }
 
-/// Verifies all required shipped assets under `Resources/` exist and are non-empty.
+/// Verifies all required shipped assets under `Resources/` and repository root exist and are non-empty.
 pub fn verify_shipped_resources(repo_root: &Path) -> Result<()> {
-    let required = [
+    let required_resources = [
         "LpcACPIEC.bin",
         "IoMon.ttf",
         "Icon.ico",
@@ -307,9 +307,10 @@ pub fn verify_shipped_resources(repo_root: &Path) -> Result<()> {
         "Keyboard.png",
         "KeyboardOff.png",
         "Logo.png",
+        "Logo128.png",
     ];
     let res_dir = repo_root.join("Resources");
-    for file in required {
+    for file in required_resources {
         let path = res_dir.join(file);
         if !path.is_file() {
             return Err(format!("Missing required asset: {}", path.display()));
@@ -318,6 +319,31 @@ pub fn verify_shipped_resources(repo_root: &Path) -> Result<()> {
             std::fs::metadata(&path).map_err(|e| format!("Stat {}: {}", path.display(), e))?;
         if meta.len() == 0 {
             return Err(format!("Asset {} is empty (0 bytes)", path.display()));
+        }
+    }
+
+    let required_root_files = [
+        "OmenMon.xml",
+        "OmenMon.manifest",
+        "OmenMon-cli.manifest",
+        "LICENSE.md",
+        "THIRD_PARTY_NOTICES.md",
+        "SECURITY.md",
+        "README.md",
+        "docs/MANUAL.md",
+    ];
+    for rel in required_root_files {
+        let path = repo_root.join(rel);
+        if !path.is_file() {
+            return Err(format!("Missing required shipped file: {}", path.display()));
+        }
+        let meta =
+            std::fs::metadata(&path).map_err(|e| format!("Stat {}: {}", path.display(), e))?;
+        if meta.len() == 0 {
+            return Err(format!(
+                "Shipped file {} is empty (0 bytes)",
+                path.display()
+            ));
         }
     }
     Ok(())

@@ -23,7 +23,7 @@
 
 > **OmenMon-Reborn v2.0.0 (Native Rust)** — an active pure-Rust rewrite and continuation by **[seakyy](https://github.com/seakyy)** for HP Omen and HP Victus laptops on Windows 10/11 x64.  
 >
-> Built on Rust edition 2024 (`omenmon-gui.exe` ~18.8 MiB + `omenmon.exe` ~2.4 MiB) with **zero `.NET Framework` dependency**, **zero telemetry**, **zero silent network calls on fresh install** (opt-in WinHTTP auto-updater + hard Offline Mode kill-switch), **Slint 1.18 software-only rendering** (zero OpenGL / discrete GPU wake-ups), a **69-model XML database**, read-only **Heuristic Auto-Detector**, enterprise **WiX v4 MSI** & **Portable ZIP** packaging, CycloneDX SBOM & SLSA provenance, and Win32 SDDL security boundaries.
+> Built on Rust edition 2024 (`omenmon-gui.exe` 19.12 MiB / `20,043,776` bytes + `omenmon.exe` 2.63 MiB / `2,753,024` bytes) with **zero `.NET Framework` dependency**, **zero telemetry**, **zero silent network calls on fresh install** (opt-in WinHTTP auto-updater + hard Offline Mode kill-switch), **Slint 1.18 software-only rendering** (zero OpenGL / discrete GPU wake-ups), a **69-model XML database**, read-only **Heuristic Auto-Detector**, enterprise **WiX v4 MSI** & **Portable ZIP** packaging, CycloneDX SBOM & SLSA provenance, Win32 SDDL security boundaries, and **625 passing automated tests** (0 failed, 3 live-hardware ignored).
 
 **OmenMon-Reborn** replaces bulky OEM suites (OMEN Gaming Hub) with direct HP WMI BIOS (`hpqBIntM`) and Microsoft-signed [PawnIO](https://pawnio.eu/) Embedded Controller (EC) control — giving you temperature monitoring, custom 2D fan curves, CPU power limits (PL1/PL4), GPU MUX switching, HP Battery Care, 4-zone RGB keyboard lighting, and full CLI automation without bloat, ads, or background telemetry.
 
@@ -55,7 +55,7 @@ Install the Microsoft-signed **[PawnIO](https://pawnio.eu/)** kernel driver (`Pa
 
 | Feature | Highlights |
 | :--- | :--- |
-| **Pure Native Rust x64 Workspace** | 4-crate Cargo workspace (Rust edition 2024: `omenmon-core`, `omenmon-cli`, `omenmon-gui`, `omenmon-e2e`) producing `omenmon-gui.exe` (~18.8 MiB) and `omenmon.exe` (~2.4 MiB) with `[profile.release] overflow-checks = true` and zero `.NET` dependency. |
+| **Pure Native Rust x64 Workspace** | 4-crate Cargo workspace (Rust edition 2024: `omenmon-core`, `omenmon-cli`, `omenmon-gui`, `omenmon-e2e`) producing `omenmon-gui.exe` (19.12 MiB) and `omenmon.exe` (2.63 MiB) with `[profile.release] overflow-checks = true`, **625 passing automated tests**, and zero `.NET` dependency. |
 | **Aurora Desktop GUI (Slint 1.18 Software Renderer)** | CPU software-only rendering (`renderer-software` + `backend-winit`, zero OpenGL/dGPU wake-up; `SLINT_DESTROY_WINDOW_ON_HIDE=1` + `EmptyWorkingSet` RAM trim on tray hide), keyboard- and drag-accessible `AuroraSlider` controls, Lucide vector icons, `IoMon.ttf` tabular figures, 60-second 1-Hz sparklines, `XFCD` countdown & BIOS Adapter/Throttling badges, Linked/Independent CPU & GPU manual fan sliders, Interactive 2D Fan Curve Editor with 1-click templates, 6-row vector 4-zone RGB keyboard grid, `AdvancedMode`-gated EC Register Inspector, and dynamic `IoMon.ttf` system tray temperature badge. |
 | **Enterprise & Scriptable CLI (`asInvoker`)** | `omenmon.exe` uses `asInvoker` so `--help`, `man`, `config`, `completions`, and piping never force UAC (hardware writes report clean exit codes `0`–`4` when unprivileged). Supports modern subcommands (`bios`, `fan`, `ec`, `ecmon`, `prog`, `probe`, `diag`, `cal`, `batcare`, `task`, `run`, `gui`, `man`, plus new `update check\|install`, `config path\|get\|set\|reset`, `display refresh\|off\|reload-color`, `completions <powershell\|bash\|zsh>`), `--no-color`/`NO_COLOR`, `--json`, and full legacy C# v1.6.2 chainable `-Verb` syntax. |
 | **Offline `man`-Style Manual** | Canonical [`docs/MANUAL.md`](docs/MANUAL.md) compiled directly into both binaries — browse 18 categorized topics offline via `omenmon man [topic]` (`--list`, `--search`, `--all`, `--json`) or press `F1` in the GUI **Help & Manual** tab. |
@@ -83,8 +83,8 @@ Install the Microsoft-signed **[PawnIO](https://pawnio.eu/)** kernel driver (`Pa
 | Crate | License | Purpose |
 | :--- | :--- | :--- |
 | `crates/omenmon-core` | `GPL-3.0-or-later` | Trait-abstracted HAL (`EcIo`, `BiosClient`, `WmiSysInfo`, `DisplayController`, `BatteryCareClient`, `TaskSchedulerBackend`, `UpdateTransport`), PawnIO/EC/WMI backends, SDDL security (`os/security.rs`), audited WinHTTP updater (`os/updater.rs`) & CNG SHA-256 (`os/sha256.rs`), XXE-safe `OmenMon.xml` engine & enterprise config resolution, `FanCurve`/`FanProgramRunner`, `EcDiffScanner`, `PowerPolicy`, `FanDataPipeServer`, and embedded `manual` parser. |
-| `crates/omenmon-cli` | `GPL-3.0-or-later` | Native `omenmon.exe` CLI (~2.4 MiB release, `asInvoker` manifest) with modern + legacy chainable verbs, `update`/`config`/`display`/`completions`, `--json`, `--no-color`, and `omenmon man`. |
-| `crates/omenmon-gui` | `GPL-3.0-only` | Native `omenmon-gui.exe` Slint 1.18 software-rendered Aurora GUI (~18.8 MiB release, `requireAdministrator` manifest), dedicated COM-MTA `HardwareActor`, Admin-only `IpcServer`, `IoMon.ttf` dynamic tray badge, and interactive `Help & Manual` (`F1`) tab. |
+| `crates/omenmon-cli` | `GPL-3.0-or-later` | Native `omenmon.exe` CLI (2.63 MiB release, `asInvoker` manifest) with modern + legacy chainable verbs, `update`/`config`/`display`/`completions`, `--json`, `--no-color`, and `omenmon man`. |
+| `crates/omenmon-gui` | `GPL-3.0-only` | Native `omenmon-gui.exe` Slint 1.18 software-rendered Aurora GUI (19.12 MiB release, `requireAdministrator` manifest), dedicated COM-MTA `HardwareActor`, Admin-only `IpcServer`, `IoMon.ttf` dynamic tray badge, and interactive `Help & Manual` (`F1`) tab. |
 | `crates/omenmon-e2e` | `GPL-3.0-or-later` | 5-tier opaque-box and adversarial verification suite covering feature contracts, boundaries, pairwise integration, multi-feature scenarios, fuzzing, IPC/pipe DoS resilience, updater/offline audits, and CLI verification. |
 
 ---
@@ -105,12 +105,12 @@ cargo build --locked -p omenmon-cli
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 
-# 3. Run the full workspace test suite
+# 3. Run the full workspace test suite (625 passed, 0 failed, 3 live-hardware ignored)
 cargo test --workspace --locked --no-fail-fast
 
 # 4. Build optimized release binaries
 cargo build --release --locked --workspace
-# Outputs: target\release\omenmon.exe (~2.4 MiB) & target\release\omenmon-gui.exe (~18.8 MiB)
+# Outputs: target\release\omenmon.exe (2.63 MiB / 2,753,024 B) & target\release\omenmon-gui.exe (19.12 MiB / 20,043,776 B)
 ```
 
 > **Launching CLI vs GUI:** Running bare `omenmon.exe` with no arguments wakes an existing `omenmon-gui.exe` via IPC or launches sibling `omenmon-gui.exe` (or prints `omenmon fan` status if `--json` is passed or the GUI binary is absent). Use `omenmon-gui.exe --minimize` (or `omenmon gui --minimize`) to start directly in the system tray. Release builds embed `OmenMon.manifest` (`requireAdministrator`) in `omenmon-gui.exe` and `OmenMon-cli.manifest` (`asInvoker`) in `omenmon.exe`.

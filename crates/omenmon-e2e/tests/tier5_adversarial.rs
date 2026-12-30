@@ -1,7 +1,10 @@
 use omenmon_core::config::models::{load_builtin_models, parse_models_from_xml};
-use omenmon_core::config::{AppConfig, FanProgramConfig, FanProgramLevelConfig, default_message};
+use omenmon_core::config::{
+    AppConfig, ConfigPathSource, FanProgramConfig, FanProgramLevelConfig, ResolvedConfigPath,
+    default_message, resolve_config_path_with,
+};
 use omenmon_core::diag::{CRASH_LOG_MAX_FILES, REDACTED_SERIAL, write_crash_log_in_dir};
-use omenmon_core::error::{EcError, EcResult, Result as CoreResult};
+use omenmon_core::error::{BiosError, EcError, EcResult, OmenError, Result as CoreResult};
 use omenmon_core::guards::{
     AcTransition, BatteryGlitchEvent, ES_CONTINUOUS_FLAG, ES_SYSTEM_REQUIRED_FLAG,
     ExecutionStateBackend, PowerPolicy, ThermalPanicAction, ThermalPanicGuard,
@@ -41,12 +44,14 @@ use omenmon_core::os::updater::{
     CHECKSUMS_ASSET_NAME, CLI_BINARY_ASSET_NAME, GITHUB_API_LATEST_URL, GUI_BINARY_ASSET_NAME,
     MAX_API_RESPONSE_BYTES, MIN_PE_BINARY_BYTES, NetworkPolicy, ReleaseAsset, SemVer,
     StagedUpdateResult, UpdateError, UpdateReleaseInfo, UpdateStage, UpdateTransport,
-    UpdaterService, WinHttpUpdateTransport, cleanup_old_update_artifacts, resolve_redirect_url,
-    should_auto_check, validate_update_url,
+    UpdaterService, WinHttpUpdateTransport, cleanup_old_update_artifacts, is_cli_binary_path,
+    resolve_redirect_url, should_auto_check, validate_update_url,
 };
 use omenmon_core::os::wmi_event::{PermanentSubscriptionSpec, WmiSubscriptionBackend};
 use omenmon_core::split_windows_args;
-use omenmon_e2e::fixtures::{TempWorkspace, read_shipped_manifest, read_shipped_omenmon_xml};
+use omenmon_e2e::fixtures::{
+    TempWorkspace, read_shipped_manifest, read_shipped_omenmon_xml, repo_root,
+};
 use omenmon_e2e::mocks::{
     MockBiosClient, MockBiosTransport, MockClock, MockEcIo, MockEcLockBackend, MockEcPortIo,
     MockPowerStatusSource, MockTaskSchedulerBackend, MockWmiSysInfo,
@@ -67,8 +72,9 @@ use omenmon_gui::tray_icon_gen::{
 };
 use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
-use std::io::Write as _;
-use std::path::PathBuf;
+use std::io::{Read as _, Write as _};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
@@ -2594,18 +2600,36 @@ fn t5_025_core_runner_partial_restore_split_args_crash_rotation_and_manifest() {
     );
     let _ = GpuPowerData::from_level(GpuPowerLevel::Minimum);
 
-    // 2. split_windows_args preserves quoted PowerShell args from shipped OmenMon.xml KeyCustomAction
+    // 2. Shipped OmenMon.xml KeyCustomAction defaults must be disabled and empty (zero hidden
+    //    PowerShell/DllImport payloads), while split_windows_args still preserves quoted args.
     let shipped_xml = read_shipped_omenmon_xml().expect("Read shipped OmenMon.xml");
     let shipped_cfg = AppConfig::from_xml_str(&shipped_xml).expect("Parse shipped OmenMon.xml");
-    let exec_args = shipped_cfg.key_custom_action.exec_args.trim();
     assert!(
-        !exec_args.is_empty(),
-        "Shipped KeyCustomAction.ExecArgs must be non-empty"
+        !shipped_cfg.key_custom_action.enabled,
+        "Shipped KeyCustomAction must be disabled by default"
     );
-    let split = split_windows_args(exec_args);
+    assert!(
+        shipped_cfg.key_custom_action.exec_cmd.trim().is_empty(),
+        "Shipped KeyCustomAction.ExecCmd must be empty by default, got {:?}",
+        shipped_cfg.key_custom_action.exec_cmd
+    );
+    assert!(
+        shipped_cfg.key_custom_action.exec_args.trim().is_empty(),
+        "Shipped KeyCustomAction.ExecArgs must be empty by default, got {:?}",
+        shipped_cfg.key_custom_action.exec_args
+    );
+    assert!(
+        !shipped_xml.contains("DllImport")
+            && !shipped_xml.to_ascii_lowercase().contains("powershell"),
+        "Shipped OmenMon.xml must not carry hidden PowerShell/DllImport payloads"
+    );
+
+    let synthetic_args =
+        r#"/c start /min "" powershell -WindowStyle Hidden -Command "[DllImport(\"user32.dll\")]""#;
+    let split = split_windows_args(synthetic_args);
     assert!(
         split.len() >= 8,
-        "Expected parsed cmd/powershell args from shipped OmenMon.xml, got {:?}",
+        "Expected parsed cmd/powershell args from synthetic Windows command line, got {:?}",
         split
     );
     assert_eq!(split[0], "/c");
@@ -3528,4 +3552,913 @@ fn t5_030_updater_cng_sha256_tamper_rejection_and_atomic_swap_preserves_config()
         assert_eq!(std::fs::read(&xml_path).unwrap(), sentinel_xml);
         assert_eq!(std::fs::read(&autocal_path).unwrap(), sentinel_autocal);
     }
+}
+
+/// E2E-T5-031 [Enterprise Regression — FanProgramRunner without BIOS SetGpuPower]:
+/// On hosts whose BIOS returns `rc=3` (`CommandUnavailable`) or `rc=4` (`ErrorCode(4)`) for
+/// `GetGpuPower` (`0x21`) / `SetGpuPower` (`0x22`), `FanProgramRunner` latches
+/// `gpu_power_supported() == Some(false)` after the first unsupported error (zero retry-storm),
+/// continues extending `XFCD` countdown and firing BIOS heartbeats, and populates structured
+/// `ProgramStatusEvent` fields + `last_outcome()`.
+#[test]
+fn t5_031_fan_program_runner_without_bios_gpu_power_no_retry_storm() {
+    for unsupported_rc in [3i32, 4i32] {
+        let transport = Arc::new(MockBiosTransport::new());
+        transport.set_handler(move |cmd, cmd_type, _in_data, out_size| {
+            if cmd == BiosCmd::Default as u32 && (cmd_type == 0x21 || cmd_type == 0x22) {
+                return Ok((unsupported_rc, vec![]));
+            }
+            if cmd == BiosCmd::Default as u32 && cmd_type == 0x10 {
+                return Ok((0, vec![2, 0, 0, 0])); // fan count = 2
+            }
+            if cmd == BiosCmd::Default as u32 && cmd_type == 0x23 {
+                return Ok((0, vec![68, 0, 0, 0])); // BIOS CPU temp = 68 C
+            }
+            Ok((0, vec![0u8; out_size]))
+        });
+
+        let mut cfg = AppConfig::code_defaults();
+        cfg.fan_level_use_ec = false;
+        cfg.fan_program_mode_check_first = true;
+        cfg.update_program_interval = 5;
+        cfg.fan_countdown_extend_interval = 120;
+        cfg.fan_countdown_extend_threshold = 10;
+        cfg.bios_heartbeat_interval_ms = 20_000;
+        cfg.fan_programs.clear();
+        cfg.fan_programs.insert(
+            "NoGpuPowerProg".to_string(),
+            FanProgramConfig {
+                name: "NoGpuPowerProg".to_string(),
+                fan_mode: FanMode::Performance,
+                gpu_power: GpuPowerLevel::Maximum,
+                levels: vec![
+                    FanProgramLevelConfig {
+                        temperature: 0,
+                        cpu_level: 22,
+                        gpu_level: 22,
+                    },
+                    FanProgramLevelConfig {
+                        temperature: 65,
+                        cpu_level: 40,
+                        gpu_level: 44,
+                    },
+                ],
+            },
+        );
+
+        let ec = Arc::new(MockEcIo::new([0u8; 256]));
+        ec.set_reg(0x57, 68); // CPUT = 68 C
+        ec.set_reg(0xB7, 66); // GPTM = 66 C
+        ec.set_reg(0x63, 2); // XFCD low -> must be extended
+        ec.set_reg(0x95, FanMode::Performance as u8);
+
+        let clock = Arc::new(MockClock::new());
+        let bios: Arc<dyn omenmon_core::hw::traits::BiosClient> =
+            Arc::new(BiosSession::with_transport(
+                Box::new(SharedBiosTransport(transport.clone())),
+                "8BCD",
+                clock.clone(),
+            ));
+        let platform =
+            Platform::from_config_and_interfaces("8BCD", &cfg, Some(bios), Some(ec.clone()), None);
+        let mut runner = FanProgramRunner::new(cfg, clock.clone());
+
+        assert_eq!(runner.gpu_power_supported(), None);
+        assert!(
+            runner
+                .run(&platform, "NoGpuPowerProg", false)
+                .expect("Program must start cleanly even without BIOS SetGpuPower")
+        );
+        assert_eq!(
+            runner.gpu_power_supported(),
+            Some(false),
+            "rc={} must latch gpu_power_supported = Some(false)",
+            unsupported_rc
+        );
+
+        let set_gpu_calls_after_start = transport
+            .calls()
+            .iter()
+            .filter(|c| c.cmd == BiosCmd::Default as u32 && c.cmd_type == 0x22)
+            .count();
+        assert!(
+            set_gpu_calls_after_start <= 1,
+            "Expected at most 1 SetGpuPower probe for rc={}, got {}",
+            unsupported_rc,
+            set_gpu_calls_after_start
+        );
+
+        // Run 4 periodic ticks (advancing past both program interval & 20s heartbeat interval).
+        let mut saw_countdown_extend = false;
+        let mut saw_heartbeat = false;
+        for _ in 0..4 {
+            ec.set_reg(platform.preset.countdown_reg, 2);
+            clock.advance(Duration::from_secs(10));
+            let outcome = runner
+                .tick(&platform, true)
+                .expect("Periodic tick must succeed without SetGpuPower");
+            assert!(outcome.applied);
+            if outcome.countdown_extended {
+                saw_countdown_extend = true;
+            }
+            if outcome.heartbeat_sent {
+                saw_heartbeat = true;
+            }
+            let status = outcome
+                .status
+                .as_ref()
+                .expect("Structured ProgramStatusEvent must be emitted");
+            assert_eq!(status.cpu_temp, Some(68));
+            assert_eq!(status.gpu_temp, Some(66));
+            assert_eq!(status.fan1_level, Some(40));
+            assert_eq!(status.fan2_level, Some(44));
+        }
+
+        assert!(
+            saw_countdown_extend,
+            "XFCD countdown extension must continue running (rc={})",
+            unsupported_rc
+        );
+        assert!(
+            saw_heartbeat,
+            "BIOS heartbeat must continue firing (rc={})",
+            unsupported_rc
+        );
+
+        let last = runner
+            .last_outcome()
+            .expect("runner.last_outcome() must be populated");
+        assert_eq!(last.cpu_temp, 68);
+        assert_eq!(last.gpu_temp, 66);
+        assert_eq!(last.cpu_level, 40);
+        assert_eq!(last.gpu_level, 44);
+
+        // Zero retry-storm: SetGpuPower call count must NOT grow across the 4 subsequent ticks.
+        let set_gpu_calls_after_ticks = transport
+            .calls()
+            .iter()
+            .filter(|c| c.cmd == BiosCmd::Default as u32 && c.cmd_type == 0x22)
+            .count();
+        assert_eq!(
+            set_gpu_calls_after_ticks, set_gpu_calls_after_start,
+            "Zero retry-storm invariant violated for rc={}: calls grew {} -> {}",
+            unsupported_rc, set_gpu_calls_after_start, set_gpu_calls_after_ticks
+        );
+    }
+}
+
+/// E2E-T5-032 [Enterprise Regression — Platform HasMaxFanFreeze Ceiling vs `_forced` Override]:
+/// Verifies `Platform::set_fan_levels` internally clamps to `54` on `HasMaxFanFreeze` boards
+/// while preserving the BIOS `(0xFF, 0xFF)` auto-release sentinel, `Platform::set_max_fan(true)`
+/// refuses with `BiosError::FirmwareSafetySkip`, `set_max_fan(false)` remains allowed, and
+/// `set_fan_levels_forced` / `set_max_fan_forced` explicitly bypass the guard for `--force`.
+#[test]
+fn t5_032_platform_has_max_fan_freeze_ceiling_vs_forced_override() {
+    let freeze_board = MAX_FAN_FREEZE_BOARDS[0];
+    assert!(
+        omenmon_core::hw::preset::has_max_fan_freeze(freeze_board),
+        "Expected {} to be a HasMaxFanFreeze board",
+        freeze_board
+    );
+
+    // 1. BIOS fan-level mode (`fan_level_use_ec = false`)
+    let mut cfg = AppConfig::code_defaults();
+    cfg.fan_level_use_ec = false;
+    let bios = Arc::new(MockBiosClient::new(freeze_board));
+    let ec = Arc::new(MockEcIo::new([0u8; 256]));
+    let platform = Platform::from_config_and_interfaces(
+        freeze_board,
+        &cfg,
+        Some(bios.clone()),
+        Some(ec.clone()),
+        None,
+    );
+    assert!(platform.has_max_fan_freeze());
+
+    // Normal call clamps 55 -> 54
+    platform
+        .set_fan_levels(55, 55)
+        .expect("Clamped set_fan_levels must succeed");
+    assert_eq!(*bios.fan_levels.lock().unwrap(), (54, 54));
+
+    // BIOS auto-release sentinel (0xFF, 0xFF) is preserved verbatim
+    platform
+        .set_fan_levels(u8::MAX, u8::MAX)
+        .expect("BIOS release sentinel must pass through");
+    assert_eq!(*bios.fan_levels.lock().unwrap(), (u8::MAX, u8::MAX));
+
+    // Explicit forced override bypasses 54 clamp
+    platform
+        .set_fan_levels_forced(55, 55)
+        .expect("Forced fan levels must succeed");
+    assert_eq!(*bios.fan_levels.lock().unwrap(), (55, 55));
+
+    // Normal set_max_fan(true) is refused with FirmwareSafetySkip
+    let err = platform
+        .set_max_fan(true)
+        .expect_err("set_max_fan(true) must be blocked on HasMaxFanFreeze boards");
+    assert!(
+        matches!(
+            err,
+            OmenError::Bios(BiosError::FirmwareSafetySkip("SetMaxFan", ref b)) if b == freeze_board
+        ),
+        "Expected FirmwareSafetySkip('SetMaxFan', '{}'), got {:?}",
+        freeze_board,
+        err
+    );
+    assert!(!*bios.max_fan.lock().unwrap());
+
+    // Explicit forced override succeeds and disabling via normal set_max_fan(false) is allowed
+    platform
+        .set_max_fan_forced(true)
+        .expect("set_max_fan_forced(true) must bypass guard");
+    assert!(*bios.max_fan.lock().unwrap());
+    platform
+        .set_max_fan(false)
+        .expect("set_max_fan(false) must always be permitted");
+    assert!(!*bios.max_fan.lock().unwrap());
+
+    // 2. EC fan-level mode (`fan_level_use_ec = true`) also enforces 54 clamp vs _forced
+    let mut ec_cfg = AppConfig::code_defaults();
+    ec_cfg.fan_level_use_ec = true;
+    let ec2 = Arc::new(MockEcIo::new([0u8; 256]));
+    let ec_platform = Platform::from_config_and_interfaces(
+        freeze_board,
+        &ec_cfg,
+        Some(bios),
+        Some(ec2.clone()),
+        None,
+    );
+    ec_platform
+        .set_fan_levels(55, 55)
+        .expect("EC clamped set_fan_levels must succeed");
+    assert_eq!(ec2.get_reg(ec_platform.preset.fan_level_reg0), 54);
+    assert_eq!(ec2.get_reg(ec_platform.preset.fan_level_reg1), 54);
+
+    ec_platform
+        .set_fan_levels_forced(55, 55)
+        .expect("EC forced set_fan_levels must succeed");
+    assert_eq!(ec2.get_reg(ec_platform.preset.fan_level_reg0), 55);
+    assert_eq!(ec2.get_reg(ec_platform.preset.fan_level_reg1), 55);
+}
+
+/// E2E-T5-033 [Enterprise Regression — Config Path Resolution Fallback Chain]:
+/// Verifies deterministic priority order: `OMENMON_CONFIG` -> writable `<exe_dir>` ->
+/// `%PROGRAMDATA%\OmenMon` (when `<exe_dir>` is read-only, e.g. `Program Files`) ->
+/// `%APPDATA%\OmenMon` (when both `<exe_dir>` and `%PROGRAMDATA%` are read-only).
+#[test]
+fn t5_033_enterprise_config_path_resolution_fallbacks() {
+    let exe_dir = Path::new(r"C:\Program Files\OmenMon");
+    let program_data = r"C:\ProgramData";
+    let app_data = r"C:\Users\alice\AppData\Roaming";
+
+    // 1. OMENMON_CONFIG takes highest priority even when exe_dir is writable.
+    let env_res = resolve_config_path_with(
+        Some(r"D:\Enterprise\CustomOmenMon.xml"),
+        Some(exe_dir),
+        Some(program_data),
+        Some(app_data),
+        |_| true,
+    )
+    .expect("EnvVar resolution must succeed");
+    assert_eq!(
+        env_res,
+        ResolvedConfigPath {
+            path: PathBuf::from(r"D:\Enterprise\CustomOmenMon.xml"),
+            source: ConfigPathSource::EnvVar,
+        }
+    );
+
+    // 2. Empty/whitespace OMENMON_CONFIG is ignored; writable exe_dir resolves PortableExeDir.
+    let portable_res = resolve_config_path_with(
+        Some("   "),
+        Some(exe_dir),
+        Some(program_data),
+        Some(app_data),
+        |p| p == exe_dir,
+    )
+    .expect("PortableExeDir resolution must succeed");
+    assert_eq!(
+        portable_res,
+        ResolvedConfigPath {
+            path: exe_dir.join("OmenMon.xml"),
+            source: ConfigPathSource::PortableExeDir,
+        }
+    );
+
+    // 3. Read-only exe_dir (Program Files) falls back to writable %PROGRAMDATA%\OmenMon\OmenMon.xml.
+    let pd_res = resolve_config_path_with(
+        None,
+        Some(exe_dir),
+        Some(program_data),
+        Some(app_data),
+        |p| p.starts_with(program_data),
+    )
+    .expect("ProgramData fallback must succeed");
+    assert_eq!(
+        pd_res,
+        ResolvedConfigPath {
+            path: PathBuf::from(program_data)
+                .join("OmenMon")
+                .join("OmenMon.xml"),
+            source: ConfigPathSource::ProgramData,
+        }
+    );
+
+    // 4. Read-only exe_dir + read-only ProgramData falls back to %APPDATA%\OmenMon\OmenMon.xml.
+    let ad_res = resolve_config_path_with(
+        None,
+        Some(exe_dir),
+        Some(program_data),
+        Some(app_data),
+        |_| false,
+    )
+    .expect("AppData fallback must succeed");
+    assert_eq!(
+        ad_res,
+        ResolvedConfigPath {
+            path: PathBuf::from(app_data).join("OmenMon").join("OmenMon.xml"),
+            source: ConfigPathSource::AppData,
+        }
+    );
+}
+
+/// E2E-T5-034 [Enterprise Regression — Local Loopback TCP/HTTP & Updater Staging Safety]:
+/// 1. Starts a real local `127.0.0.1:0` TCP/HTTP listener and verifies `WinHttpUpdateTransport`
+///    enforces offline kill-switch, cancellation, header CRLF rejection, and strict HTTPS GitHub
+///    allowlist refusal (0 TCP connections ever made to loopback HTTP/HTTPS endpoints).
+/// 2. Exercises real loopback HTTP 404 & malicious 302 redirect responses against `UpdaterService`
+///    and `resolve_redirect_url`.
+/// 3. Verifies updater read-only / unwritable install directory rejection (`InstallNotWritable`
+///    with 0 network calls) and CLI-initiated (`omenmon.exe`) swap safety (`is_cli_binary_path`).
+#[test]
+fn t5_034_winhttp_loopback_policy_and_updater_staging_safety() {
+    // 1. Real local loopback TCP listener verifying WinHttpUpdateTransport never dials loopback
+    let listener = TcpListener::bind("127.0.0.1:0").expect("Bind loopback TcpListener");
+    let addr = listener.local_addr().expect("Loopback local_addr");
+    listener
+        .set_nonblocking(true)
+        .expect("Set nonblocking on loopback listener");
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let stop_server = Arc::new(AtomicBool::new(false));
+    let accepted_bg = Arc::clone(&accepted);
+    let stop_bg = Arc::clone(&stop_server);
+
+    let server_thread = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    accepted_bg.fetch_add(1, Ordering::SeqCst);
+                    let mut req_buf = [0u8; 1024];
+                    let n = stream.read(&mut req_buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    let resp = if req.contains("GET /redirect ") {
+                        "HTTP/1.1 302 Found\r\nLocation: https://evil.example.com/omenmon.exe\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found"
+                    };
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let winhttp = WinHttpUpdateTransport::new();
+    let cancel = AtomicBool::new(false);
+
+    // Offline kill-switch
+    assert_eq!(
+        winhttp
+            .get_bytes(
+                GITHUB_API_LATEST_URL,
+                "application/vnd.github+json",
+                NetworkPolicy::OFFLINE,
+                MAX_API_RESPONSE_BYTES,
+                &cancel,
+                &mut |_, _| {},
+            )
+            .unwrap_err(),
+        UpdateError::OfflineModeEnabled
+    );
+
+    // Pre-cancelled request
+    let cancelled_flag = AtomicBool::new(true);
+    assert_eq!(
+        winhttp
+            .get_bytes(
+                GITHUB_API_LATEST_URL,
+                "application/vnd.github+json",
+                NetworkPolicy::ONLINE,
+                MAX_API_RESPONSE_BYTES,
+                &cancelled_flag,
+                &mut |_, _| {},
+            )
+            .unwrap_err(),
+        UpdateError::Cancelled
+    );
+
+    // CRLF injection in Accept header rejected
+    assert!(matches!(
+        winhttp
+            .get_bytes(
+                GITHUB_API_LATEST_URL,
+                "application/json\r\nX-Injected: 1",
+                NetworkPolicy::ONLINE,
+                MAX_API_RESPONSE_BYTES,
+                &cancel,
+                &mut |_, _| {},
+            )
+            .unwrap_err(),
+        UpdateError::InvalidUrl(_)
+    ));
+
+    // Loopback HTTP and HTTPS URLs are strictly blocked by allowlist BEFORE WinHttpOpen/Connect
+    let http_loopback = format!(
+        "http://{}/repos/seakyy/OmenMon-Reborn/releases/latest",
+        addr
+    );
+    let https_loopback = format!(
+        "https://{}/repos/seakyy/OmenMon-Reborn/releases/latest",
+        addr
+    );
+    assert!(matches!(
+        winhttp
+            .get_bytes(
+                &http_loopback,
+                "application/json",
+                NetworkPolicy::ONLINE,
+                MAX_API_RESPONSE_BYTES,
+                &cancel,
+                &mut |_, _| {},
+            )
+            .unwrap_err(),
+        UpdateError::InvalidUrl(_) | UpdateError::HostNotAllowed(_)
+    ));
+    assert!(matches!(
+        winhttp
+            .get_bytes(
+                &https_loopback,
+                "application/json",
+                NetworkPolicy::ONLINE,
+                MAX_API_RESPONSE_BYTES,
+                &cancel,
+                &mut |_, _| {},
+            )
+            .unwrap_err(),
+        UpdateError::InvalidUrl(_) | UpdateError::HostNotAllowed(_)
+    ));
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        0,
+        "WinHttpUpdateTransport must make 0 TCP connections to non-allowlisted loopback endpoints"
+    );
+
+    // 2. Real loopback HTTP 404 & 302 redirect handling via local test UpdateTransport adapter
+    struct LoopbackHttpTransport {
+        addr: std::net::SocketAddr,
+        path: &'static str,
+    }
+    impl UpdateTransport for LoopbackHttpTransport {
+        fn get_bytes(
+            &self,
+            url: &str,
+            _accept: &str,
+            policy: NetworkPolicy,
+            _max_bytes: usize,
+            cancel: &AtomicBool,
+            _on_progress: &mut dyn FnMut(u64, Option<u64>),
+        ) -> std::result::Result<Vec<u8>, UpdateError> {
+            if policy.offline_mode {
+                return Err(UpdateError::OfflineModeEnabled);
+            }
+            if cancel.load(Ordering::Acquire) {
+                return Err(UpdateError::Cancelled);
+            }
+            let current = validate_update_url(url)?;
+            let mut stream =
+                TcpStream::connect(self.addr).map_err(|e| UpdateError::Network(e.to_string()))?;
+            let req = format!(
+                "GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                self.path
+            );
+            stream
+                .write_all(req.as_bytes())
+                .map_err(|e| UpdateError::Network(e.to_string()))?;
+            let mut raw = String::new();
+            stream
+                .read_to_string(&mut raw)
+                .map_err(|e| UpdateError::Network(e.to_string()))?;
+            let status_code: u16 = raw
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+                let loc = raw
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Location: "))
+                    .unwrap_or("")
+                    .trim();
+                let _ = resolve_redirect_url(&current, loc)?;
+            }
+            if status_code != 200 {
+                return Err(UpdateError::HttpStatus(status_code));
+            }
+            Ok(raw.into_bytes())
+        }
+    }
+
+    let svc_404 = UpdaterService::new(LoopbackHttpTransport {
+        addr,
+        path: "/missing",
+    });
+    assert_eq!(
+        svc_404
+            .check_for_update("2.0.0", false, NetworkPolicy::ONLINE, &cancel)
+            .unwrap_err(),
+        UpdateError::HttpStatus(404)
+    );
+
+    let svc_redir = UpdaterService::new(LoopbackHttpTransport {
+        addr,
+        path: "/redirect",
+    });
+    assert!(matches!(
+        svc_redir
+            .check_for_update("2.0.0", false, NetworkPolicy::ONLINE, &cancel)
+            .unwrap_err(),
+        UpdateError::HostNotAllowed(_)
+    ));
+    assert_eq!(accepted.load(Ordering::SeqCst), 2);
+
+    stop_server.store(true, Ordering::Release);
+    let _ = server_thread.join();
+
+    // 3. Read-only / non-writable installation directory fails with InstallNotWritable BEFORE network
+    let ro_dir = TempDir::new().expect("Create temp dir for unwritable test");
+    let blocker_file = ro_dir.path().join("not_a_directory");
+    std::fs::write(&blocker_file, b"sentinel").expect("Write blocker file");
+    let unwritable_exe = blocker_file.join("omenmon.exe");
+
+    let recording = RecordingUpdateTransport::new(HashMap::new());
+    let ro_service = UpdaterService::new(SharedUpdateTransport(recording.clone()));
+    let dummy_release = UpdateReleaseInfo {
+        tag_name: "v2.1.0".to_string(),
+        name: "v2.1.0".to_string(),
+        version: SemVer::parse("2.1.0").unwrap(),
+        prerelease: false,
+        html_url: "https://github.com/seakyy/OmenMon-Reborn/releases/tag/v2.1.0".to_string(),
+        published_at: "2026-12-30T00:00:00Z".to_string(),
+        body: String::new(),
+        assets: vec![],
+    };
+    let ro_err = ro_service
+        .download_verify_and_install(
+            &dummy_release,
+            &unwritable_exe,
+            NetworkPolicy::ONLINE,
+            &cancel,
+            |_| {},
+        )
+        .unwrap_err();
+    assert!(
+        matches!(ro_err, UpdateError::InstallNotWritable(_)),
+        "Expected InstallNotWritable for unwritable install dir, got {:?}",
+        ro_err
+    );
+    assert_eq!(
+        recording.call_count(),
+        0,
+        "Unwritable install directory must fail before any network transfer"
+    );
+
+    // 4. CLI binary role safety: is_cli_binary_path + CLI-initiated swap updates CLI & sibling GUI without cross-overwrite
+    assert!(is_cli_binary_path(Path::new(r"C:\OmenMon\omenmon.exe")));
+    assert!(is_cli_binary_path(Path::new(r"C:\OmenMon\OMENMON.EXE")));
+    assert!(!is_cli_binary_path(Path::new(
+        r"C:\OmenMon\omenmon-gui.exe"
+    )));
+
+    let swap_dir = TempDir::new().expect("Create temp swap dir");
+    let cli_path = swap_dir.path().join(CLI_BINARY_ASSET_NAME);
+    let gui_path = swap_dir.path().join(GUI_BINARY_ASSET_NAME);
+    std::fs::write(&cli_path, b"MZ-OLD-CLI").unwrap();
+    std::fs::write(&gui_path, b"MZ-OLD-GUI").unwrap();
+
+    let new_cli = build_synthetic_pe_payload(MIN_PE_BINARY_BYTES + 1024, b"-CLI-NEW-");
+    let new_gui = build_synthetic_pe_payload(MIN_PE_BINARY_BYTES + 2048, b"-GUI-NEW-");
+    let cli_sha = sha256_hex(&new_cli).unwrap();
+    let gui_sha = sha256_hex(&new_gui).unwrap();
+    let sums = format!(
+        "{}  {}\n{}  {}\n",
+        cli_sha, CLI_BINARY_ASSET_NAME, gui_sha, GUI_BINARY_ASSET_NAME
+    );
+
+    let sums_url =
+        "https://github.com/seakyy/OmenMon-Reborn/releases/download/v2.1.0/SHA256SUMS.txt";
+    let cli_url = "https://github.com/seakyy/OmenMon-Reborn/releases/download/v2.1.0/omenmon.exe";
+    let gui_url =
+        "https://github.com/seakyy/OmenMon-Reborn/releases/download/v2.1.0/omenmon-gui.exe";
+    let mut map = HashMap::new();
+    map.insert(sums_url.to_string(), sums.as_bytes().to_vec());
+    map.insert(cli_url.to_string(), new_cli.clone());
+    map.insert(gui_url.to_string(), new_gui.clone());
+
+    let cli_release = UpdateReleaseInfo {
+        assets: vec![
+            ReleaseAsset {
+                name: CHECKSUMS_ASSET_NAME.to_string(),
+                download_url: sums_url.to_string(),
+                size: sums.len() as u64,
+            },
+            ReleaseAsset {
+                name: CLI_BINARY_ASSET_NAME.to_string(),
+                download_url: cli_url.to_string(),
+                size: new_cli.len() as u64,
+            },
+            ReleaseAsset {
+                name: GUI_BINARY_ASSET_NAME.to_string(),
+                download_url: gui_url.to_string(),
+                size: new_gui.len() as u64,
+            },
+        ],
+        ..dummy_release
+    };
+
+    let cli_svc = UpdaterService::new(SharedUpdateTransport(RecordingUpdateTransport::new(map)));
+    let res = cli_svc
+        .download_verify_and_install(
+            &cli_release,
+            &cli_path,
+            NetworkPolicy::ONLINE,
+            &cancel,
+            |_| {},
+        )
+        .expect("CLI-initiated atomic update must succeed");
+    assert_eq!(res.updated_cli_exe.as_deref(), Some(cli_path.as_path()));
+    assert_eq!(res.updated_gui_exe, gui_path);
+    assert_eq!(std::fs::read(&cli_path).unwrap(), new_cli);
+    assert_eq!(std::fs::read(&gui_path).unwrap(), new_gui);
+    let leftover_staging: Vec<String> = std::fs::read_dir(swap_dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".update."))
+        .collect();
+    assert!(
+        leftover_staging.is_empty(),
+        "Zero .update.* staging entries must remain: {:?}",
+        leftover_staging
+    );
+}
+
+/// E2E-T5-035 [Enterprise Regression — Non-Elevated CLI Subprocess Suite & Zero-ANSI NO_COLOR]:
+/// Exercises the compiled `omenmon.exe` binary for `--version`, `--help`, `config path --json`
+/// (default & `OMENMON_CONFIG`), `completions powershell`, `man --search -V --json`, and
+/// `--no-color` / `NO_COLOR=1` (strictly zero ANSI escape sequences).
+#[test]
+fn t5_035_cli_non_elevated_enterprise_subcommands_and_no_color() {
+    let runner = ProcessRunner::locate_omenmon_cli().expect("Locate omenmon.exe");
+
+    // 1. --version
+    let ver = runner.run(&["--version"]).expect("Run --version");
+    assert_eq!(ver.exit_code, 0, "stderr: {}", ver.stderr);
+    assert!(
+        ver.stdout.contains(omenmon_core::version()),
+        "Expected version '{}' in stdout: '{}'",
+        omenmon_core::version(),
+        ver.stdout
+    );
+
+    // 2. --help
+    let help = runner.run(&["--help"]).expect("Run --help");
+    assert_eq!(help.exit_code, 0, "stderr: {}", help.stderr);
+    for expected in ["config", "completions", "update", "display", "man"] {
+        assert!(
+            help.stdout.contains(expected),
+            "CLI --help must advertise '{}' subcommand",
+            expected
+        );
+    }
+
+    // 3. config path --json (default & OMENMON_CONFIG override)
+    let cfg_default = runner
+        .run(&["config", "path", "--json"])
+        .expect("Run config path --json");
+    assert_eq!(cfg_default.exit_code, 0, "stderr: {}", cfg_default.stderr);
+    assert!(
+        !cfg_default.stdout.contains("\x1b["),
+        "JSON output must contain zero ANSI escape codes"
+    );
+    let parsed_default: serde_json::Value =
+        serde_json::from_str(&cfg_default.stdout).expect("Valid JSON from config path --json");
+    assert!(
+        parsed_default
+            .get("path")
+            .and_then(|v| v.as_str())
+            .is_some()
+    );
+    assert!(
+        parsed_default
+            .get("source")
+            .and_then(|v| v.as_str())
+            .is_some()
+    );
+
+    let ws = TempWorkspace::new().expect("TempWorkspace for OMENMON_CONFIG");
+    let custom_xml = ws.file_path("enterprise-custom.xml");
+    let custom_str = custom_xml.to_string_lossy().to_string();
+    let cfg_override = runner
+        .run_with_env(
+            &["config", "path", "--json"],
+            &[("OMENMON_CONFIG", custom_str.as_str())],
+        )
+        .expect("Run config path --json with OMENMON_CONFIG");
+    assert_eq!(cfg_override.exit_code, 0, "stderr: {}", cfg_override.stderr);
+    let parsed_override: serde_json::Value =
+        serde_json::from_str(&cfg_override.stdout).expect("Valid JSON with OMENMON_CONFIG");
+    assert_eq!(
+        parsed_override.get("path").and_then(|v| v.as_str()),
+        Some(custom_str.as_str())
+    );
+    assert_eq!(
+        parsed_override.get("source").and_then(|v| v.as_str()),
+        Some("Env")
+    );
+
+    // 4. completions powershell
+    let comp = runner
+        .run(&["completions", "powershell"])
+        .expect("Run completions powershell");
+    assert_eq!(comp.exit_code, 0, "stderr: {}", comp.stderr);
+    assert!(
+        comp.stdout.contains("Register-ArgumentCompleter"),
+        "Expected PowerShell completer script, got len={}",
+        comp.stdout.len()
+    );
+
+    // 5. man --search -V --json (must NOT hijack `-V` into `--version`)
+    let man_search = runner
+        .run(&["man", "--search", "-V", "--json"])
+        .expect("Run man --search -V --json");
+    assert_eq!(man_search.exit_code, 0, "stderr: {}", man_search.stderr);
+    let parsed_man: serde_json::Value =
+        serde_json::from_str(&man_search.stdout).expect("Valid JSON from man --search -V --json");
+    assert!(
+        parsed_man.is_object() || parsed_man.is_array(),
+        "Expected structured JSON from man --search -V --json, got: {}",
+        man_search.stdout
+    );
+
+    // 6. --no-color flag & NO_COLOR=1 env var emit strictly zero ANSI escape sequences
+    let no_color_flag = runner
+        .run(&["--no-color", "man", "--list"])
+        .expect("Run --no-color man --list");
+    assert_eq!(
+        no_color_flag.exit_code, 0,
+        "stderr: {}",
+        no_color_flag.stderr
+    );
+    assert!(
+        !no_color_flag.stdout.contains("\x1b[") && !no_color_flag.stderr.contains("\x1b["),
+        "--no-color must emit zero ANSI escapes"
+    );
+
+    let no_color_env = runner
+        .run_with_env(&["man", "--list"], &[("NO_COLOR", "1")])
+        .expect("Run NO_COLOR=1 man --list");
+    assert_eq!(no_color_env.exit_code, 0, "stderr: {}", no_color_env.stderr);
+    assert!(
+        !no_color_env.stdout.contains("\x1b[") && !no_color_env.stderr.contains("\x1b["),
+        "NO_COLOR=1 must emit zero ANSI escapes"
+    );
+}
+
+/// E2E-T5-036 [Enterprise Regression — Real `omenmon-gui.exe` Subprocess Smoke Test]:
+/// Verifies `omenmon-gui.exe --version` and `--help` exit `0` cleanly without opening a GUI window.
+#[test]
+fn t5_036_gui_binary_non_elevated_smoke_version_and_help() {
+    let runner = ProcessRunner::locate_omenmon_gui().expect("Locate omenmon-gui.exe");
+
+    let ver = runner
+        .run_gui_smoke(&["--version"])
+        .expect("Run omenmon-gui.exe --version");
+    assert_eq!(
+        ver.exit_code, 0,
+        "omenmon-gui.exe --version failed (stderr: '{}')",
+        ver.stderr
+    );
+    assert!(
+        ver.stdout.contains("omenmon-gui") && ver.stdout.contains(omenmon_core::version()),
+        "Expected 'omenmon-gui {}' in stdout, got '{}'",
+        omenmon_core::version(),
+        ver.stdout
+    );
+
+    let help = runner
+        .run_gui_smoke(&["--help"])
+        .expect("Run omenmon-gui.exe --help");
+    assert_eq!(
+        help.exit_code, 0,
+        "omenmon-gui.exe --help failed (stderr: '{}')",
+        help.stderr
+    );
+    assert!(
+        help.stdout.contains("--version") && help.stdout.contains("--minimize"),
+        "Expected --version and --minimize in GUI --help stdout, got '{}'",
+        help.stdout
+    );
+}
+
+/// E2E-T5-037 [Release & Compliance Invariants]:
+/// Verifies split PE manifests (`OmenMon.manifest` = `requireAdministrator`/`2.0.0.0`,
+/// `OmenMon-cli.manifest` = `asInvoker`/`2.0.0.0`), `THIRD_PARTY_NOTICES.md` presence & content,
+/// and zero hardcoded `"2.0.0"` / `"v2.0.0"` version literals in `crates/omenmon-gui/ui/*.slint`
+/// or `crates/omenmon-gui/src/tray.rs`.
+#[test]
+fn t5_037_release_manifests_notices_and_zero_hardcoded_gui_versions() {
+    let root = repo_root();
+    let expected_ver = omenmon_core::version();
+    let expected_manifest_ver = format!("{}.0", expected_ver);
+
+    // 1. GUI manifest: requireAdministrator + matching version
+    let gui_manifest =
+        std::fs::read_to_string(root.join("OmenMon.manifest")).expect("Read OmenMon.manifest");
+    assert!(gui_manifest.contains("name=\"OmenMon.GUI\""));
+    assert!(gui_manifest.contains(&format!("version=\"{}\"", expected_manifest_ver)));
+    assert!(gui_manifest.contains("level=\"requireAdministrator\""));
+    assert!(gui_manifest.contains("PerMonitorV2"));
+    assert!(gui_manifest.contains("<ws19:activeCodePage>UTF-8</ws19:activeCodePage>"));
+
+    // 2. CLI manifest: asInvoker + matching version
+    let cli_manifest = std::fs::read_to_string(root.join("OmenMon-cli.manifest"))
+        .expect("Read OmenMon-cli.manifest");
+    assert!(cli_manifest.contains("name=\"OmenMon.CLI\""));
+    assert!(cli_manifest.contains(&format!("version=\"{}\"", expected_manifest_ver)));
+    assert!(cli_manifest.contains("level=\"asInvoker\""));
+    assert!(cli_manifest.contains("PerMonitorV2"));
+    assert!(cli_manifest.contains("<ws19:activeCodePage>UTF-8</ws19:activeCodePage>"));
+
+    // 3. THIRD_PARTY_NOTICES.md exists, is substantial, and covers required upstream attributions
+    let notices = std::fs::read_to_string(root.join("THIRD_PARTY_NOTICES.md"))
+        .expect("Read THIRD_PARTY_NOTICES.md");
+    assert!(
+        notices.len() > 1024,
+        "THIRD_PARTY_NOTICES.md appears unexpectedly small ({} bytes)",
+        notices.len()
+    );
+    for required_term in ["GPL", "Slint", "PawnIO", "Lucide"] {
+        assert!(
+            notices.contains(required_term),
+            "THIRD_PARTY_NOTICES.md must mention '{}'",
+            required_term
+        );
+    }
+
+    // 4. Zero hardcoded "2.0.0" / "v2.0.0" literals in GUI .slint files or tray.rs
+    //    (matching CI gate: ignores `//` comments and example lines containing `e.g.`)
+    let mut scan_files: Vec<PathBuf> = std::fs::read_dir(root.join("crates/omenmon-gui/ui"))
+        .expect("Read crates/omenmon-gui/ui")
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("slint"))
+        .collect();
+    scan_files.sort();
+    let tray_rs = root.join("crates/omenmon-gui/src/tray.rs");
+    assert!(tray_rs.is_file(), "Expected crates/omenmon-gui/src/tray.rs");
+    scan_files.push(tray_rs);
+
+    let mut hits = Vec::new();
+    let plain_ver = expected_ver;
+    let v_ver = format!("v{}", expected_ver);
+    for path in scan_files {
+        let content = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("Reading {}: {}", path.display(), e));
+        for (idx, line) in content.lines().enumerate() {
+            let code_part = line.split("//").next().unwrap_or("");
+            if code_part.to_ascii_lowercase().contains("e.g.") {
+                continue;
+            }
+            if code_part.contains(plain_ver) || code_part.contains(&v_ver) {
+                hits.push(format!(
+                    "{}:{}: {}",
+                    path.display(),
+                    idx + 1,
+                    code_part.trim()
+                ));
+            }
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "Hardcoded '{}' version literal(s) found in GUI UI/tray (bind env!(\"CARGO_PKG_VERSION\") instead): {:?}",
+        expected_ver,
+        hits
+    );
 }

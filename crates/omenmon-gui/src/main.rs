@@ -4286,8 +4286,8 @@ mod tests {
         prepopulate_window_from_config(&w, true, &base, &cs);
 
         // Inverted refresh rate presets (High < Low) must be rejected
-        w.set_preset_refresh_high(60);
-        w.set_preset_refresh_low(144);
+        w.set_preset_refresh_high_str("60".into());
+        w.set_preset_refresh_low_str("144".into());
         let err = collect_settings_from_ui(&w, &base)
             .expect_err("High Hz < Low Hz must fail settings validation");
         assert!(
@@ -4297,8 +4297,8 @@ mod tests {
         );
 
         // Restoring valid ordering succeeds
-        w.set_preset_refresh_high(144);
-        w.set_preset_refresh_low(60);
+        w.set_preset_refresh_high_str("144".into());
+        w.set_preset_refresh_low_str("60".into());
         assert!(collect_settings_from_ui(&w, &base).is_ok());
 
         // Custom OMEN Key App enabled with blank command must be rejected
@@ -4307,8 +4307,8 @@ mod tests {
         let cmd_err = collect_settings_from_ui(&w, &base)
             .expect_err("Custom App enabled with empty command must fail validation");
         assert!(
-            cmd_err.contains("Command"),
-            "error should describe missing custom command: {}",
+            cmd_err.contains("executable"),
+            "error should describe missing custom executable: {}",
             cmd_err
         );
 

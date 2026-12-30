@@ -707,7 +707,7 @@ fn forward_wmi_events(
     poll_interval: Duration,
 ) {
     let mux = WmiEventMultiplexer::start(sources, poll_interval);
-    let mut seen_gen = reconnect_gen.load(Ordering::Acquire);
+    let mut seen_gen = 0u64;
     while !stop.load(Ordering::Acquire) {
         let cur_gen = reconnect_gen.load(Ordering::Acquire);
         if cur_gen != seen_gen {
@@ -5451,6 +5451,7 @@ mod tests {
 
     struct MockWmiEvents {
         queue: Mutex<VecDeque<WmiEventKind>>,
+        poll_calls: AtomicU64,
         reconnect_calls: AtomicU64,
         closed: AtomicBool,
     }
@@ -5458,6 +5459,7 @@ mod tests {
         fn with_events(events: Vec<WmiEventKind>) -> Arc<Self> {
             Arc::new(Self {
                 queue: Mutex::new(events.into()),
+                poll_calls: AtomicU64::new(0),
                 reconnect_calls: AtomicU64::new(0),
                 closed: AtomicBool::new(false),
             })
@@ -5465,6 +5467,7 @@ mod tests {
     }
     impl WmiEventSource for MockWmiEvents {
         fn poll_event(&self, timeout: Duration) -> CoreResult<Option<WmiEventKind>> {
+            self.poll_calls.fetch_add(1, Ordering::AcqRel);
             if self.closed.load(Ordering::Acquire) {
                 return Ok(None);
             }
@@ -6664,13 +6667,17 @@ mod tests {
         assert!(after_detect.preset_display_name.contains("2023+"));
         assert_eq!(after_detect.cpu_rpm, 3600);
 
+        // Ensure the WMI watcher thread has started polling before signaling Resume
+        let ready_deadline = Instant::now() + Duration::from_secs(2);
+        while wmi_src.poll_calls.load(Ordering::Acquire) == 0 && Instant::now() < ready_deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+
         // PowerEvent::Resume triggers WMI event watcher reconnect via forward_wmi_events
         actor.send(ActorCommand::PowerEvent(PowerEvent::Resume));
-        let resumed = wait_snapshot_until(&rx, Duration::from_secs(5), |s| {
-            eprintln!("[dbg] status={:?} warn={:?}", s.status_message, s.last_warning);
+        let _resumed = wait_snapshot_until(&rx, Duration::from_secs(5), |s| {
             s.status_message.contains("System resumed")
         });
-        eprintln!("[dbg] resumed status={}", resumed.status_message);
         let deadline = Instant::now() + Duration::from_secs(2);
         while wmi_src.reconnect_calls.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));

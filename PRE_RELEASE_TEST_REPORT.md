@@ -1,7 +1,7 @@
-# OmenMon Reborn v2.0.0 — Pre-Release Hardware Test Report
+# OmenMon Reborn v2.0.0 — Pre-Release & Enterprise Release Verification Report
 
-> **v2.0.0 FINAL RELEASE STATUS: ALL 15 PRE-RELEASE DEFECTS (`BUG-01`–`BUG-15`) FIXED, AURORA UI COMPLETE, P0/P1/P2 HARDENED, OPT-IN AUTO-UPDATER & OFFLINE MODE VERIFIED.**
-> The original M1/M2 pre-release hardware audit (2026-11-14) catalogued 15 defects below. All 15 defects — including both release blockers (`BUG-07` and `BUG-11`) — plus Slint 1.18 software-only Aurora UI completion & P3 UX/tray polish, P0/P1/P2 fan/AutoCal/ThermalPanic/`XFCD`/WMI/Task Scheduler fixes, Win32 SDDL security boundaries, offline Linux `man`-style documentation (`docs/MANUAL.md`, `omenmon man`, GUI `Help & Manual`), CI/security upgrades (`quick-xml 0.41`, `serde_json 1.0.157`, `url 2.5.9`, `.cargo/audit.toml`, `.gitattributes`), and the Morphe-style opt-in WinHTTP + CNG SHA-256 Auto-Updater & hard Offline Mode kill-switch (Issue #270) have been implemented and verified under **578 passing automated tests** (0 failed, 3 live-hardware ignored), **0 clippy warnings**, and **25 visually audited screenshots**.
+> **v2.0.0 ENTERPRISE RELEASE VERDICT: ALL AUTOMATED RELEASE GATES PASSED (625/625 PASS, 0 FAILED, 3 LIVE-HARDWARE IGNORED, 0 CLIPPY WARNINGS) — READY FOR LIVE-HARDWARE MANUAL SIGN-OFF.**
+> All 15 defects catalogued in the historical M1/M2 pre-release hardware audit (2026-11-14) — including both original release blockers (`BUG-07` and `BUG-11`) — plus full Enterprise hardening (P0/P1/P2 core/GUI/CLI/packaging/security/legal), Slint 1.18 software-only Aurora UI completion & accessibility attributes, split least-privilege PE manifests (`asInvoker` CLI / `requireAdministrator` GUI), offline Linux `man`-style documentation (`docs/MANUAL.md`, `omenmon man`, GUI `Help & Manual`), WiX v4 MSI + winget + deterministic CycloneDX 1.5 SBOM packaging, and the audited WinHTTP + CNG SHA-256 + Authenticode-downgrade-protected opt-in Auto-Updater & hard Offline Mode kill-switch have been verified under **625 passing automated tests** (0 failed, 3 live-hardware ignored), **0 clippy warnings**, **0 rustfmt diffs**, **25 visually audited UI screenshots**, and non-elevated release binary & packaging smoke checks.
 
 ## v2.0.0 Final Resolution Matrix (`BUG-01` – `BUG-15`)
 
@@ -27,22 +27,34 @@
 
 | Verification Target | Passed | Failed | Ignored | Key Coverage |
 |---|---:|---:|---:|---|
-| `omenmon-core` (unit) | **221** | 0 | 3 | Win32 SDDL DACLs (`SDDL_EC_MUTEX`, `SDDL_FAN_DATA_PIPE`, `SDDL_ADMIN_ONLY_PIPE`), audited native WinHTTP opt-in auto-updater (`os/updater.rs`: Offline Mode hard gate, TLS 1.2/1.3, strict GitHub host/redirect allowlist, SemVer, pure-Win32 `MoveFileExW` atomic swap + rollback) & CNG `BCrypt` SHA-256 (`os/sha256.rs`, NIST FIPS 180-4), `quick-xml 0.41`, `release_manual_fan_control`/`apply_preset`, `FanProgramRunner` mode-restore/pause, `FanCurveError::OutOfOrder`, `AutoCalStore` wide-spaced boards, WMI COM `VT_I4` & event reconnect, UTF-16LE Task Scheduler XML, crash log rotation, 18-topic CRLF-normalized `manual.rs` |
-| `omenmon-cli` (unit) | **80** | 0 | 0 | `man`/`-Man`, `batcare --password-stdin`, `bios --fantable` ceiling, `baseboard` redaction, `CTRL_LOGOFF/SHUTDOWN_EVENT`, `ecmon` overflow/history caps, `DiagEnvOptions::from_live_host_with_ec`, trusted sibling GUI lookup |
-| `omenmon-gui` (`lib` + `bin` unit) | **65** | 0 | 0 | `lib` **55** + `bin` **10**: Slint 1.18 software renderer (zero dGPU wakeup), `AuroraSlider`, Lucide icons, 60s sparklines & dynamic RPM headroom, `XFCD`/Adapter/Throttling pills, independent CPU/GPU manual sliders, `Detected:` refresh-rate quick-pick chips, 6-row keyboard grid + two-step preset delete UX, collapsed `AnimTable 0x07`, `Pause Live Dump`, absolute app-dir default export/diag paths, decoupled switch saves, Settings **Updates & Internet Access** card + **Update Available & SHA-256 Installer** modal (Dialog 8) + System Tray `Disconnect from Internet (Offline Mode)` / `Check for Updates...` + Battery Care submenu + GPU-mode reboot balloon, `SDDL_ADMIN_ONLY_PIPE`, P0–P2 `HardwareActor` state machine, 25-screenshot visual verification |
-| `omenmon-e2e` (`lib` + Tiers 1–5) | **212** | 0 | 0 | Feature contracts (75), boundaries (75), pairwise (16), stress scenarios & audited WinHTTP confinement (15), adversarial, manual parity & updater/offline verification (`t5_001`–`t5_030`, 30 tests) |
-| **Workspace Total** | **578** | **0** | **3** | **581 total tests; Clippy (`--all-targets -- -D warnings`): 0 warnings** |
+| `omenmon-core` (unit) | **236** | 0 | 3 | `FanProgramRunner` `SetGpuPower` unsupported latch (zero retry-storm) & structured `ProgramStatusEvent`/`last_outcome()`, `Platform` internal `HasMaxFanFreeze` (`54`) ceiling + `_forced` overrides, enterprise config path resolution (`OMENMON_CONFIG` → portable → `%PROGRAMDATA%` → `%APPDATA%`), Win32 SDDL DACLs (`SDDL_EC_MUTEX`, `SDDL_FAN_DATA_PIPE`, `SDDL_ADMIN_ONLY_PIPE`, `owner_and_system_only`), `FILE_FLAG_FIRST_PIPE_INSTANCE`, audited WinHTTP opt-in auto-updater (`os/updater.rs`: Offline Mode hard gate, TLS 1.2/1.3, strict GitHub allowlist, private staging dir, CLI/GUI role safety, offline `WinVerifyTrust` Authenticode downgrade protection, CNG `BCrypt` SHA-256, `MoveFileExW` atomic swap + rollback), hardened PawnIO `LoadLibraryExW` + elevated unsigned sidecar refusal, `OmenMon.xml` cleared `<KeyCustomAction>` & `8D41` tach `112` (`0x70`), bounded WMI timeouts, 18-topic `manual.rs` |
+| `omenmon-cli` (unit) | **97** | 0 | 0 | Split `asInvoker` `OmenMon-cli.manifest`, new enterprise subcommands (`update`, `config`, `display`, `completions`), global `--no-color`/`NO_COLOR` (zero ANSI escapes) & `--config`, non-hijacked `-h`/`-V` flag values (`man --search -V`), `fan --force` wired to `set_max_fan_forced`/`set_fan_levels_forced`, structured `prog` telemetry, `task` user-writable path security warning, contiguous `SMD0..SMEF` (`0x04..=0x23`), `ecmon` VT processing, `run mux` multi-step error propagation, `batcare --password-stdin`, `man` drift guard |
+| `omenmon-gui` (`lib` + `bin` unit) | **73** | 0 | 0 | `lib` **61** + `bin` **12**: Slint 1.18 software renderer (zero dGPU wakeup), persistent `IpcServer` pipe reuse (`FILE_FLAG_FIRST_PIPE_INSTANCE`), `°C`/`°F` Thermal Panic alerts, dynamic `CARGO_PKG_VERSION` binding (0 hardcoded literals), `GPL-3.0-only` + About §5(d) notice, enterprise config path + honest save error surfacing, Slint accessibility attributes (`accessible-*`; `accesskit` deferred pending online lockfile update), PawnIO Driver Onboarding dialog (Dialog 9), strict `validate_release_browser_url`, `<Messages>` localization, `PLGPU` slider, DPI-aware Light/Dark tray icons, `--version`/`--help` CLI handling, 25/25 visual snapshots |
+| `omenmon-e2e` (`lib` + Tiers 1–5) | **219** | 0 | 0 | `lib` (**1**) + Tier 1 features (**75**) + Tier 2 boundaries (**75**) + Tier 3 pairwise (**16**) + Tier 4 stress & zero-telemetry audit (**15**) + Tier 5 adversarial, updater, loopback HTTP policy, enterprise CLI/GUI subprocess smoke & compliance invariants (`t5_001`–`t5_037`, **37**) |
+| **Workspace Total** | **625** | **0** | **3** | **628 total tests; `cargo fmt --all -- --check`: PASS; `cargo clippy --workspace --all-targets --locked -- -D warnings`: 0 warnings** |
 
-#### Release Binary & Security Gate Summary (`v2.0.0`)
-- **Release Binaries (`cargo build --release --locked --workspace`, `opt-level = "z"`, `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, `overflow-checks = true`, embedded `OmenMon.manifest`):**
-  - `target/release/omenmon.exe`: **~2.34 MiB**
-  - `target/release/omenmon-gui.exe`: **~18.11 MiB**
-- **GUI Renderer & Memory Hygiene:** Slint 1.18 `renderer-software` + `backend-winit` (`default-features = false`, zero OpenGL/FemtoVG/dGPU wakeup), downscaled `Logo128.png` + embedded `IoMon.ttf`, `SLINT_DESTROY_WINDOW_ON_HIDE=1` + `EmptyWorkingSet` on tray hide, **25/25** rendered PNGs (`tab0..6`, `tab5_settings_updates`, `tab5_settings_offline` at `1100×720`; `narrow_tab0..6`, `narrow_tab5_updates` at `880×600`; `dialog0..7` at `1100×720`) visually audited.
-- **Win32 SDDL & Updater Security Boundaries (`crates/omenmon-core/src/os/{security,updater,sha256}.rs`):**
+#### Release Binary, Packaging & Security Gate Summary (`v2.0.0`)
+- **Release Binaries (`cargo build --release --workspace --locked`, `opt-level = "z"`, `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, `overflow-checks = true`):**
+  - `target/release/omenmon.exe`: **2,753,024 bytes** (`2.63 MiB`), SHA-256 `949a49b632d5388a01cd673c78717f4e4c65481095454d9fa6072f503b25ce81`
+  - `target/release/omenmon-gui.exe`: **20,043,776 bytes** (`19.12 MiB`), SHA-256 `17cbaccf4c5d6829e981b1715e5223b7703b380b21a77d6687200f7902bbc207`
+  - `OmenMon.xml`: **102,570 bytes** (`100.17 KiB`), SHA-256 `d9e9aeeda072ee0c074f7e37b2b17306e0c675beccb266dd772733ab47235ba5`
+- **Embedded PE Manifest Gate (`mt.exe` extracted from release binaries):**
+  - `omenmon.exe`: **PASS** (`name="OmenMon.CLI"`, `version="2.0.0.0"`, `level="asInvoker"`, `PerMonitorV2`, `UTF-8`)
+  - `omenmon-gui.exe`: **PASS** (`name="OmenMon.GUI"`, `version="2.0.0.0"`, `level="requireAdministrator"`, `PerMonitorV2`, `UTF-8`)
+- **Non-Elevated Release Binary Smoke Tests:**
+  - `omenmon.exe`: `--version` (`omenmon 2.0.0`), `--help`, `man --json`, `man --search -V --json`, `config path --json` (default & `OMENMON_CONFIG`), `completions powershell` (4,649 chars), `--no-color` / `NO_COLOR=1` (0 ANSI escapes) — **ALL PASS**.
+  - `omenmon-gui.exe`: `--version` (`omenmon-gui 2.0.0`) and `--help` exit `0` cleanly without opening a window — **ALL PASS**.
+- **Packaging, SBOM & Supply-Chain Gate:**
+  - **CycloneDX 1.5 SBOM (`packaging/sbom/generate-sbom.py`):** **PASS** — valid CycloneDX 1.5 JSON (`360` components, `358` dependency nodes, `258,453` bytes, SHA-256 `ea8c2b69a80ce052b8a4db37896d2a21c122abb1e2e64e97b07ac0ce7c9747aa`).
+  - **Mock Release Archive & Checksums:** **PASS** — assembled mock `OmenMon-v2.0.0-Release.zip` (`9,150,402` bytes) + UTF-8 no-BOM LF `SHA256SUMS.txt` covering all 5 release artifacts; verified zero BOM, zero CR, and `5/5` SHA-256 matches (temp artifacts cleaned up).
+  - **Dependency Policy (`deny.toml` / `cargo-audit`):** `cargo-deny` and `cargo-audit` binaries are not installed on the local verification host; `deny.toml` license/ban policy was statically verified offline across all 357 Windows x64 crates, and full `cargo-audit` + `cargo-deny check` execution is enforced as a mandatory gate in `.github/workflows/ci.yml` (`security-audit`) and `.github/workflows/release.yml` (Stage 0 `security-gate`).
+- **GUI Renderer & Memory Hygiene:** Slint 1.18 `renderer-software` + `backend-winit` (`default-features = false`, zero OpenGL/FemtoVG/dGPU wakeup), downscaled `Logo128.png` + embedded `IoMon.ttf`, `SLINT_DESTROY_WINDOW_ON_HIDE=1` + `EmptyWorkingSet` on tray hide, **25/25** rendered PNGs visually audited, **0** hardcoded `"2.0.0"`/`"v2.0.0"` literals in `crates/omenmon-gui/ui/*.slint` or `src/tray.rs`.
+- **Win32 SDDL, PawnIO & Updater Security Boundaries (`crates/omenmon-core/src/os/{security,updater,sha256}.rs`, `hw/pawnio.rs`):**
   - `Global\Access_EC` mutex: `SDDL_EC_MUTEX` (`BA`/`SY` full control, `WD` `0x001F0001` for cross-app EC synchronization).
-  - `\\.\pipe\OmenMon_FanData`: `SDDL_FAN_DATA_PIPE` (`BA`/`SY` full control, `AU` `GENERIC_READ` read-only for overlays/DeltaT).
-  - `\\.\pipe\OmenMon_GUI_IPC`: `SDDL_ADMIN_ONLY_PIPE` (`BA`/`SY` only when elevated; rejects non-elevated IPC clients).
-  - **Opt-In Auto-Updater & Offline Mode:** Zero external network crates; WinHTTP confined exclusively to `crates/omenmon-core/src/os/updater.rs` behind `if policy.offline_mode` (`t4_005`), default `AutoUpdateEnabled=false` (zero silent network calls on fresh install), CNG `BCrypt` constant-time SHA-256 verification against `SHA256SUMS.txt`, and pure-Win32 `MoveFileExW` atomic swap preserving `OmenMon.xml` and `OmenMon-AutoCal.xml` (`t5_029`, `t5_030`).
+  - `\\.\pipe\OmenMon_FanData`: `SDDL_FAN_DATA_PIPE` (`BA`/`SY` full control, `AU` `GENERIC_READ` read-only for overlays/DeltaT) with `FILE_FLAG_FIRST_PIPE_INSTANCE`.
+  - `\\.\pipe\OmenMon_GUI_IPC`: `SDDL_ADMIN_ONLY_PIPE` (`BA`/`SY` only when elevated) with `FILE_FLAG_FIRST_PIPE_INSTANCE` and persistent pipe reuse across clients.
+  - `OmenMon.xml` `<KeyCustomAction>`: shipped disabled with empty `<ExecCmd>` / `<ExecArgs>` (removed legacy hidden PowerShell `DllImport` payload).
+  - **Opt-In Auto-Updater & Offline Mode:** Zero external network crates; WinHTTP confined exclusively to `crates/omenmon-core/src/os/updater.rs` behind `if policy.offline_mode` (`t4_005`, `t5_034`), default `AutoUpdateEnabled=false`, private owner+SYSTEM staging directory, CNG `BCrypt` constant-time SHA-256 verification against `SHA256SUMS.txt`, offline `WinVerifyTrust` Authenticode downgrade protection, and pure-Win32 `MoveFileExW` atomic swap preserving `OmenMon.xml` and `OmenMon-AutoCal.xml` (`t5_029`, `t5_030`, `t5_034`).
 
 ---
 
@@ -293,54 +305,26 @@ The following 15 issues and behavior discrepancies were catalogued and verified 
 
 ---
 
-## 6. Pre-Release Readiness Assessment
+## 6. Final v2.0.0 Enterprise Release Readiness Assessment
 
-### Overall Verdict: **RELEASE BLOCKED / CONDITIONAL UPON REMEDIATION OF RELEASE BLOCKERS**
+### Overall Verdict: **AUTOMATED RELEASE GATES PASSED — READY FOR LIVE-HARDWARE MANUAL SIGN-OFF**
 
-Following comprehensive adversarial review and hardware stress verification, the pre-release readiness status has been updated to reflect the full catalog of **15 verified defects**:
-- **Defect Inventory Summary:**
-  - **High Severity (Release Blockers):** 2 issues (BUG-07, BUG-11)
-  - **Medium Severity (Pre-Release Fixes):** 5 issues (BUG-01, BUG-08, BUG-09, BUG-12, BUG-13)
-  - **Low Severity (Release Notes / Maintenance Backlog):** 8 issues (BUG-02, BUG-03, BUG-04, BUG-05, BUG-06, BUG-10, BUG-14, BUG-15)
-  - **Total Catalogued Defects:** **15**
+All **15** historical pre-release defects (`BUG-01`–`BUG-15`, including both original release blockers `BUG-07` and `BUG-11`) have been fixed, hardened, and regression-tested under the v2.0.0 Enterprise verification suite:
 
----
+### 6.1 Automated Verification Summary (All Passed)
+- [x] **Formatting (`cargo fmt --all -- --check`):** PASS (0 diffs).
+- [x] **Static Analysis (`cargo clippy --workspace --all-targets --locked -- -D warnings`):** PASS (0 warnings).
+- [x] **Full Workspace Test Suite (`cargo test --workspace --locked`):** PASS (**625 passed**, **0 failed**, **3 ignored** live-hardware tests; **628 total**).
+- [x] **Release Build (`cargo build --release --workspace --locked`):** PASS (`omenmon.exe` = `2,753,024` B; `omenmon-gui.exe` = `20,043,776` B).
+- [x] **Embedded PE Manifest Verification (`mt.exe`):** PASS (`omenmon.exe` = `asInvoker`/`OmenMon.CLI`/`2.0.0.0`; `omenmon-gui.exe` = `requireAdministrator`/`OmenMon.GUI`/`2.0.0.0`).
+- [x] **Non-Elevated CLI & GUI Release Smoke Tests:** PASS (`omenmon.exe --version`, `--help`, `man --json`, `man --search -V --json`, `config path --json`, `completions powershell`, `--no-color`/`NO_COLOR=1`; `omenmon-gui.exe --version`, `--help`).
+- [x] **Packaging & SBOM Smoke Check:** PASS (CycloneDX 1.5 JSON SBOM with `360` components / `358` dependency nodes; mock `OmenMon-v2.0.0-Release.zip` + UTF-8 no-BOM LF `SHA256SUMS.txt` verified `5/5`).
+- [x] **Security & Compliance Invariants (`t4_005`, `t5_029`–`t5_037`):** PASS (zero outbound network crates, WinHTTP strictly confined behind offline kill-switch, cleared `<KeyCustomAction>` default, `THIRD_PARTY_NOTICES.md`, zero hardcoded GUI version literals, `HasMaxFanFreeze` `54` ceiling vs `_forced`, `FanProgramRunner` `SetGpuPower` unsupported latch, enterprise config fallback chain).
 
-### 6.1 Release Blockers (Mandatory Fixes Prior to Candidate Release)
-
-1. **BUG-07 (High Severity — Hardware Safety): Silent EC Register Address Integer Truncation**
-   - **Risk Assessment:** `crates/omenmon-cli/src/commands/ec.rs` silently truncates 32-bit register inputs via unchecked `reg as u8` casts. Input `999999` reads register `0x3F`, and input `0x100` reads register `0x00`. In write operations (`ec <reg>=<val>`), issuing `0x100=val` writes directly to EC register `0x00`, risking physical corruption of battery, thermal, or ACPI power configuration.
-   - **Remediation Requirement:** Must add strict range validation (`if reg > 0xFF`, `if word && reg > 0xFE`, `if val > 0xFF`) returning `anyhow::bail!` before any hardware driver calls are executed.
-
-2. **BUG-11 (High Severity — Concurrency & Process Integrity): Single-Instance Mutex Process Bypass**
-   - **Risk Assessment:** In `crates/omenmon-gui/src/main.rs:94-110`, when the single-instance mutex detects an existing instance (`already_running == true`), failure of `send_ipc_command_and_exit` causes execution to fall through to `MainWindow::new()?`. This spawns duplicate concurrent GUI processes with competing system tray icons, dual windows, and conflicting background polling threads competing for the ACPI EC mutex `Global\Access_EC`.
-   - **Remediation Requirement:** Add an unconditional exit guard (`std::process::exit(0)` or `return Ok(())`) within the `if already_running` branch so that a secondary process can never proceed to initialize UI windows or hardware polling.
-
----
-
-### 6.2 Pre-Release Improvements (Recommended Prior to General Availability)
-
-1. **BUG-01 (Medium Severity): `--json` Flag Passthrough**
-   - Forward `cli.json` to all subcommand execution handlers in `main.rs` and serialize structured outputs using `serde_json::to_string_pretty`.
-2. **BUG-08 (Medium Severity): Legacy Argument Normalization Ordering**
-   - Update `main.rs` normalization loop to inspect all command-line tokens, ensuring `omenmon -v -bios` and `omenmon --verbose -bios` correctly dispatch to the `bios` subcommand.
-3. **BUG-09 (Medium Severity): Malformed Input Reporting for Bios Parameters**
-   - Implement explicit error handling in `commands/bios.rs` to return `anyhow::bail!` with actionable syntax feedback when `--fanlevel` or `--color` parameters are malformed.
-4. **BUG-12 (Medium Severity): Persistent Named Pipe Handle Lifecycle**
-   - Refactor `ipc.rs` to keep the pipe handle open across client connections using `DisconnectNamedPipe` instead of destroying the pipe with `CloseHandle`. Add client retry logic with `WaitNamedPipe` in `omenmon-cli`.
-5. **BUG-13 (Medium Severity): Decouple Hardware EC Polling from Slint UI Thread**
-   - Move `poll_hardware()` to a dedicated background thread to prevent ACPI EC bus latencies from stalling the Slint event loop and causing UI micro-stutters.
-
----
-
-### 6.3 Standard Release Notes & Maintenance Backlog (Acceptable for Initial Release with Documentation)
-
-The following low-severity issues do not compromise system stability or hardware safety and may be documented in the v2.0.0 release notes and scheduled for v2.0.1 / v2.1.0 maintenance releases:
-- **BUG-02:** Add `--count` and `--timeout` parameters to `ecmon` for automated scripts.
-- **BUG-03:** Retain multi-zone state in `ColorTable` and bind Slint swatch clicks to zone color properties.
-- **BUG-04:** Implement 16x16 hex grid repeater view in Tab 4 (EC Registers).
-- **BUG-05:** Reduce tray event polling interval from 1000ms to 50ms for snappier tray responsiveness.
-- **BUG-06:** Consolidate window decorations by adding `no-frame: true` to Slint `MainWindow`.
-- **BUG-10:** Return non-zero exit codes on subcommand argument validation errors.
-- **BUG-14:** Manage window visibility via native Slint APIs rather than desktop title searching with `FindWindowW`.
-- **BUG-15:** Return `ERR: Unknown command` instead of unconditional `OK\n` in Named Pipe IPC server.
+### 6.2 Live-Hardware & CI Manual Sign-Off Checklist (Requires Physical HP Omen/Victus Host & GitHub Runner)
+The following checks require elevated physical HP hardware or GitHub Actions CI tooling (`wix`, `cargo-deny`, `cargo-audit`, Authenticode certificate) and must be signed off before publishing the final GitHub Release tag:
+- [ ] **Elevated Live-Hardware Core Tests:** Run `cargo test -p omenmon-core -- --ignored` elevated on an HP Omen/Victus host with PawnIO installed to verify live `Win32_BaseBoard`, `root\wmi\hpqBIntM`, and `PawnIOLib.dll` EC access.
+- [ ] **Live Fan Control, `XFCD` & `HasMaxFanFreeze` Verification:** Verify `omenmon fan`, `omenmon prog`, and GUI manual/curve sliders on physical hardware (confirming `54` ceiling clamp on freeze-prone boards and clean `release_manual_fan_control()` on exit).
+- [ ] **Physical Power & Sleep/Resume Transitions:** Unplug/replug AC power (AC-flicker debounce), suspend/resume Windows (EC resume grace + WMI event subscription reconnect), and verify Omen Key / MUX WMI events.
+- [ ] **MSI Installer & Uninstall Lifecycle (`packaging/wix/OmenMon.wxs`):** Install `OmenMon-v2.0.0-x64.msi` into `C:\Program Files\OmenMon\`, confirm non-elevated `omenmon config path` resolves to `%PROGRAMDATA%\OmenMon\OmenMon.xml`, verify silent `msiexec /i ... /qn`, upgrade, and clean uninstall (`cleanup-uninstall.ps1` removes scheduled tasks & WMI subscriptions).
+- [ ] **CI Security & Signing Gate:** Confirm `.github/workflows/ci.yml` (`security-audit`: `cargo-audit` + `cargo-deny check`, 25/25 UI snapshots, WiX v4 MSI build) and `.github/workflows/release.yml` (Stage 0 `security-gate`, Authenticode signing, SLSA provenance) pass green on the release commit.

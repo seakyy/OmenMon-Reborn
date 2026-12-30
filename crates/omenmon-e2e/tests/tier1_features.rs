@@ -1226,13 +1226,24 @@ fn t1_052_fa11_task_scheduler_enable_disable() {
     );
 }
 
-/// E2E-T1-053 [FA-11]: OmenMon.xml <KeyCustomAction> ships valid command and minimized flag.
+/// E2E-T1-053 [FA-11]: OmenMon.xml <KeyCustomAction> ships disabled with empty/safe defaults (no hidden PowerShell payload).
 #[test]
 fn t1_053_fa11_omen_key_custom_action_config_schema() {
     let xml = read_shipped_omenmon_xml().expect("Read OmenMon.xml");
     assert!(xml.contains("<KeyCustomAction>"));
-    assert!(xml.contains("<ExecCmd>cmd.exe</ExecCmd>"));
+    assert!(xml.contains("<Enabled>false</Enabled>"));
+    assert!(xml.contains("<ExecCmd></ExecCmd>"));
+    assert!(xml.contains("<ExecArgs></ExecArgs>"));
     assert!(xml.contains("<Minimized>true</Minimized>"));
+    assert!(
+        !xml.contains("DllImport") && !xml.to_ascii_lowercase().contains("powershell"),
+        "Shipped OmenMon.xml must not contain hidden PowerShell/DllImport payloads"
+    );
+    let cfg = AppConfig::from_xml_str(&xml).expect("Parse shipped OmenMon.xml");
+    assert!(!cfg.key_custom_action.enabled);
+    assert!(cfg.key_custom_action.exec_cmd.trim().is_empty());
+    assert!(cfg.key_custom_action.exec_args.trim().is_empty());
+    assert!(cfg.key_custom_action.minimized);
 }
 
 /// E2E-T1-054 [FA-11]: TaskKind variants serialize/deserialize cleanly via serde_json.
