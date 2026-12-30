@@ -3,7 +3,7 @@ name = "omenmon-gui"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
-license.workspace = true
+license = "GPL-3.0-only"
 repository.workspace = true
 
 [lib]
@@ -44,6 +44,8 @@ windows = { workspace = true, features = [
     "Win32_System_ProcessStatus",
     "Win32_Storage_FileSystem",
     "Win32_Security",
+    "Win32_System_Registry",
+    "Win32_System_Console",
 ] }
 
 [dev-dependencies]

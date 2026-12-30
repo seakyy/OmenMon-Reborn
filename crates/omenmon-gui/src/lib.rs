@@ -67,6 +67,7 @@ mod visual_tests {
     }
 
     fn populate_demo_state(w: &MainWindow) {
+        w.set_app_version(env!("CARGO_PKG_VERSION").into());
         w.set_product_name("HP OMEN 16 (2022, i9-12900H)".into());
         w.set_board_id("8A4C".into());
         w.set_preset_display_name("Omen 16 (2022)".into());
@@ -265,6 +266,7 @@ mod visual_tests {
         w.set_gpu_power("Maximum".into());
         w.set_pl1_limit(65);
         w.set_pl4_limit(115);
+        w.set_plgpu_limit(45);
         w.set_current_refresh_hz(165);
         w.set_preset_refresh_high(165);
         w.set_preset_refresh_low(60);
@@ -674,6 +676,7 @@ mod visual_tests {
         w.set_active_tab(2);
         w.set_pl1_limit(65);
         w.set_pl4_limit(115);
+        w.set_plgpu_limit(45);
         advance_headless_clock(500);
         let (pl_init_cs, _) = render_and_check(&sw, W, H, &mut buf);
         let dragged_pl1 =
@@ -1367,5 +1370,45 @@ mod visual_tests {
             "",
             "preset-name-input must clear after deletion (zero lingering text)"
         );
+    }
+
+    #[test]
+    fn test_pawnio_onboarding_dialog_and_app_version_render_cleanly() {
+        const W: usize = 1100;
+        const H: usize = 720;
+        let (w, sw) = create_headless_window(W as u32, H as u32);
+        populate_demo_state(&w);
+        w.set_ec_available(false);
+        w.set_pawnio_state_code("not_installed".into());
+        w.set_pawnio_summary("PawnIO Driver Not Installed".into());
+        w.set_pawnio_detail("Install PawnIO from pawnio.eu.".into());
+        w.set_pawnio_version_str("Missing".into());
+        w.show().expect("Show headless window");
+
+        let mut buf = vec![PremultipliedRgbaColor::default(); W * H];
+        let (base_cs, _) = render_and_check(&sw, W, H, &mut buf);
+
+        // Dialog 9 (PawnIO Driver Setup & Onboarding) renders cleanly without exploding
+        w.set_active_dialog(9);
+        let (dlg9_cs, dlg9_rgba) = render_and_check(&sw, W, H, &mut buf);
+        assert_ne!(dlg9_cs, base_cs);
+        let top_scrim = px_at(&dlg9_rgba, W, 550, 15);
+        let bot_scrim = px_at(&dlg9_rgba, W, 550, H - 15);
+        assert!(
+            top_scrim.2 < 22 && bot_scrim.2 < 22,
+            "Dialog 9 must stay compact with scrim margins (top={:?}, bot={:?})",
+            top_scrim,
+            bot_scrim
+        );
+
+        let rechecked = Arc::new(AtomicUsize::new(0));
+        let rc_cb = Arc::clone(&rechecked);
+        w.on_recheck_pawnio(move || {
+            rc_cb.fetch_add(1, Ordering::SeqCst);
+        });
+        w.invoke_recheck_pawnio();
+        assert_eq!(rechecked.load(Ordering::SeqCst), 1);
+
+        w.set_active_dialog(0);
     }
 }

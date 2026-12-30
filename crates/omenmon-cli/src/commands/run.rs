@@ -420,16 +420,34 @@ fn run_mux_refresh_action(ctx: &mut CliContext) -> CliResult<Value> {
     let mut color_reloaded = false;
     let mut shell_restarted = false;
     let mut nv_service_restarted = false;
+    let mut step_errors: Vec<String> = Vec::new();
 
     // C# CliOpTask.cs parity: on Discrete GPU mode, apply the once-per-boot Advanced Optimus
     // fix (RebootOnceLock -> WCS color reload -> Explorer restart -> NVDisplay service restart).
+    // Attempt all 3 steps even if one fails, then propagate any errors with a non-zero exit code.
     if mux_state == Some(NvMuxState::Discrete) {
         first_run_this_boot = ops.check_and_mark_once()?;
         if first_run_this_boot {
-            color_reloaded = ops.reload_color_settings().is_ok();
-            shell_restarted = ops.restart_shell(ctx.clock.as_ref()).is_ok();
-            nv_service_restarted = ops.restart_nv_display_service().is_ok();
+            match ops.reload_color_settings() {
+                Ok(()) => color_reloaded = true,
+                Err(e) => step_errors.push(format!("reload_color_settings: {}", e)),
+            }
+            match ops.restart_shell(ctx.clock.as_ref()) {
+                Ok(()) => shell_restarted = true,
+                Err(e) => step_errors.push(format!("restart_shell: {}", e)),
+            }
+            match ops.restart_nv_display_service() {
+                Ok(()) => nv_service_restarted = true,
+                Err(e) => step_errors.push(format!("restart_nv_display_service: {}", e)),
+            }
         }
+    }
+
+    if !step_errors.is_empty() {
+        return Err(CliError::Task(format!(
+            "Mux once-per-boot recovery failed ({})",
+            step_errors.join("; ")
+        )));
     }
 
     if !ctx.json {
@@ -854,13 +872,18 @@ mod tests {
 
     #[test]
     fn test_run_key_custom_action_preserves_quoted_windows_args() {
-        let mut custom = AppConfig::default().key_custom_action;
-        custom.enabled = true;
+        // Explicit custom action fixture (default KeyCustomAction is empty/disabled by design).
+        let custom = KeyCustomActionConfig {
+            enabled: true,
+            exec_cmd: "cmd.exe".into(),
+            exec_args: r#"/c start /min "" powershell -NoProfile -Command "Write-Host ok""#.into(),
+            minimized: true,
+        };
         let (cmd, args, minimized) = prepare_custom_key_action(&custom).expect("enabled action");
         assert_eq!(cmd, "cmd.exe");
         assert!(minimized);
         // Empty title `""` in `/c start /min "" powershell ...` must become an empty string arg,
-        // NOT literal `\"\"`, and the escaped DllImport quote must be preserved!
+        // NOT literal `\"\"`!
         assert_eq!(args[0], "/c");
         assert_eq!(args[1], "start");
         assert_eq!(args[2], "/min");
@@ -884,5 +907,76 @@ mod tests {
             ]
         );
         assert!(!q_min);
+    }
+
+    #[test]
+    fn test_run_mux_propagates_step_errors_with_exit_code_4() {
+        struct FailingMuxOps {
+            lock_dir: PathBuf,
+            color_calls: AtomicUsize,
+            shell_calls: AtomicUsize,
+            service_calls: AtomicUsize,
+        }
+
+        impl MuxOps for FailingMuxOps {
+            fn read_mux_state(&self) -> Option<NvMuxState> {
+                Some(NvMuxState::Discrete)
+            }
+            fn check_and_mark_once(&self) -> CliResult<bool> {
+                let lock =
+                    RebootOnceLock::check_and_mark_in_dir(&self.lock_dir, LOCK_NAME_MUX, false)?;
+                Ok(lock.is_first_time())
+            }
+            fn reload_color_settings(&self) -> CliResult<()> {
+                self.color_calls.fetch_add(1, Ordering::SeqCst);
+                Err(CliError::Task("WCS reload failed".into()))
+            }
+            fn close_shell(&self) -> CliResult<()> {
+                self.shell_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn launch_shell(&self) -> CliResult<()> {
+                Ok(())
+            }
+            fn restart_nv_display_service(&self) -> CliResult<()> {
+                self.service_calls.fetch_add(1, Ordering::SeqCst);
+                Err(CliError::Task("NVDisplay service access denied".into()))
+            }
+            fn apply_refresh_rate(&self, _cfg: &AppConfig, _state: NvMuxState) -> Option<u32> {
+                Some(165)
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let ops = Arc::new(FailingMuxOps {
+            lock_dir: dir.path().to_path_buf(),
+            color_calls: AtomicUsize::new(0),
+            shell_calls: AtomicUsize::new(0),
+            service_calls: AtomicUsize::new(0),
+        });
+
+        let mut ctx = CliContext::mock(
+            MockTaskBackend::new(),
+            Box::new(SharedBuffer::new()),
+            Box::new(SharedBuffer::new()),
+        )
+        .with_mux_ops(ops.clone())
+        .with_clock(InstantClock::new());
+
+        let err = execute_run_command(
+            &mut ctx,
+            &RunArgs {
+                task: "Mux".into(),
+                args: Vec::new(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 4);
+        assert!(err.to_string().contains("reload_color_settings"));
+        assert!(err.to_string().contains("restart_nv_display_service"));
+        // All 3 recovery steps were attempted despite earlier error
+        assert_eq!(ops.color_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ops.shell_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ops.service_calls.load(Ordering::SeqCst), 1);
     }
 }

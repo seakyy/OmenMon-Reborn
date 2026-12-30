@@ -9,7 +9,10 @@ use crate::commands::CliContext;
 use crate::commands::batcare::execute_batcare_command;
 use crate::commands::bios::execute_bios_command;
 use crate::commands::cal::execute_cal_command;
+use crate::commands::completions::execute_completions_command;
+use crate::commands::config::execute_config_command;
 use crate::commands::diag::execute_diag_command;
+use crate::commands::display::execute_display_command;
 use crate::commands::ec::execute_ec_command;
 use crate::commands::ecmon::execute_ecmon_command;
 use crate::commands::fan::execute_fan_command;
@@ -19,6 +22,7 @@ use crate::commands::probe::execute_probe_command;
 use crate::commands::prog::execute_prog_command;
 use crate::commands::run::execute_run_command;
 use crate::commands::task::execute_task_command;
+use crate::commands::update::execute_update_command;
 use crate::error::{CliResult, EXIT_OK};
 use serde_json::Value;
 use std::io::Write;
@@ -38,12 +42,19 @@ fn execute_single(ctx: &mut CliContext, cmd: &Commands) -> CliResult<Value> {
         Commands::Batcare(a) => execute_batcare_command(ctx, a),
         Commands::Gui(a) => execute_gui_command(ctx, a),
         Commands::Man(a) => execute_man_command(ctx, a),
+        Commands::Update(a) => execute_update_command(ctx, a),
+        Commands::Config(a) => execute_config_command(ctx, a),
+        Commands::Display(a) => execute_display_command(ctx, a),
+        Commands::Completions(a) => execute_completions_command(ctx, a),
     }
 }
 
 pub fn dispatch_invocation(ctx: &mut CliContext, inv: &ParsedInvocation) -> CliResult<()> {
     ctx.json = inv.json;
     ctx.verbose = inv.verbose;
+    if inv.no_color {
+        ctx.color = false;
+    }
 
     if inv.commands.is_empty() {
         // C# v1.6.2 no-args parity: wake running GUI via IPC or launch sibling omenmon-gui.exe;
@@ -103,7 +114,19 @@ fn main() {
         .with_writer(std::io::stderr)
         .try_init();
 
-    let mut ctx = CliContext::live(invocation.json, invocation.verbose);
+    let mut ctx = match CliContext::live(
+        invocation.json,
+        invocation.verbose,
+        invocation.no_color,
+        invocation.config.clone(),
+    ) {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            let code = err.exit_code();
+            let _ = writeln!(std::io::stderr(), "Error: {}", err);
+            std::process::exit(code);
+        }
+    };
 
     match dispatch_invocation(&mut ctx, &invocation) {
         Ok(()) => std::process::exit(EXIT_OK),

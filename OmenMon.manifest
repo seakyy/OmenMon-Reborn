@@ -16,7 +16,7 @@
 
     -->
 
-    <a1:assemblyIdentity version="2.0.0.0" processorArchitecture="*" name="OmenMon" type="win32"/>
+    <a1:assemblyIdentity version="2.0.0.0" processorArchitecture="*" name="OmenMon.GUI" type="win32"/>
 
     <!-- Windows Version Compatibility -->
     <c1:compatibility>

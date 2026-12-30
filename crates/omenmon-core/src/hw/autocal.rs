@@ -1514,4 +1514,16 @@ mod tests {
         );
         assert!(!bogus_native.exists());
     }
+
+    #[test]
+    fn test_8d41_xml_and_known_boards_agree_on_0x5c_0x70() {
+        let models = load_builtin_models();
+        let xml_8d41 = models.get("8D41").expect("8D41 in OmenMon.xml");
+        assert_eq!(xml_8d41.fan_speed_reg0, 0x5C);
+        assert_eq!(xml_8d41.fan_speed_reg1, 0x70);
+
+        let kb_8d41 = find_known_board("8D41").expect("8D41 in KNOWN_BOARDS");
+        assert_eq!(kb_8d41.cpu_reg, 0x5C);
+        assert_eq!(kb_8d41.gpu_reg, 0x70);
+    }
 }

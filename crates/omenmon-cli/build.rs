@@ -1,7 +1,7 @@
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../../Resources/Icon.ico");
-    println!("cargo:rerun-if-changed=../../OmenMon.manifest");
+    println!("cargo:rerun-if-changed=../../OmenMon-cli.manifest");
 
     if std::env::var("TARGET")
         .unwrap_or_default()
@@ -20,12 +20,11 @@ fn main() {
         res.set("OriginalFilename", "omenmon.exe");
         res.set(
             "LegalCopyright",
-            "Copyright (c) 2023-2024 Piotr Szczepański; (c) 2026 OmenMon Contributors (GPL-3.0-or-later)",
+            "Copyright (c) 2023-2024 Piotr Szczepanski; OmenMon-Reborn (c) 2026 OmenMon Contributors (GPL-3.0-or-later)",
         );
-        // Only embed requireAdministrator manifest in release builds to allow cargo test to run in dev
-        if is_release {
-            res.set_manifest_file("../../OmenMon.manifest");
-        }
+        // Embed the standard-user (asInvoker) CLI manifest so --help, --version, man, config,
+        // and completions work cleanly without UAC while hardware ops fail gracefully when unprivileged.
+        res.set_manifest_file("../../OmenMon-cli.manifest");
         if let Err(e) = res.compile() {
             if is_release {
                 panic!(

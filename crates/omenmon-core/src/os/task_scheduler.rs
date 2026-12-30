@@ -48,6 +48,102 @@ pub const fn task_has_logon_trigger(kind: TaskKind) -> bool {
     matches!(kind, TaskKind::Gui)
 }
 
+/// Returns `true` if `path` resides in a typically user-writable Windows location
+/// (`Downloads`, `Desktop`, `Documents`, `%TEMP%`, `%TMP%`, `%USERPROFILE%`,
+/// `%LOCALAPPDATA%`, `%APPDATA%`, or a non-system root) rather than an ACL-protected
+/// system directory (`Program Files`, `Windows`, `ProgramData`).
+///
+/// Used to detect elevated DLL planting (`PawnIOLib.dll`) and `HighestAvailable`
+/// scheduled-task privilege-escalation risks when portable builds are extracted into
+/// user-writable folders.
+pub fn is_path_user_writable(path: &Path) -> bool {
+    let normalized = path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    // Explicitly check protected system install roots first.
+    let protected_env_vars = ["ProgramFiles", "ProgramFiles(x86)", "SystemRoot", "WINDIR"];
+    for var in protected_env_vars {
+        if let Ok(val) = std::env::var(var) {
+            let root = val
+                .trim()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase();
+            if !root.is_empty() && path_is_under_prefix(trimmed, &root) {
+                return false;
+            }
+        }
+    }
+    for literal_protected in [
+        r"c:\program files",
+        r"c:\program files (x86)",
+        r"c:\windows",
+    ] {
+        if path_is_under_prefix(trimmed, literal_protected) {
+            return false;
+        }
+    }
+
+    // Check known user-writable environment prefixes.
+    let user_env_vars = ["USERPROFILE", "TEMP", "TMP", "LOCALAPPDATA", "APPDATA"];
+    for var in user_env_vars {
+        if let Ok(val) = std::env::var(var) {
+            let root = val
+                .trim()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase();
+            if !root.is_empty() && path_is_under_prefix(trimmed, &root) {
+                return true;
+            }
+        }
+    }
+
+    // Check canonical Windows user profile folder patterns regardless of current user env.
+    if trimmed.contains(r"\users\") {
+        return true;
+    }
+    for segment in [r"\downloads\", r"\desktop\", r"\appdata\", r"\temp\"] {
+        if trimmed.contains(segment) || trimmed.ends_with(segment.trim_end_matches('\\')) {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn path_is_under_prefix(path_lower: &str, prefix_lower: &str) -> bool {
+    if path_lower == prefix_lower {
+        return true;
+    }
+    path_lower
+        .strip_prefix(prefix_lower)
+        .is_some_and(|rest| rest.starts_with('\\'))
+}
+
+/// Evaluates whether registering a `HighestAvailable` (elevated) Windows Scheduled Task
+/// pointing at `exe_path` carries a local privilege-escalation risk because `exe_path`
+/// resides in a user-writable directory. Returns an actionable warning message if so.
+pub fn check_task_path_safety(exe_path: &Path) -> Option<String> {
+    if is_path_user_writable(exe_path) {
+        Some(format!(
+            "Scheduled task executable '{}' is located in a user-writable directory. \
+             Registering a HighestAvailable (elevated) task from a user-writable folder allows \
+             non-elevated processes to replace the binary; install OmenMon under Program Files \
+             for production/enterprise deployments.",
+            exe_path.display()
+        ))
+    } else {
+        None
+    }
+}
+
 /// Resolves the executable path and command-line arguments to embed inside a scheduled task
 /// for `kind` given the invoking `exe_path`.
 ///
@@ -490,6 +586,9 @@ impl Win32TaskScheduler {
     /// Creates or updates (`schtasks /Create /F`) the Windows Scheduled Task for `kind`.
     pub fn register_task(&self, kind: TaskKind) -> Result<()> {
         let spec = self.spec_for(kind)?;
+        if let Some(warning) = check_task_path_safety(Path::new(&spec.executable_path)) {
+            tracing::warn!("{}", warning);
+        }
         let xml = build_task_xml(&spec);
         let xml_bytes = encode_task_xml_utf16le(&xml);
 
@@ -1277,6 +1376,35 @@ mod tests {
             let (e, a) = resolve_task_command(&cli_exe, kind).unwrap();
             assert_eq!(e, cli_exe);
             assert_eq!(a, task_args(kind));
+        }
+    }
+
+    #[test]
+    fn test_is_path_user_writable_and_safety_warning() {
+        assert!(!is_path_user_writable(Path::new(
+            r"C:\Program Files\OmenMon\omenmon-gui.exe"
+        )));
+        assert!(!is_path_user_writable(Path::new(
+            r"C:\Program Files (x86)\OmenMon\omenmon.exe"
+        )));
+        assert!(
+            check_task_path_safety(Path::new(r"C:\Program Files\OmenMon\omenmon-gui.exe"))
+                .is_none()
+        );
+
+        for risky in [
+            r"C:\Users\Alice\Downloads\OmenMon\omenmon-gui.exe",
+            r"C:\Users\Alice\Desktop\omenmon.exe",
+            r"C:\Users\Alice\AppData\Local\Temp\omenmon.exe",
+        ] {
+            let p = Path::new(risky);
+            assert!(
+                is_path_user_writable(p),
+                "Expected user-writable: {}",
+                risky
+            );
+            let msg = check_task_path_safety(p).expect("must emit warning");
+            assert!(msg.contains("user-writable"));
         }
     }
 }

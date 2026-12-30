@@ -1,0 +1,44 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+
+PackageIdentifier: OmenMon.OmenMonReborn
+PackageVersion: 2.0.0
+PackageLocale: en-US
+Publisher: OmenMon Contributors
+PublisherUrl: https://github.com/seakyy/OmenMon-Reborn
+PublisherSupportUrl: https://github.com/seakyy/OmenMon-Reborn/issues
+Author: Piotr Szczepanski & OmenMon Contributors
+PackageName: OmenMon Reborn
+PackageUrl: https://github.com/seakyy/OmenMon-Reborn
+License: GPL-3.0-only
+LicenseUrl: https://github.com/seakyy/OmenMon-Reborn/blob/main/LICENSE.md
+Copyright: Copyright (c) 2023-2024 Piotr Szczepanski; (c) 2026 OmenMon Contributors
+CopyrightUrl: https://github.com/seakyy/OmenMon-Reborn/blob/main/THIRD_PARTY_NOTICES.md
+ShortDescription: Native Rust hardware monitoring, fan control, and RGB utility for HP Omen & Victus laptops.
+Description: |-
+  OmenMon Reborn is a lightweight, native Rust Windows x64 hardware monitoring and control
+  utility for HP Omen and HP Victus laptops. It replaces bulky OEM suites with direct HP BIOS
+  WMI and Microsoft-signed PawnIO Embedded Controller access, a Slint 1.18 software-rendered
+  Aurora desktop GUI (zero dGPU wake-up), custom 2D fan curves, 23-board HasMaxFanFreeze
+  protections, HP Battery Care / Adaptive Battery Extender, 4-zone RGB control, a scriptable
+  JSON CLI, and zero telemetry.
+Moniker: omenmon
+Tags:
+  - hp
+  - omen
+  - victus
+  - fan-control
+  - hardware-monitor
+  - thermal
+  - rgb
+  - cli
+  - rust
+ReleaseNotesUrl: https://github.com/seakyy/OmenMon-Reborn/releases/tag/v2.0.0
+Documentations:
+  - DocumentLabel: Getting Started Guide
+    DocumentUrl: https://github.com/seakyy/OmenMon-Reborn/blob/main/get-started.md
+  - DocumentLabel: Enterprise Deployment Guide
+    DocumentUrl: https://github.com/seakyy/OmenMon-Reborn/blob/main/docs/ENTERPRISE_DEPLOYMENT.md
+  - DocumentLabel: Security Policy
+    DocumentUrl: https://github.com/seakyy/OmenMon-Reborn/blob/main/SECURITY.md
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

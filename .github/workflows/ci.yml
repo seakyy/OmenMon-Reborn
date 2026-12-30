@@ -1,11 +1,12 @@
 #
 #  //\\   OmenMon: Hardware Monitoring & Control Utility
 # //  \\  Copyright © 2023-2026 Piotr Szczepański & seakyy * License: GPL3
-#     //  https://omenmon.github.io/
+#     //  https://github.com/seakyy/OmenMon-Reborn
 #
 # OmenMon Continuous Integration (CI) Workflow
-# Rust v2.0.0 Workspace: Format/Asset Checks, Security Audit (cargo-audit), Clippy,
-# Tests, Headless Aurora UI Snapshots, PE Manifest Gate & Release Artifacts
+# Rust v2.0.0 Workspace: Format/Version/Asset/Packaging Checks, RustSec & cargo-deny,
+# Clippy, Tests, Headless Aurora UI Snapshots (25 PNGs), PE Manifest Gate,
+# Non-Elevated Release Smoke Tests, WiX v4 MSI & CycloneDX SBOM Verification
 
 name: "OmenMon CI"
 run-name: "CI Build & Test #${{ github.run_number }} (${{ github.ref_name }})"
@@ -36,7 +37,7 @@ env:
 
 jobs:
   checks:
-    name: "Format, Version & Asset Checks (Linux)"
+    name: "Format, Version, Packaging & Asset Checks (Linux)"
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -52,7 +53,7 @@ jobs:
       - name: "Check Rust Formatting (rustfmt)"
         run: cargo fmt --all -- --check
 
-      - name: "Verify Version Alignment & Embedded Assets"
+      - name: "Verify Version Alignment, Hardcoded Literals, Packaging & Embedded Assets"
         shell: bash
         run: |
           set -euo pipefail
@@ -74,12 +75,37 @@ jobs:
               "OmenMon.xml",
               "OmenMon.manifest",
               "Cargo.toml",
+              "rust-toolchain.toml",
+              "deny.toml",
+              "packaging/wix/OmenMon.wxs",
+              "packaging/wix/cleanup-uninstall.ps1",
+              "packaging/wix/build-msi.ps1",
+              "packaging/sbom/generate-sbom.py",
+              "packaging/winget/OmenMon.OmenMonReborn.yaml",
+              "packaging/winget/OmenMon.OmenMonReborn.locale.en-US.yaml",
+              "packaging/winget/OmenMon.OmenMonReborn.installer.yaml",
+              "packaging/winget/update-manifests.ps1",
           ]
           for asset in required_assets:
               p = pathlib.Path(asset)
               if not p.is_file() or p.stat().st_size == 0:
                   sys.exit(f"ERROR: Required asset missing or empty: {asset}")
               print(f"[OK] Asset present: {asset} ({p.stat().st_size} bytes)")
+
+          # Validate TOML config files (rust-toolchain.toml, deny.toml)
+          if tomllib is not None:
+              for toml_file, required_keys in [
+                  ("rust-toolchain.toml", ["toolchain"]),
+                  ("deny.toml", ["graph", "advisories", "licenses", "bans", "sources"]),
+              ]:
+                  try:
+                      parsed = tomllib.loads(pathlib.Path(toml_file).read_text(encoding="utf-8"))
+                  except Exception as exc:
+                      sys.exit(f"ERROR: Invalid TOML in {toml_file}: {exc}")
+                  for key in required_keys:
+                      if key not in parsed:
+                          sys.exit(f"ERROR: {toml_file} missing required section [{key}]")
+                  print(f"[OK] Valid TOML: {toml_file}")
 
           # Validate OmenMon.xml is well-formed XML
           try:
@@ -90,6 +116,24 @@ jobs:
           if root_tag != "OmenMon":
               sys.exit(f"ERROR: Unexpected OmenMon.xml root element '{root_tag}', expected 'OmenMon'")
           print(f"[OK] OmenMon.xml is well-formed XML (root=<{root_tag}>)")
+
+          # Validate WiX v4 OmenMon.wxs well-formedness & core elements
+          try:
+              wxs_tree = ET.parse("packaging/wix/OmenMon.wxs")
+          except ET.ParseError as exc:
+              sys.exit(f"ERROR: packaging/wix/OmenMon.wxs is not valid XML: {exc}")
+          wxs_ns = {"wix": "http://wixtoolset.org/schemas/v4/wxs"}
+          wxs_root = wxs_tree.getroot()
+          if wxs_root.tag != "{http://wixtoolset.org/schemas/v4/wxs}Wix":
+              sys.exit(f"ERROR: packaging/wix/OmenMon.wxs unexpected root tag: {wxs_root.tag}")
+          pkg = wxs_root.find("wix:Package", wxs_ns)
+          if pkg is None or pkg.attrib.get("Scope") != "perMachine":
+              sys.exit("ERROR: packaging/wix/OmenMon.wxs missing <Package Scope='perMachine'>")
+          if pkg.find("wix:MajorUpgrade", wxs_ns) is None:
+              sys.exit("ERROR: packaging/wix/OmenMon.wxs missing <MajorUpgrade>")
+          if pkg.find(".//wix:CustomAction[@Id='CleanupTasksAndWmi']", wxs_ns) is None:
+              sys.exit("ERROR: packaging/wix/OmenMon.wxs missing CleanupTasksAndWmi uninstall CustomAction")
+          print("[OK] packaging/wix/OmenMon.wxs is valid WiX v4 XML")
 
           # Extract [workspace.package] version from Cargo.toml
           cargo_bytes = pathlib.Path("Cargo.toml").read_bytes()
@@ -106,52 +150,90 @@ jobs:
           if not cargo_version or not re.fullmatch(r"\d+\.\d+\.\d+", cargo_version):
               sys.exit(f"ERROR: Invalid or missing [workspace.package] version in Cargo.toml: {cargo_version!r}")
 
-          # Validate OmenMon.manifest version="X.Y.Z.0" and key hardening entries
-          try:
-              manifest_tree = ET.parse("OmenMon.manifest")
-          except ET.ParseError as exc:
-              sys.exit(f"ERROR: OmenMon.manifest is not valid XML: {exc}")
-
+          expected_manifest_version = f"{cargo_version}.0"
           ns = {
               "a1": "urn:schemas-microsoft-com:asm.v1",
               "a3": "urn:schemas-microsoft-com:asm.v3",
               "ws16": "http://schemas.microsoft.com/SMI/2016/WindowsSettings",
               "ws19": "http://schemas.microsoft.com/SMI/2019/WindowsSettings",
           }
-          identity = manifest_tree.find(".//a1:assemblyIdentity", ns)
-          if identity is None:
-              sys.exit("ERROR: Missing <a1:assemblyIdentity> in OmenMon.manifest")
 
-          manifest_version = identity.attrib.get("version")
-          expected_manifest_version = f"{cargo_version}.0"
-          if manifest_version != expected_manifest_version:
-              sys.exit(
-                  f"ERROR: Version mismatch — Cargo.toml [workspace.package] version is "
-                  f"'{cargo_version}', expected OmenMon.manifest version='{expected_manifest_version}', "
-                  f"found '{manifest_version}'"
+          def verify_manifest(path_str: str, expected_level: str) -> None:
+              try:
+                  tree = ET.parse(path_str)
+              except ET.ParseError as exc:
+                  sys.exit(f"ERROR: {path_str} is not valid XML: {exc}")
+              identity = tree.find(".//a1:assemblyIdentity", ns)
+              if identity is None:
+                  sys.exit(f"ERROR: Missing <a1:assemblyIdentity> in {path_str}")
+              mver = identity.attrib.get("version")
+              if mver != expected_manifest_version:
+                  sys.exit(
+                      f"ERROR: Version mismatch in {path_str} — expected version='{expected_manifest_version}', found '{mver}'"
+                  )
+              exec_level = tree.find(".//a3:requestedExecutionLevel", ns)
+              if exec_level is None or exec_level.attrib.get("level") != expected_level:
+                  actual = exec_level.attrib.get("level") if exec_level is not None else None
+                  sys.exit(f"ERROR: {path_str} expected level='{expected_level}', found '{actual}'")
+              dpi = tree.find(".//ws16:dpiAwareness", ns)
+              if dpi is None or (dpi.text or "").strip() != "PerMonitorV2":
+                  sys.exit(f"ERROR: {path_str} missing <ws16:dpiAwareness>PerMonitorV2</ws16:dpiAwareness>")
+              codepage = tree.find(".//ws19:activeCodePage", ns)
+              if codepage is None or (codepage.text or "").strip() != "UTF-8":
+                  sys.exit(f"ERROR: {path_str} missing <ws19:activeCodePage>UTF-8</ws19:activeCodePage>")
+              print(
+                  f"[OK] Verified {path_str}: version={mver}, level={expected_level}, PerMonitorV2, UTF-8"
               )
 
-          exec_level = manifest_tree.find(".//a3:requestedExecutionLevel", ns)
-          if exec_level is None or exec_level.attrib.get("level") != "requireAdministrator":
-              sys.exit("ERROR: OmenMon.manifest missing level='requireAdministrator'")
+          verify_manifest("OmenMon.manifest", "requireAdministrator")
+          if pathlib.Path("OmenMon-cli.manifest").is_file():
+              verify_manifest("OmenMon-cli.manifest", "asInvoker")
+          else:
+              print("[WARN] OmenMon-cli.manifest not present yet; skipping CLI manifest alignment check")
 
-          dpi = manifest_tree.find(".//ws16:dpiAwareness", ns)
-          if dpi is None or (dpi.text or "").strip() != "PerMonitorV2":
-              sys.exit("ERROR: OmenMon.manifest missing <ws16:dpiAwareness>PerMonitorV2</ws16:dpiAwareness>")
+          # Guard against hardcoded version literals reappearing in Slint UI or tray code.
+          # Example placeholders containing "e.g." (such as "e.g. v2.0.0-rc1") are permitted.
+          version_re = re.compile(r"\bv?" + re.escape(cargo_version) + r"\b")
+          scan_files = sorted(pathlib.Path("crates/omenmon-gui/ui").glob("*.slint"))
+          tray_rs = pathlib.Path("crates/omenmon-gui/src/tray.rs")
+          if tray_rs.is_file():
+              scan_files.append(tray_rs)
 
-          codepage = manifest_tree.find(".//ws19:activeCodePage", ns)
-          if codepage is None or (codepage.text or "").strip() != "UTF-8":
-              sys.exit("ERROR: OmenMon.manifest missing <ws19:activeCodePage>UTF-8</ws19:activeCodePage>")
+          hardcoded_hits = []
+          for fpath in scan_files:
+              for lineno, line in enumerate(fpath.read_text(encoding="utf-8").splitlines(), start=1):
+                  code_part = line.split("//", 1)[0]
+                  if "e.g." in code_part.lower():
+                      continue
+                  if version_re.search(code_part):
+                      hardcoded_hits.append(f"{fpath}:{lineno}: {code_part.strip()}")
 
-          print(
-              f"[OK] Version & manifest alignment verified: "
-              f"Cargo.toml={cargo_version}, OmenMon.manifest={manifest_version} "
-              f"(requireAdministrator, PerMonitorV2, UTF-8)"
-          )
+          if hardcoded_hits:
+              sys.exit(
+                  "ERROR: Hardcoded version literal(s) found in GUI UI/tray (bind from env!(\"CARGO_PKG_VERSION\") instead):\n  "
+                  + "\n  ".join(hardcoded_hits)
+              )
+          print(f"[OK] Zero hardcoded '{cargo_version}' version literals in GUI .slint / tray.rs")
+
+          # Validate winget YAML manifests
+          try:
+              import yaml
+          except ImportError:
+              yaml = None
+
+          for yfile in sorted(pathlib.Path("packaging/winget").glob("*.yaml")):
+              raw = yfile.read_text(encoding="utf-8")
+              if yaml is not None:
+                  doc = yaml.safe_load(raw)
+                  if not isinstance(doc, dict) or doc.get("PackageIdentifier") != "OmenMon.OmenMonReborn":
+                      sys.exit(f"ERROR: Invalid winget manifest {yfile}")
+              elif "PackageIdentifier: OmenMon.OmenMonReborn" not in raw:
+                  sys.exit(f"ERROR: Missing PackageIdentifier in {yfile}")
+              print(f"[OK] Valid winget manifest: {yfile}")
           PY
 
   security-audit:
-    name: "Security Audit (RustSec / cargo-audit)"
+    name: "Security & License Audit (cargo-audit + cargo-deny)"
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -159,10 +241,10 @@ jobs:
       - name: "Checkout code"
         uses: actions/checkout@v7
 
-      - name: "Install cargo-audit"
+      - name: "Install cargo-audit & cargo-deny"
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-audit
+          tool: cargo-audit, cargo-deny
 
       - name: "Audit Cargo.lock against RustSec Advisory DB"
         shell: bash
@@ -287,10 +369,22 @@ jobs:
           sys.exit(1 if vulns else audit_exit)
           PY
 
+      - name: "Run cargo-deny Policy Gate (Licenses, Bans, Advisories & Sources)"
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo deny check --hide-inclusion-graph
+          {
+            echo ""
+            echo "## License & Supply-Chain Policy (cargo-deny)"
+            echo ""
+            echo "- **Status:** **PASS** (\`deny.toml\` advisories, licenses, bans, and sources verified for \`x86_64-pc-windows-msvc\`)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
   build-and-test:
-    name: "Build, Lint, Test, UI Snapshots & Release Check (Windows x64)"
+    name: "Build, Lint, Test, UI Snapshots, Smoke & MSI Check (Windows x64)"
     runs-on: windows-2022
-    timeout-minutes: 35
+    timeout-minutes: 40
     defaults:
       run:
         shell: pwsh
@@ -321,7 +415,7 @@ jobs:
       - name: "Run Workspace Test Suite"
         run: cargo test --workspace --locked --no-fail-fast
 
-      - name: "Headless Aurora UI Visual Snapshot Check"
+      - name: "Headless Aurora UI Visual Snapshot Check (Exact 25 PNGs)"
         id: ui-snapshots
         run: |
           $ErrorActionPreference = "Stop"
@@ -339,8 +433,8 @@ jobs:
 
           $pngs = @(Get-ChildItem -Path $snapshotDir -Filter "*.png" -File)
           Write-Host "Generated $($pngs.Count) Aurora UI screenshot(s) in $snapshotDir"
-          if ($pngs.Count -lt 21) {
-            throw "Expected at least 21 PNG screenshots in $snapshotDir, found $($pngs.Count)"
+          if ($pngs.Count -ne 25) {
+            throw "Expected exactly 25 PNG screenshots in $snapshotDir, found $($pngs.Count)"
           }
 
           [System.IO.File]::AppendAllText(
@@ -360,9 +454,8 @@ jobs:
       - name: "Build Release Binaries (Workspace, Locked)"
         run: cargo build --release --locked --workspace
 
-      - name: "Verify Release Outputs, PE Manifests & Generate Checksums"
-        env:
-          SCREENSHOT_COUNT: ${{ steps.ui-snapshots.outputs.count }}
+      - name: "Verify Release Outputs & Embedded PE Manifests (mt.exe)"
+        id: verify-release
         run: |
           $ErrorActionPreference = "Stop"
 
@@ -382,6 +475,7 @@ jobs:
           }
           $workspaceVersion = $Matches[1]
           $expectedManifestVersion = "$workspaceVersion.0"
+          $cliExpectedLevel = if (Test-Path "OmenMon-cli.manifest") { "asInvoker" } else { "requireAdministrator" }
 
           $mt = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\mt.exe" -ErrorAction SilentlyContinue |
             Sort-Object FullName -Descending |
@@ -391,7 +485,14 @@ jobs:
           }
           Write-Host "Using Windows Kits mt.exe: $mt"
 
-          foreach ($exe in @($cliExe, $guiExe)) {
+          $targets = @(
+            @{ Path = $guiExe; Level = "requireAdministrator" },
+            @{ Path = $cliExe; Level = $cliExpectedLevel }
+          )
+
+          foreach ($target in $targets) {
+            $exe = $target.Path
+            $expectedLevel = $target.Level
             $name = Split-Path -Leaf $exe
             $extracted = Join-Path $env:RUNNER_TEMP "ci-manifest-$name.xml"
             if (Test-Path $extracted) { Remove-Item $extracted -Force }
@@ -402,8 +503,8 @@ jobs:
             }
 
             $manifestRaw = Get-Content -Raw -Path $extracted
-            if ($manifestRaw -notmatch 'level="requireAdministrator"') {
-              throw "$name embedded manifest missing requireAdministrator"
+            if ($manifestRaw -notmatch ('level="' + [regex]::Escape($expectedLevel) + '"')) {
+              throw "$name embedded manifest missing level=`"$expectedLevel`""
             }
             if ($manifestRaw -notmatch '<[^>]*dpiAwareness>PerMonitorV2</[^>]*dpiAwareness>') {
               throw "$name embedded manifest missing PerMonitorV2"
@@ -416,21 +517,132 @@ jobs:
               throw "$name embedded manifest version mismatch (expected $expectedManifestVersion)"
             }
 
-            Write-Host "[OK] Verified embedded PE manifest for $name (v$expectedManifestVersion, requireAdministrator, PerMonitorV2, UTF-8)"
+            Write-Host "[OK] Verified embedded PE manifest for $name (v$expectedManifestVersion, $expectedLevel, PerMonitorV2, UTF-8)"
             Remove-Item $extracted -Force -ErrorAction SilentlyContinue
           }
+
+          [System.IO.File]::AppendAllText(
+            $env:GITHUB_OUTPUT,
+            "version=$workspaceVersion`ncli_level=$cliExpectedLevel`n",
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+      - name: "Non-Elevated CLI & GUI Release Smoke Tests"
+        env:
+          WORKSPACE_VERSION: ${{ steps.verify-release.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cliExe = "target\release\omenmon.exe"
+          $guiExe = "target\release\omenmon-gui.exe"
+
+          $cliVer = (& $cliExe --version) -join "`n"
+          if ($LASTEXITCODE -ne 0 -or $cliVer -notmatch [regex]::Escape($env:WORKSPACE_VERSION)) {
+            throw "omenmon.exe --version failed (exit=$LASTEXITCODE, out='$cliVer')"
+          }
+          Write-Host "[OK] omenmon.exe --version -> $cliVer"
+
+          $null = & $cliExe --help
+          if ($LASTEXITCODE -ne 0) {
+            throw "omenmon.exe --help failed with exit $LASTEXITCODE"
+          }
+          Write-Host "[OK] omenmon.exe --help"
+
+          $manJson = (& $cliExe man --json) -join "`n"
+          if ($LASTEXITCODE -ne 0) {
+            throw "omenmon.exe man --json failed with exit $LASTEXITCODE"
+          }
+          $parsedMan = $manJson | ConvertFrom-Json
+          if (-not $parsedMan) {
+            throw "omenmon.exe man --json returned empty JSON"
+          }
+          Write-Host "[OK] omenmon.exe man --json parsed cleanly"
+
+          $cfgPathOut = (& $cliExe config path) -join "`n"
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($cfgPathOut)) {
+            throw "omenmon.exe config path failed (exit=$LASTEXITCODE, out='$cfgPathOut')"
+          }
+          Write-Host "[OK] omenmon.exe config path -> $cfgPathOut"
+
+          $compOut = (& $cliExe completions powershell) -join "`n"
+          if ($LASTEXITCODE -ne 0 -or $compOut.Length -lt 64) {
+            throw "omenmon.exe completions powershell failed (exit=$LASTEXITCODE)"
+          }
+          Write-Host "[OK] omenmon.exe completions powershell ($($compOut.Length) chars)"
+
+          $guiVer = (& $guiExe --version) -join "`n"
+          if ($LASTEXITCODE -ne 0 -or $guiVer -notmatch [regex]::Escape($env:WORKSPACE_VERSION)) {
+            throw "omenmon-gui.exe --version failed (exit=$LASTEXITCODE, out='$guiVer')"
+          }
+          Write-Host "[OK] omenmon-gui.exe --version -> $guiVer"
+
+      - name: "Install WiX v4 CLI & Build MSI + CycloneDX SBOM"
+        env:
+          WORKSPACE_VERSION: ${{ steps.verify-release.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = $env:WORKSPACE_VERSION
+          $tag = "v$ver"
+
+          $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
+          if (-not (Get-Command wix -ErrorAction SilentlyContinue)) {
+            dotnet tool install --global wix --version 4.0.5
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to install WiX v4 CLI via dotnet tool"
+            }
+          }
+
+          if (Test-Path "dist") { Remove-Item "dist" -Recurse -Force }
+          New-Item -ItemType Directory -Path "dist" -Force | Out-Null
+
+          .\packaging\wix\build-msi.ps1 -Version $ver -Tag $tag -ReleaseDir "target\release" -OutDir "dist"
+          if ($LASTEXITCODE -ne 0) {
+            throw "MSI build script failed with exit code $LASTEXITCODE"
+          }
+
+          $sbomPath = "dist\OmenMon-$tag-sbom.cdx.json"
+          python .\packaging\sbom\generate-sbom.py --version $ver --output $sbomPath
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $sbomPath)) {
+            throw "CycloneDX SBOM generation failed"
+          }
+          $sbomObj = Get-Content -Raw -Path $sbomPath | ConvertFrom-Json
+          if ($sbomObj.bomFormat -ne "CycloneDX" -or $sbomObj.components.Count -lt 50) {
+            throw "Generated SBOM failed sanity validation"
+          }
+          Write-Host "[OK] Verified CycloneDX $($sbomObj.specVersion) SBOM ($($sbomObj.components.Count) components)"
+
+      - name: "Generate Checksums & CI Build Summary"
+        env:
+          WORKSPACE_VERSION: ${{ steps.verify-release.outputs.version }}
+          CLI_LEVEL: ${{ steps.verify-release.outputs.cli_level }}
+          SCREENSHOT_COUNT: ${{ steps.ui-snapshots.outputs.count }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = $env:WORKSPACE_VERSION
+          $tag = "v$ver"
+
+          $cliExe = "target\release\omenmon.exe"
+          $guiExe = "target\release\omenmon-gui.exe"
+          $xmlFile = "OmenMon.xml"
+          $msiFile = "dist\OmenMon-$tag-x64.msi"
+          $sbomFile = "dist\OmenMon-$tag-sbom.cdx.json"
 
           $cliItem = Get-Item $cliExe
           $guiItem = Get-Item $guiExe
           $xmlItem = Get-Item $xmlFile
+          $msiItem = Get-Item $msiFile
+          $sbomItem = Get-Item $sbomFile
 
           $cliHash = (Get-FileHash -Algorithm SHA256 -Path $cliExe).Hash.ToLowerInvariant()
           $guiHash = (Get-FileHash -Algorithm SHA256 -Path $guiExe).Hash.ToLowerInvariant()
           $xmlHash = (Get-FileHash -Algorithm SHA256 -Path $xmlFile).Hash.ToLowerInvariant()
+          $msiHash = (Get-FileHash -Algorithm SHA256 -Path $msiFile).Hash.ToLowerInvariant()
+          $sbomHash = (Get-FileHash -Algorithm SHA256 -Path $sbomFile).Hash.ToLowerInvariant()
 
           $sumLines = @(
             "$cliHash  omenmon.exe"
             "$guiHash  omenmon-gui.exe"
+            "$msiHash  OmenMon-$tag-x64.msi"
+            "$sbomHash  OmenMon-$tag-sbom.cdx.json"
             "$xmlHash  OmenMon.xml"
           )
           $sumsPath = Join-Path (Get-Location) "SHA256SUMS.txt"
@@ -444,20 +656,24 @@ jobs:
 
           $cliMiB = "{0:N2}" -f ($cliItem.Length / 1MB)
           $guiMiB = "{0:N2}" -f ($guiItem.Length / 1MB)
+          $msiMiB = "{0:N2}" -f ($msiItem.Length / 1MB)
+          $sbomKiB = "{0:N1}" -f ($sbomItem.Length / 1KB)
           $xmlKiB = "{0:N1}" -f ($xmlItem.Length / 1KB)
 
           $bt = '`'
           $summary = @(
-            "## OmenMon CI Build Summary (v$workspaceVersion)"
+            "## OmenMon CI Build Summary (v$ver)"
             ""
             "| Artifact | Size | SHA-256 |"
             "|---|---:|---|"
             "| ${bt}omenmon.exe${bt} | $($cliItem.Length.ToString('N0')) B ($cliMiB MiB) | ${bt}$cliHash${bt} |"
             "| ${bt}omenmon-gui.exe${bt} | $($guiItem.Length.ToString('N0')) B ($guiMiB MiB) | ${bt}$guiHash${bt} |"
+            "| ${bt}OmenMon-$tag-x64.msi${bt} | $($msiItem.Length.ToString('N0')) B ($msiMiB MiB) | ${bt}$msiHash${bt} |"
+            "| ${bt}OmenMon-$tag-sbom.cdx.json${bt} | $($sbomItem.Length.ToString('N0')) B ($sbomKiB KiB) | ${bt}$sbomHash${bt} |"
             "| ${bt}OmenMon.xml${bt} | $($xmlItem.Length.ToString('N0')) B ($xmlKiB KiB) | ${bt}$xmlHash${bt} |"
             ""
-            "- **Embedded PE Manifest Gate (${bt}mt.exe${bt}):** PASS on ${bt}omenmon.exe${bt} & ${bt}omenmon-gui.exe${bt} (${bt}version=`"$expectedManifestVersion`"${bt}, ${bt}requireAdministrator${bt}, ${bt}PerMonitorV2${bt}, ${bt}UTF-8${bt})"
-            "- **Headless Aurora UI Snapshots:** **$($env:SCREENSHOT_COUNT)** PNGs captured and uploaded to ${bt}OmenMon-UI-Screenshots${bt}"
+            "- **Embedded PE Manifest Gate (${bt}mt.exe${bt}):** PASS (${bt}omenmon-gui.exe${bt}=${bt}requireAdministrator${bt}, ${bt}omenmon.exe${bt}=${bt}$($env:CLI_LEVEL)${bt}, ${bt}version=`"$ver.0`"${bt}, ${bt}PerMonitorV2${bt}, ${bt}UTF-8${bt})"
+            "- **Headless Aurora UI Snapshots:** **$($env:SCREENSHOT_COUNT)/25** PNGs captured and uploaded to ${bt}OmenMon-UI-Screenshots${bt}"
           )
           [System.IO.File]::AppendAllText(
             $env:GITHUB_STEP_SUMMARY,
@@ -465,13 +681,15 @@ jobs:
             [System.Text.UTF8Encoding]::new($false)
           )
 
-      - name: "Upload CI Binaries & Checksums"
+      - name: "Upload CI Binaries, MSI, SBOM & Checksums"
         uses: actions/upload-artifact@v7
         with:
           name: OmenMon-CI-Binaries
           path: |
             target/release/omenmon.exe
             target/release/omenmon-gui.exe
+            dist/OmenMon-*-x64.msi
+            dist/OmenMon-*-sbom.cdx.json
             OmenMon.xml
             SHA256SUMS.txt
           retention-days: 14

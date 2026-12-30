@@ -16,6 +16,12 @@ pub trait EcIo: Send + Sync {
     fn notify_resume(&self, secs: u64);
     fn lock_timeout_count(&self) -> u64;
 
+    /// Total `WaitRead` (OBF) timeout failures observed this session (diagnostic signal;
+    /// default `0` for mock implementations).
+    fn wait_read_fail_count(&self) -> u64 {
+        0
+    }
+
     /// Batched register read. Concrete implementations (`EmbeddedController`) acquire the
     /// `Global\Access_EC` mutex once for the entire batch; mocks fall back to `read_byte`.
     fn read_registers(&self, regs: &[u8], out: &mut [u8]) -> Result<()> {

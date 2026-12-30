@@ -7,8 +7,7 @@ use crate::guards::{
 use crate::hw::traits::{
     BiosClient, Clock, EcIo, PowerStatusSource, SystemClock, Win32PowerStatusSource,
 };
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
@@ -231,9 +230,12 @@ impl Drop for DisplayOffKeepAwakeGuard {
 
 /// Shared bitmask coordinator so `BatteryGlitchGuard` and `DisplayOffKeepAwakeGuard` inside
 /// [`PowerPolicy`] never prematurely clear each other's `ES_SYSTEM_REQUIRED` wake-lock.
+///
+/// Serializes bitmask updates and `SetThreadExecutionState` calls under a `Mutex<u8>` to
+/// prevent TOCTOU races between concurrent acquire and release operations.
 struct CoordinatedExecHub {
     inner: Arc<dyn ExecutionStateBackend>,
-    holders: AtomicU8,
+    holders: Mutex<u8>,
 }
 
 impl CoordinatedExecHub {
@@ -243,12 +245,12 @@ impl CoordinatedExecHub {
     fn new(inner: Arc<dyn ExecutionStateBackend>) -> Arc<Self> {
         Arc::new(Self {
             inner,
-            holders: AtomicU8::new(0),
+            holders: Mutex::new(0),
         })
     }
 
     fn is_any_held(&self) -> bool {
-        self.holders.load(Ordering::SeqCst) != 0
+        *self.holders.lock().unwrap_or_else(|e| e.into_inner()) != 0
     }
 
     fn slot_backend(self: &Arc<Self>, bit: u8) -> Arc<dyn ExecutionStateBackend> {
@@ -266,10 +268,10 @@ struct CoordinatedExecSlot {
 
 impl ExecutionStateBackend for CoordinatedExecSlot {
     fn set_thread_execution_state(&self, flags: u32) -> bool {
+        let mut holders = self.hub.holders.lock().unwrap_or_else(|e| e.into_inner());
         let wants_system_required = (flags & ES_SYSTEM_REQUIRED_FLAG) != 0;
         if wants_system_required {
-            let prev = self.hub.holders.load(Ordering::SeqCst);
-            if prev == 0
+            if *holders == 0
                 && !self
                     .hub
                     .inner
@@ -277,11 +279,12 @@ impl ExecutionStateBackend for CoordinatedExecSlot {
             {
                 return false;
             }
-            self.hub.holders.fetch_or(self.bit, Ordering::SeqCst);
+            *holders |= self.bit;
             true
         } else {
-            let prev = self.hub.holders.fetch_and(!self.bit, Ordering::SeqCst);
+            let prev = *holders;
             let remaining = prev & !self.bit;
+            *holders = remaining;
             if prev != 0 && remaining == 0 {
                 self.hub
                     .inner
@@ -403,7 +406,14 @@ impl PowerPolicy {
         }
 
         let now = self.clock.now();
-        self.resume_grace_until = now.checked_add(grace).or(Some(now));
+        // Saturate on overflow (matching `EmbeddedController::notify_resume`) so huge durations
+        // remain active instead of expiring immediately.
+        self.resume_grace_until = Some(
+            now.checked_add(grace)
+                .or_else(|| now.checked_add(Duration::from_secs(86_400 * 365 * 100)))
+                .or_else(|| now.checked_add(Duration::from_secs(86_400 * 365)))
+                .unwrap_or(now),
+        );
         self.battery_guard.reset();
         self.ac_guard.reset();
         self.display_off_keep_awake.release();
@@ -848,5 +858,25 @@ mod tests {
         assert!(!d2.in_resume_grace);
         assert!(d2.bios_heartbeat_due);
         assert_eq!(d2.thermal_panic, ThermalPanicAction::Release);
+    }
+
+    #[test]
+    fn test_notify_resume_duration_max_saturates_and_stays_active() {
+        let clock = Arc::new(MockClock::new());
+        let power = Arc::new(MockPower::new(true, Some(100)));
+        let exec = Arc::new(MockExec::new());
+        let cfg = AppConfig::code_defaults();
+        let mut policy = PowerPolicy::with_backends(&cfg, power, clock.clone(), exec);
+
+        policy.notify_resume(Duration::MAX);
+        assert!(
+            policy.is_in_resume_grace(),
+            "Duration::MAX must saturate instead of expiring immediately"
+        );
+        assert!(policy.resume_grace_remaining() > Duration::from_secs(86_400));
+
+        // Clearing with Duration::ZERO still exits grace immediately.
+        policy.notify_resume(Duration::ZERO);
+        assert!(!policy.is_in_resume_grace());
     }
 }

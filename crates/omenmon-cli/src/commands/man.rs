@@ -1,7 +1,7 @@
 use crate::args::ManArgs;
 use crate::commands::CliContext;
 use crate::error::{CliError, CliResult};
-use crate::format::create_styled_table;
+use crate::format::create_styled_table_with_color;
 use comfy_table::Cell;
 use omenmon_core::manual::{
     FULL_MANUAL_MD, ManBlock, ManPage, all_pages, categories, find_page, search, suggest_topics,
@@ -34,7 +34,10 @@ pub fn execute_man_command(ctx: &mut CliContext, args: &ManArgs) -> CliResult<Va
             writeln!(ctx.out, "\n=== OmenMon Reference Manual Topics ===\n")?;
             for cat in categories() {
                 writeln!(ctx.out, "{}", cat.to_ascii_uppercase())?;
-                let mut table = create_styled_table(&["Topic", "Sec", "Summary", "Aliases"]);
+                let mut table = create_styled_table_with_color(
+                    &["Topic", "Sec", "Summary", "Aliases"],
+                    ctx.color,
+                );
                 for page in pages.iter().filter(|p| p.category == cat) {
                     table.add_row(vec![
                         Cell::new(&page.topic),
@@ -93,7 +96,10 @@ pub fn execute_man_command(ctx: &mut CliContext, args: &ManArgs) -> CliResult<Va
                     hits.len(),
                     if hits.len() == 1 { "" } else { "es" }
                 )?;
-                let mut table = create_styled_table(&["Topic", "Category", "Match", "Snippet"]);
+                let mut table = create_styled_table_with_color(
+                    &["Topic", "Category", "Match", "Snippet"],
+                    ctx.color,
+                );
                 for hit in &hits {
                     table.add_row(vec![
                         Cell::new(&hit.topic),

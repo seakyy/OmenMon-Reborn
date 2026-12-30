@@ -1,0 +1,75 @@
+# OmenMon-Reborn cargo-deny configuration (v2 schema)
+# Enforces RustSec advisories, license compliance, outbound network crate bans,
+# and trusted crates.io-only dependency sources for the Windows x64 target graph.
+
+[graph]
+targets = [
+    { triple = "x86_64-pc-windows-msvc" },
+]
+all-features = false
+no-default-features = false
+
+[advisories]
+version = 2
+yanked = "warn"
+ignore = [
+    # zbus 5.19.0 is pulled in strictly for Linux targets by i-slint-backend-winit 1.18.1.
+    # OmenMon is Windows-only (x86_64-pc-windows-msvc) and never compiles or links zbus.
+    # Remove once upstream Slint updates winit/zbus to >= 6.9.0.
+    { id = "RUSTSEC-2026-0724", reason = "Linux-only zbus dependency from i-slint-backend-winit; never compiled or linked on x86_64-pc-windows-msvc." },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+# Verified against `cargo metadata --locked --filter-platform x86_64-pc-windows-msvc`.
+# Note: Slint 1.18.1 crates are dual/tri-licensed under `GPL-3.0-only OR
+# LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0`; permitting
+# `GPL-3.0-only` satisfies that SPDX expression and aligns `omenmon-gui.exe`
+# binary distribution with GPL-3.0-only.
+allow = [
+    "GPL-3.0-only",
+    "GPL-3.0-or-later",
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "BSL-1.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "CC0-1.0",
+    "0BSD",
+]
+
+[licenses.private]
+ignore = false
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+
+# Defense-in-depth mirror of E2E t4_005: forbid third-party HTTP/network crates.
+# All optional update transport is confined to Windows native WinHTTP in
+# `crates/omenmon-core/src/os/updater.rs` behind the hard Offline Mode kill-switch.
+deny = [
+    { name = "reqwest", reason = "Zero external network crates policy (see t4_005); use audited WinHTTP in omenmon-core::os::updater." },
+    { name = "ureq", reason = "Zero external network crates policy (see t4_005)." },
+    { name = "hyper", reason = "Zero external network crates policy (see t4_005)." },
+    { name = "isahc", reason = "Zero external network crates policy (see t4_005)." },
+    { name = "attohttpc", reason = "Zero external network crates policy (see t4_005)." },
+    { name = "surf", reason = "Zero external network crates policy (see t4_005)." },
+    { name = "curl", reason = "Zero external network crates policy (see t4_005)." },
+    { name = "tokio-tungstenite", reason = "Zero external network crates policy (see t4_005)." },
+    { name = "tungstenite", reason = "Zero external network crates policy (see t4_005)." },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

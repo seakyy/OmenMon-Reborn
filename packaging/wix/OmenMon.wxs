@@ -1,0 +1,162 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  OmenMon Reborn — Enterprise Windows x64 MSI Installer (WiX v4)
+  Build via: packaging/wix/build-msi.ps1
+  Silent install:   msiexec /i OmenMon-v2.0.0-x64.msi /qn
+  Silent uninstall: msiexec /x OmenMon-v2.0.0-x64.msi /qn
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="OmenMon Reborn"
+    Manufacturer="OmenMon Contributors"
+    Version="$(var.ProductVersion)"
+    UpgradeCode="8D4E9F2A-7B1C-4E6A-9F3D-2C5A1B8E4D70"
+    Scope="perMachine"
+    InstallerVersion="500"
+    Compressed="yes">
+
+    <SummaryInformation
+      Description="OmenMon Reborn — HP Omen &amp; Victus Hardware Monitoring &amp; Control"
+      Manufacturer="OmenMon Contributors" />
+
+    <MajorUpgrade
+      AllowSameVersionUpgrades="yes"
+      DowngradeErrorMessage="A newer version of [ProductName] is already installed. Please uninstall it before installing an older version." />
+
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="OmenMonIcon.ico" SourceFile="$(var.RepoRoot)\Resources\Icon.ico" />
+    <Property Id="ARPPRODUCTICON" Value="OmenMonIcon.ico" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/seakyy/OmenMon-Reborn" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/seakyy/OmenMon-Reborn" />
+    <Property Id="ARPURLUPDATEINFO" Value="https://github.com/seakyy/OmenMon-Reborn/releases" />
+
+    <!-- Installation Directory Tree -->
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="OmenMon">
+        <Directory Id="DocsFolder" Name="docs" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="OmenMon Reborn" />
+    </StandardDirectory>
+
+    <!-- Core Application & Legal Components -->
+    <ComponentGroup Id="CoreComponents" Directory="INSTALLFOLDER">
+      <Component Id="OmenMonGuiExe" Guid="1F7C2B10-4D3E-4A91-8E2B-5C6D7E8F9011">
+        <File Id="OmenMonGuiExeFile" Source="$(var.ReleaseDir)\omenmon-gui.exe" KeyPath="yes" />
+      </Component>
+
+      <Component Id="OmenMonCliExe" Guid="2A8D3C21-5E4F-4B02-9F3C-6D7E8F901122">
+        <File Id="OmenMonCliExeFile" Source="$(var.ReleaseDir)\omenmon.exe" KeyPath="yes" />
+      </Component>
+
+      <!-- Default shipped OmenMon.xml: NeverOverwrite preserves existing customization on upgrade -->
+      <Component Id="OmenMonDefaultConfig" Guid="3B9E4D32-6F50-4C13-A04D-7E8F90112233" NeverOverwrite="yes" Permanent="no">
+        <File Id="OmenMonXmlFile" Source="$(var.RepoRoot)\OmenMon.xml" KeyPath="yes" />
+      </Component>
+
+      <Component Id="OmenMonLicenseMd" Guid="4CAF5E43-7061-4D24-B15E-8F9011223344">
+        <File Id="LicenseMdFile" Source="$(var.RepoRoot)\LICENSE.md" KeyPath="yes" />
+      </Component>
+
+      <Component Id="OmenMonThirdPartyNotices" Guid="5DB06F54-8172-4E35-C26F-901122334455">
+        <File Id="ThirdPartyNoticesFile" Source="$(var.RepoRoot)\THIRD_PARTY_NOTICES.md" KeyPath="yes" />
+      </Component>
+
+      <Component Id="OmenMonSecurityMd" Guid="6EC17065-9283-4F46-D370-011223344566">
+        <File Id="SecurityMdFile" Source="$(var.RepoRoot)\SECURITY.md" KeyPath="yes" />
+      </Component>
+
+      <Component Id="OmenMonReadmeMd" Guid="7FD28176-A394-4057-E481-122334455677">
+        <File Id="ReadmeMdFile" Source="$(var.RepoRoot)\README.md" KeyPath="yes" />
+      </Component>
+
+      <Component Id="OmenMonUninstallCleanupScript" Guid="80E39287-B4A5-4168-F592-233445566788">
+        <File
+          Id="UninstallCleanupScriptFile"
+          Name="uninstall-cleanup.ps1"
+          Source="$(var.RepoRoot)\packaging\wix\cleanup-uninstall.ps1"
+          KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="DocsComponents" Directory="DocsFolder">
+      <Component Id="OmenMonManualDoc" Guid="91F4A398-C5B6-4279-A6A3-344556677899">
+        <File Id="ManualMdFile" Source="$(var.RepoRoot)\docs\MANUAL.md" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <!-- Start Menu Shortcut -->
+    <Component Id="StartMenuShortcut" Directory="ApplicationProgramsFolder" Guid="A205B4A9-D6C7-438A-B7B4-4556677889AA">
+      <Shortcut
+        Id="OmenMonStartMenuShortcut"
+        Name="OmenMon Reborn"
+        Description="HP Omen &amp; Victus Hardware Monitoring &amp; Control"
+        Target="[INSTALLFOLDER]omenmon-gui.exe"
+        WorkingDirectory="INSTALLFOLDER"
+        Icon="OmenMonIcon.ico" />
+      <RemoveFolder Id="CleanUpStartMenuFolder" On="uninstall" />
+      <RegistryValue
+        Root="HKLM"
+        Key="Software\OmenMon\Reborn"
+        Name="StartMenuShortcut"
+        Type="integer"
+        Value="1"
+        KeyPath="yes" />
+    </Component>
+
+    <!-- Optional CLI Machine PATH Registration -->
+    <Component Id="CliPathEnvironment" Directory="INSTALLFOLDER" Guid="B3A7E421-5F84-4C92-8A10-6D2F9E4C31B8">
+      <Environment
+        Id="OmenMonSystemPath"
+        Name="PATH"
+        Value="[INSTALLFOLDER]"
+        Permanent="no"
+        Part="last"
+        Action="set"
+        System="yes" />
+      <RegistryValue
+        Root="HKLM"
+        Key="Software\OmenMon\Reborn"
+        Name="CliPathInstalled"
+        Type="integer"
+        Value="1"
+        KeyPath="yes" />
+    </Component>
+
+    <!-- Features -->
+    <Feature
+      Id="MainFeature"
+      Title="OmenMon Reborn"
+      Description="Core OmenMon Reborn GUI, CLI, default configuration, and legal/reference documentation."
+      Level="1"
+      AllowAbsent="no">
+      <ComponentGroupRef Id="CoreComponents" />
+      <ComponentGroupRef Id="DocsComponents" />
+      <ComponentRef Id="StartMenuShortcut" />
+
+      <Feature
+        Id="CliPathFeature"
+        Title="Add CLI to System PATH"
+        Description="Adds the installation directory to the system PATH so omenmon.exe is available from any terminal."
+        Level="1">
+        <ComponentRef Id="CliPathEnvironment" />
+      </Feature>
+    </Feature>
+
+    <!-- Elevated Deferred Uninstall Cleanup (Task Scheduler + Permanent WMI Subscriptions) -->
+    <CustomAction
+      Id="CleanupTasksAndWmi"
+      Directory="INSTALLFOLDER"
+      ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File &quot;[INSTALLFOLDER]uninstall-cleanup.ps1&quot;"
+      Execute="deferred"
+      Impersonate="no"
+      Return="ignore" />
+
+    <InstallExecuteSequence>
+      <Custom Action="CleanupTasksAndWmi" Before="RemoveFiles" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
+  </Package>
+</Wix>

@@ -4,13 +4,16 @@ use crate::hw::traits::BiosClient;
 use crate::os::com::{create_bstr_variant, ensure_thread_com_mta, set_wmi_proxy_blanket};
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::sync::Mutex;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Variant::{VT_BSTR, VT_I4, VT_UI1, VT_UI4, VariantClear, VariantInit};
 use windows::Win32::System::Wmi::{
     IWbemClassObject, IWbemLocator, IWbemServices, WBEM_FLAG_FORWARD_ONLY,
-    WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_GENERIC_FLAG_TYPE, WBEM_INFINITE, WbemLocator,
+    WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_GENERIC_FLAG_TYPE, WBEM_S_TIMEDOUT, WbemLocator,
 };
 use windows::core::BSTR;
+
+const WMI_BATTERY_CARE_TIMEOUT_MS: i32 = 10_000;
 
 /// HP Instrumented BIOS WMI namespace (matching root `BatteryManager.cs`).
 pub const HP_INSTRUMENTED_BIOS_NAMESPACE: &str = r"root\HP\InstrumentedBIOS";
@@ -301,17 +304,13 @@ pub trait BatteryCareTransport: Send + Sync {
     ) -> Result<u32>;
 }
 
-/// Concrete Win32 WMI transport connecting to `root\HP\InstrumentedBIOS`.
-pub struct WmiBatteryCareTransport {
+struct WmiBatteryCareState {
     services: IWbemServices,
     interface_path: BSTR,
 }
 
-unsafe impl Send for WmiBatteryCareTransport {}
-unsafe impl Sync for WmiBatteryCareTransport {}
-
-impl WmiBatteryCareTransport {
-    pub fn connect() -> Result<Self> {
+impl WmiBatteryCareState {
+    fn connect() -> Result<Self> {
         ensure_thread_com_mta();
         unsafe {
             let locator: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)
@@ -338,52 +337,37 @@ impl WmiBatteryCareTransport {
     }
 }
 
-unsafe fn query_interface_relpath(services: &IWbemServices) -> Option<String> {
-    unsafe {
-        let lang = BSTR::from("WQL");
-        let query = BSTR::from("SELECT __RELPATH, InstanceName FROM HP_BIOSSettingInterface");
-        let enumerator = services
-            .ExecQuery(
-                &lang,
-                &query,
-                WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
-                None,
-            )
-            .ok()?;
-        let _ = set_wmi_proxy_blanket(&enumerator);
-
-        let mut objs = [None; 1];
-        let mut count = 0u32;
-        if enumerator
-            .Next(WBEM_INFINITE, &mut objs, &mut count)
-            .is_ok()
-            && count > 0
-            && let Some(obj) = objs[0].as_ref()
-        {
-            if let Some(relpath) = get_bstr_property(obj, "__RELPATH").filter(|s| !s.is_empty()) {
-                return Some(relpath);
-            }
-            if let Some(inst) = get_bstr_property(obj, "InstanceName").filter(|s| !s.is_empty()) {
-                let escaped = inst.replace('\\', "\\\\");
-                return Some(format!(
-                    r#"{}.InstanceName="{}""#,
-                    HP_BIOS_SETTING_INTERFACE_CLASS, escaped
-                ));
-            }
-        }
-        None
-    }
+/// Concrete Win32 WMI transport connecting to `root\HP\InstrumentedBIOS`.
+pub struct WmiBatteryCareTransport {
+    state: Mutex<WmiBatteryCareState>,
 }
 
-impl BatteryCareTransport for WmiBatteryCareTransport {
-    fn query_all_bios_settings(&self) -> Result<Vec<(String, String)>> {
-        ensure_thread_com_mta();
+unsafe impl Send for WmiBatteryCareTransport {}
+unsafe impl Sync for WmiBatteryCareTransport {}
+
+impl WmiBatteryCareTransport {
+    pub fn connect() -> Result<Self> {
+        let state = WmiBatteryCareState::connect()?;
+        Ok(Self {
+            state: Mutex::new(state),
+        })
+    }
+
+    fn reconnect_locked(state: &mut WmiBatteryCareState) -> Result<()> {
+        let fresh = WmiBatteryCareState::connect()?;
+        *state = fresh;
+        Ok(())
+    }
+
+    unsafe fn query_all_bios_settings_once(
+        state: &WmiBatteryCareState,
+    ) -> Result<Vec<(String, String)>> {
         unsafe {
             let lang = BSTR::from("WQL");
             // Use SELECT * so older firmwares lacking CurrentValue and newer firmwares exposing
             // CurrentValue (e.g. Adaptive Battery Extender) both succeed cleanly.
             let query = BSTR::from("SELECT * FROM HP_BIOSSetting");
-            let enumerator = self
+            let enumerator = state
                 .services
                 .ExecQuery(
                     &lang,
@@ -403,8 +387,22 @@ impl BatteryCareTransport for WmiBatteryCareTransport {
             loop {
                 let mut objs = [None; 1];
                 let mut count = 0u32;
-                let hr = enumerator.Next(WBEM_INFINITE, &mut objs, &mut count);
-                if hr.is_err() || count == 0 {
+                let hr = enumerator.Next(WMI_BATTERY_CARE_TIMEOUT_MS, &mut objs, &mut count);
+                if hr.0 == WBEM_S_TIMEDOUT.0 {
+                    return Err(OmenError::Wmi(format!(
+                        "Timed out enumerating {} in {} after {} ms",
+                        HP_BIOS_SETTING_CLASS,
+                        HP_INSTRUMENTED_BIOS_NAMESPACE,
+                        WMI_BATTERY_CARE_TIMEOUT_MS
+                    )));
+                }
+                if hr.is_err() {
+                    return Err(OmenError::Wmi(format!(
+                        "Failed enumerating {} in {}: 0x{:08X}",
+                        HP_BIOS_SETTING_CLASS, HP_INSTRUMENTED_BIOS_NAMESPACE, hr.0 as u32
+                    )));
+                }
+                if count == 0 {
                     break;
                 }
                 if let Some(obj) = objs[0].as_ref()
@@ -420,17 +418,17 @@ impl BatteryCareTransport for WmiBatteryCareTransport {
         }
     }
 
-    fn invoke_set_bios_setting(
-        &self,
+    unsafe fn invoke_set_bios_setting_once(
+        state: &WmiBatteryCareState,
         setting_name: &str,
         value: &str,
         password: &str,
     ) -> Result<u32> {
-        ensure_thread_com_mta();
         unsafe {
             let class_name = BSTR::from(HP_BIOS_SETTING_INTERFACE_CLASS);
             let mut class_obj: Option<IWbemClassObject> = None;
-            self.services
+            state
+                .services
                 .GetObject(
                     &class_name,
                     WBEM_GENERIC_FLAG_TYPE(0),
@@ -465,9 +463,10 @@ impl BatteryCareTransport for WmiBatteryCareTransport {
             put_bstr_property(&in_params, "Password", password)?;
 
             let mut out_params: Option<IWbemClassObject> = None;
-            self.services
+            state
+                .services
                 .ExecMethod(
-                    &self.interface_path,
+                    &state.interface_path,
                     &method_name,
                     WBEM_GENERIC_FLAG_TYPE(0),
                     None,
@@ -483,6 +482,82 @@ impl BatteryCareTransport for WmiBatteryCareTransport {
                 OmenError::Wmi("SetBiosSetting output missing Return code".into())
             })?;
             Ok(code)
+        }
+    }
+}
+
+unsafe fn query_interface_relpath(services: &IWbemServices) -> Option<String> {
+    unsafe {
+        let lang = BSTR::from("WQL");
+        let query = BSTR::from("SELECT __RELPATH, InstanceName FROM HP_BIOSSettingInterface");
+        let enumerator = services
+            .ExecQuery(
+                &lang,
+                &query,
+                WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+                None,
+            )
+            .ok()?;
+        let _ = set_wmi_proxy_blanket(&enumerator);
+
+        let mut objs = [None; 1];
+        let mut count = 0u32;
+        if enumerator
+            .Next(WMI_BATTERY_CARE_TIMEOUT_MS, &mut objs, &mut count)
+            .is_ok()
+            && count > 0
+            && let Some(obj) = objs[0].as_ref()
+        {
+            if let Some(relpath) = get_bstr_property(obj, "__RELPATH").filter(|s| !s.is_empty()) {
+                return Some(relpath);
+            }
+            if let Some(inst) = get_bstr_property(obj, "InstanceName").filter(|s| !s.is_empty()) {
+                let escaped = inst.replace('\\', "\\\\");
+                return Some(format!(
+                    r#"{}.InstanceName="{}""#,
+                    HP_BIOS_SETTING_INTERFACE_CLASS, escaped
+                ));
+            }
+        }
+        None
+    }
+}
+
+impl BatteryCareTransport for WmiBatteryCareTransport {
+    fn query_all_bios_settings(&self) -> Result<Vec<(String, String)>> {
+        ensure_thread_com_mta();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match unsafe { Self::query_all_bios_settings_once(&state) } {
+            Ok(rows) => Ok(rows),
+            Err(err) => {
+                tracing::warn!(
+                    "WMI Battery Care query failed ({}); reconnecting once and retrying",
+                    err
+                );
+                Self::reconnect_locked(&mut state)?;
+                unsafe { Self::query_all_bios_settings_once(&state) }
+            }
+        }
+    }
+
+    fn invoke_set_bios_setting(
+        &self,
+        setting_name: &str,
+        value: &str,
+        password: &str,
+    ) -> Result<u32> {
+        ensure_thread_com_mta();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match unsafe { Self::invoke_set_bios_setting_once(&state, setting_name, value, password) } {
+            Ok(code) => Ok(code),
+            Err(err) => {
+                tracing::warn!(
+                    "WMI Battery Care SetBiosSetting failed ({}); reconnecting once and retrying",
+                    err
+                );
+                Self::reconnect_locked(&mut state)?;
+                unsafe { Self::invoke_set_bios_setting_once(&state, setting_name, value, password) }
+            }
         }
     }
 }

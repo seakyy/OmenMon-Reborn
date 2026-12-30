@@ -11,9 +11,9 @@ use windows::Win32::Foundation::{
     INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ,
-    FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile,
-    SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT, WriteFile,
+    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    ReadFile, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT, WriteFile,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{
@@ -146,7 +146,21 @@ impl IpcServer {
         let pipe_name = normalize_pipe_name(pipe_name.into());
         let running = Arc::new(AtomicBool::new(true));
 
-        let first_pipe = create_duplex_overlapped_pipe(&pipe_name).ok();
+        let first_pipe = match create_duplex_overlapped_pipe(&pipe_name, true) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                warn!(
+                    "Initial CreateNamedPipeW({}, FILE_FLAG_FIRST_PIPE_INSTANCE) failed: {}",
+                    pipe_name, e
+                );
+                running.store(false, Ordering::SeqCst);
+                return Self {
+                    pipe_name,
+                    running,
+                    runtime: Mutex::new(None),
+                };
+            }
+        };
         let Ok(stop_event) = create_manual_reset_event() else {
             running.store(false, Ordering::SeqCst);
             return Self {
@@ -302,19 +316,18 @@ fn ipc_accept_loop<F>(
 ) where
     F: Fn(IpcCommand) + Send + Sync + 'static,
 {
-    let mut pending_pipe = first_pipe;
+    // Reuse a persistent named-pipe handle across `DisconnectNamedPipe` -> `ConnectNamedPipe`
+    // cycles so there is NEVER a zero-instance gap (`ERROR_FILE_NOT_FOUND`) between sequential
+    // client requests. Only recreate the handle if an unrecoverable pipe error occurs.
+    let mut active_pipe = first_pipe;
     let mut create_backoff_ms: u32 = 50;
 
     while running.load(Ordering::SeqCst) {
-        let pipe = match pending_pipe.take() {
-            Some(p) => {
-                create_backoff_ms = 50;
-                p
-            }
-            None => match create_duplex_overlapped_pipe(pipe_name) {
+        if active_pipe.is_none() {
+            match create_duplex_overlapped_pipe(pipe_name, false) {
                 Ok(p) => {
                     create_backoff_ms = 50;
-                    p
+                    active_pipe = Some(p);
                 }
                 Err(e) => {
                     warn!(
@@ -328,12 +341,17 @@ fn ipc_accept_loop<F>(
                     create_backoff_ms = (create_backoff_ms.saturating_mul(2)).min(500);
                     continue;
                 }
-            },
-        };
+            }
+        }
 
         if !running.load(Ordering::SeqCst) {
             break;
         }
+
+        let Some(pipe_ref) = active_pipe.as_ref() else {
+            continue;
+        };
+        let pipe_raw = pipe_ref.raw();
 
         let _ = unsafe { ResetEvent(io_event.raw()) };
         let mut ov = OVERLAPPED {
@@ -341,43 +359,49 @@ fn ipc_accept_loop<F>(
             ..Default::default()
         };
 
-        let connect_res = unsafe { ConnectNamedPipe(pipe.raw(), Some(&mut ov)) };
-        let connected = match connect_res {
-            Ok(()) => true,
-            Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => true,
+        let connect_res = unsafe { ConnectNamedPipe(pipe_raw, Some(&mut ov)) };
+        let (connected, fatal_pipe_err) = match connect_res {
+            Ok(()) => (true, false),
+            Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => (true, false),
             Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
                 let handles = [io_event.raw(), stop_event];
                 let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
                 if wait == WAIT_OBJECT_0 {
                     let mut transferred = 0u32;
-                    unsafe { GetOverlappedResult(pipe.raw(), &ov, &mut transferred, false) }.is_ok()
+                    match unsafe { GetOverlappedResult(pipe_raw, &ov, &mut transferred, false) } {
+                        Ok(()) => (true, false),
+                        Err(_) => (false, true),
+                    }
                 } else {
                     // Stop signaled: cancel pending ConnectNamedPipe before `ov` leaves the stack.
-                    let _ = unsafe { CancelIoEx(pipe.raw(), Some(&ov)) };
+                    let _ = unsafe { CancelIoEx(pipe_raw, Some(&ov)) };
                     let mut transferred = 0u32;
-                    let _ = unsafe { GetOverlappedResult(pipe.raw(), &ov, &mut transferred, true) };
-                    false
+                    let _ = unsafe { GetOverlappedResult(pipe_raw, &ov, &mut transferred, true) };
+                    (false, false)
                 }
             }
-            Err(_) => false,
+            Err(_) => (false, true),
         };
 
         if !running.load(Ordering::SeqCst) {
             if connected {
                 unsafe {
-                    let _ = DisconnectNamedPipe(pipe.raw());
+                    let _ = DisconnectNamedPipe(pipe_raw);
                 }
             }
             break;
         }
 
         if !connected {
+            if fatal_pipe_err {
+                active_pipe = None;
+            }
             continue;
         }
 
         let mut buffer = [0u8; MAX_IPC_REQUEST_BYTES];
         let response = match read_pipe_overlapped(
-            pipe.raw(),
+            pipe_raw,
             io_event.raw(),
             stop_event,
             &mut buffer,
@@ -406,7 +430,7 @@ fn ipc_accept_loop<F>(
             // Bounded overlapped write only (NEVER call blocking FlushFileBuffers, which hangs
             // indefinitely if a local client writes without reading the response!).
             let wrote = write_pipe_overlapped(
-                pipe.raw(),
+                pipe_raw,
                 io_event.raw(),
                 stop_event,
                 response.as_bytes(),
@@ -416,7 +440,7 @@ fn ipc_accept_loop<F>(
                 // Wait briefly for the client to finish reading the reply and close its handle
                 // before DisconnectNamedPipe discards unread kernel pipe buffers.
                 wait_for_client_disconnect(
-                    pipe.raw(),
+                    pipe_raw,
                     io_event.raw(),
                     stop_event,
                     CLIENT_DRAIN_TIMEOUT_MS,
@@ -424,8 +448,10 @@ fn ipc_accept_loop<F>(
             }
         }
 
-        unsafe {
-            let _ = DisconnectNamedPipe(pipe.raw());
+        let disconnect_ok = unsafe { DisconnectNamedPipe(pipe_raw) }.is_ok();
+        if !disconnect_ok {
+            // Only drop and recreate the pipe handle if DisconnectNamedPipe itself failed.
+            active_pipe = None;
         }
     }
 }
@@ -451,9 +477,16 @@ fn create_manual_reset_event() -> std::io::Result<OwnedHandle> {
     Ok(OwnedHandle(h))
 }
 
-fn create_duplex_overlapped_pipe(pipe_name: &str) -> std::io::Result<OwnedHandle> {
+fn create_duplex_overlapped_pipe(
+    pipe_name: &str,
+    first_instance: bool,
+) -> std::io::Result<OwnedHandle> {
     let wide = to_wide_null(pipe_name);
-    let open_mode = FILE_FLAGS_AND_ATTRIBUTES(PIPE_ACCESS_DUPLEX.0 | FILE_FLAG_OVERLAPPED.0);
+    let mut open_flags = PIPE_ACCESS_DUPLEX.0 | FILE_FLAG_OVERLAPPED.0;
+    if first_instance {
+        open_flags |= FILE_FLAG_FIRST_PIPE_INSTANCE.0;
+    }
+    let open_mode = FILE_FLAGS_AND_ATTRIBUTES(open_flags);
     let pipe_mode =
         PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
     let sec_attrs = OwnedSecurityAttributes::from_sddl_for_current_owner(SDDL_ADMIN_ONLY_PIPE)
@@ -804,5 +837,57 @@ mod tests {
 
         let cmds = received.lock().unwrap().clone();
         assert_eq!(cmds, vec![IpcCommand::Show, IpcCommand::Toggle]);
+    }
+
+    #[test]
+    fn test_ipc_persistent_pipe_reuse_zero_file_not_found_and_first_instance_guard() {
+        let pipe = unique_pipe();
+        let received = Arc::new(Mutex::new(Vec::<IpcCommand>::new()));
+        let rec_clone = Arc::clone(&received);
+
+        let server = IpcServer::with_pipe_name(&pipe, move |cmd| {
+            rec_clone.lock().unwrap().push(cmd);
+        });
+        assert!(server.is_running());
+
+        // Second server on the exact same pipe name MUST fail immediately due to
+        // `FILE_FLAG_FIRST_PIPE_INSTANCE` (blocks pipe squatting / duplicate instances).
+        let duplicate = IpcServer::with_pipe_name(&pipe, |_| {});
+        assert!(
+            !duplicate.is_running(),
+            "Duplicate IpcServer on existing pipe must fail via FILE_FLAG_FIRST_PIPE_INSTANCE"
+        );
+
+        // Rapid sequential requests must never observe ERROR_FILE_NOT_FOUND (2) because the
+        // server reuses the persistent pipe handle across DisconnectNamedPipe -> ConnectNamedPipe.
+        for i in 0..20 {
+            let cmd = if i % 2 == 0 {
+                "fanmode=performance"
+            } else {
+                "show"
+            };
+            let mut last_resp = None;
+            for _ in 0..20 {
+                match send_ipc_command(&pipe, cmd) {
+                    Ok(resp) => {
+                        last_resp = Some(resp);
+                        break;
+                    }
+                    Err(e) => {
+                        assert_ne!(
+                            e.raw_os_error(),
+                            Some(2), // ERROR_FILE_NOT_FOUND
+                            "Observed pipe-recreation gap (ERROR_FILE_NOT_FOUND) on iteration {}",
+                            i
+                        );
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            }
+            assert_eq!(last_resp.as_deref(), Some("OK\n"));
+        }
+
+        assert_eq!(received.lock().unwrap().len(), 20);
+        server.stop();
     }
 }

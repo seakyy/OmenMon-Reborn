@@ -1,13 +1,19 @@
+use omenmon_core::hw::pawnio::PAWNIO_DOWNLOAD_URL;
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWINDOWATTRIBUTE, DwmSetWindowAttribute};
+use windows::Win32::Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType};
+use windows::Win32::System::Console::{
+    ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId};
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
@@ -21,9 +27,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EnumThreadWindows, GWL_STYLE, GetParent,
     GetSystemMetrics, GetWindowLongW, GetWindowRect, HICON, HWND_MESSAGE, IDI_APPLICATION,
     IMAGE_ICON, IsIconic, IsWindow, LR_DEFAULTSIZE, LR_SHARED, LoadIconW, LoadImageW,
-    RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW, WS_CAPTION,
+    RegisterClassW, SM_CXSMICON, SM_CXVIRTUALSCREEN, SM_CYSMICON, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW,
+    WS_CAPTION,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR, w};
 
@@ -451,24 +458,111 @@ pub fn pick_save_file(
 }
 
 const ALLOWED_RELEASE_URL_PREFIX: &str = "https://github.com/seakyy/OmenMon-Reborn/";
+const ALLOWED_PAWNIO_GITHUB_PREFIX: &str = "https://github.com/namazso/PawnIO.Setup/";
 
-fn validate_release_browser_url(url: &str) -> std::result::Result<(), String> {
+/// Strictly validates external browser URLs before passing them to `ShellExecuteW`:
+/// - Requires `https://` scheme
+/// - Rejects whitespace, control chars, `\`, `@`, and `.`/`..` (raw or percent-encoded) path traversal
+/// - Allows ONLY official `seakyy/OmenMon-Reborn` GitHub URLs and official PawnIO download URLs.
+pub fn validate_release_browser_url(url: &str) -> std::result::Result<(), String> {
     if url.is_empty() {
-        return Err("Release URL is empty.".into());
+        return Err("URL is empty.".into());
     }
     if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err("Release URL must not contain whitespace or control characters.".into());
+        return Err("URL must not contain whitespace or control characters.".into());
     }
-    if url.contains('\\') || !url.starts_with(ALLOWED_RELEASE_URL_PREFIX) {
+    if url.contains('\\') || url.contains('@') {
+        return Err("URL contains disallowed characters ('\\' or '@').".into());
+    }
+    let Some(without_scheme) = url.strip_prefix("https://") else {
+        return Err("Only HTTPS URLs may be opened.".into());
+    };
+
+    // Strip query/fragment before checking path segments and percent-encoded traversal.
+    let path_part = without_scheme
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(without_scheme);
+    let lower_path = path_part.to_ascii_lowercase();
+    if lower_path.contains("%2e") || lower_path.contains("%2f") || lower_path.contains("%5c") {
+        return Err("URL contains disallowed percent-encoded path characters.".into());
+    }
+    if let Some((_, rest)) = path_part.split_once('/') {
+        for seg in rest.split('/') {
+            if seg == "." || seg == ".." {
+                return Err("URL must not contain relative path traversal segments.".into());
+            }
+        }
+    }
+
+    let pawnio_root = PAWNIO_DOWNLOAD_URL.trim_end_matches('/');
+    let is_allowed = url == ALLOWED_RELEASE_URL_PREFIX.trim_end_matches('/')
+        || url.starts_with(ALLOWED_RELEASE_URL_PREFIX)
+        || url == pawnio_root
+        || url == PAWNIO_DOWNLOAD_URL
+        || url == ALLOWED_PAWNIO_GITHUB_PREFIX.trim_end_matches('/')
+        || url.starts_with(ALLOWED_PAWNIO_GITHUB_PREFIX);
+
+    if !is_allowed {
         return Err(
-            "Only official https://github.com/seakyy/OmenMon-Reborn/ URLs may be opened.".into(),
+            "Only official OmenMon-Reborn GitHub and PawnIO HTTPS URLs may be opened.".into(),
         );
     }
     Ok(())
 }
 
-/// Opens a strictly validated GitHub Releases HTTPS URL for `seakyy/OmenMon-Reborn`
-/// in the user's default browser via `ShellExecuteW`.
+/// Queries the DPI-aware Windows small icon size (`SM_CXSMICON` / `SM_CYSMICON`) for crisp
+/// system tray badge rasterization across 100%–250% DPI displays.
+pub fn query_system_tray_icon_size() -> u32 {
+    unsafe {
+        let cx = GetSystemMetrics(SM_CXSMICON);
+        let cy = GetSystemMetrics(SM_CYSMICON);
+        let px = cx.max(cy);
+        if px <= 0 {
+            32
+        } else {
+            (px as u32).clamp(16, 64)
+        }
+    }
+}
+
+/// Returns `true` when Windows is configured with a Light taskbar theme
+/// (`HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\SystemUsesLightTheme == 1`).
+pub fn is_windows_taskbar_light_theme() -> bool {
+    let mut val: u32 = 0;
+    let mut size: u32 = size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("SystemUsesLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut val as *mut u32 as *mut c_void),
+            Some(&mut size),
+        )
+    };
+    status.is_ok() && val == 1
+}
+
+/// Attaches to the parent console ONLY when stdout is not already redirected (e.g. interactive
+/// `cmd.exe` / PowerShell), preserving piped/captured stdout for `omenmon-gui --version`.
+pub fn attach_parent_console_if_needed() {
+    unsafe {
+        let needs_console = match GetStdHandle(STD_OUTPUT_HANDLE) {
+            Ok(h) if !h.is_invalid() && h != INVALID_HANDLE_VALUE && !h.0.is_null() => {
+                GetFileType(h) == FILE_TYPE_UNKNOWN
+            }
+            _ => true,
+        };
+        if needs_console {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
+/// Opens a strictly validated official HTTPS URL (`seakyy/OmenMon-Reborn` or `pawnio.eu` /
+/// `namazso/PawnIO.Setup`) in the user's default browser via `ShellExecuteW`.
 pub fn open_https_url_in_browser(url: &str) -> std::result::Result<(), String> {
     validate_release_browser_url(url)?;
     let url_wide = to_wide_null(url);
@@ -716,20 +810,33 @@ mod tests {
 
     #[test]
     fn test_open_https_url_in_browser_strict_allowlist_rejects_untrusted_and_malformed() {
-        assert!(
-            validate_release_browser_url(
-                "https://github.com/seakyy/OmenMon-Reborn/releases/tag/v2.1.0"
-            )
-            .is_ok()
-        );
+        for ok in [
+            "https://github.com/seakyy/OmenMon-Reborn/releases/tag/v2.1.0",
+            "https://github.com/seakyy/OmenMon-Reborn",
+            PAWNIO_DOWNLOAD_URL,
+            "https://pawnio.eu",
+            "https://github.com/namazso/PawnIO.Setup/releases/latest",
+        ] {
+            assert!(
+                validate_release_browser_url(ok).is_ok(),
+                "Expected allowlisted URL '{}' to pass",
+                ok
+            );
+        }
         for bad in [
             "",
             "http://github.com/seakyy/OmenMon-Reborn/releases/tag/v2.1.0",
+            "http://pawnio.eu/",
             "https://evil.example.com/seakyy/OmenMon-Reborn/releases",
             "https://github.com/other/OmenMon-Reborn/releases",
+            "https://github.com/seakyy/OmenMon-Reborn/../../attacker/repo",
+            "https://github.com/seakyy/OmenMon-Reborn/releases/%2e%2e/%2e%2e/evil",
+            "https://github.com/seakyy/OmenMon-Reborn/./releases",
+            "https://github.com/seakyy/OmenMon-Reborn@evil.com/releases",
             "https://github.com/seakyy/OmenMon-Reborn/releases/tag/v2.1.0 --flag",
             "https://github.com/seakyy/OmenMon-Reborn/releases/tag/v2.1.0\ncalc.exe",
             "https://github.com/seakyy/OmenMon-Reborn/releases\\..\\evil",
+            "https://pawnio.eu.evil.com/",
             "cmd.exe",
         ] {
             assert!(
@@ -738,5 +845,12 @@ mod tests {
                 bad
             );
         }
+    }
+
+    #[test]
+    fn test_query_system_tray_icon_size_and_taskbar_theme_safe() {
+        let size = query_system_tray_icon_size();
+        assert!((16..=64).contains(&size));
+        let _light = is_windows_taskbar_light_theme();
     }
 }

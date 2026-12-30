@@ -1,9 +1,18 @@
 use crate::error::{EcError, EcResult};
+use crate::os::display::is_process_elevated;
+use crate::os::security::{AuthenticodeStatus, verify_authenticode_signature};
+use crate::os::task_scheduler::is_path_user_writable;
+use serde::{Deserialize, Serialize};
 use std::ffi::{CString, c_char, c_void};
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 use windows::core::{PCWSTR, s};
+
+/// Official PawnIO signed kernel driver download URL (for GUI/CLI onboarding).
+pub const PAWNIO_DOWNLOAD_URL: &str = "https://pawnio.eu/";
 
 const EMBEDDED_LPC_BLOB: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -11,6 +20,46 @@ const EMBEDDED_LPC_BLOB: &[u8] = include_bytes!(concat!(
 ));
 const FN_READ_IO_PORT: &str = "ioctl_pio_read";
 const FN_WRITE_IO_PORT: &str = "ioctl_pio_write";
+
+/// Where `PawnIOLib.dll` was resolved from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PawnIoDllSource {
+    Registry,
+    ProgramFiles,
+    Sidecar,
+}
+
+/// Structured diagnostic state of the PawnIO kernel driver installation for GUI/CLI onboarding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PawnIoLoadState {
+    /// `PawnIOLib.dll` located and kernel driver opened cleanly.
+    Ready {
+        dll_path: PathBuf,
+        source: PawnIoDllSource,
+        version: Option<u32>,
+    },
+    /// `PawnIOLib.dll` was not found in HKLM registry, Program Files, or sidecar paths.
+    NotInstalled,
+    /// Elevated process refused to load an unsigned sidecar `PawnIOLib.dll` from a user-writable folder.
+    UnsignedSidecarBlocked { dll_path: PathBuf },
+    /// `PawnIOLib.dll` was found, but opening the kernel driver failed due to privileges (`ERROR_ACCESS_DENIED`).
+    AccessDeniedOrUnprivileged {
+        dll_path: PathBuf,
+        source: PawnIoDllSource,
+    },
+    /// `PawnIOLib.dll` was found (or attempted), but loading/opening failed with another error.
+    LoadFailed {
+        dll_path: Option<PathBuf>,
+        source: Option<PawnIoDllSource>,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LocatedDll {
+    path: PathBuf,
+    source: PawnIoDllSource,
+}
 
 type PawnioVersionFn = unsafe extern "C" fn(*mut u32) -> i32;
 type PawnioOpenFn = unsafe extern "C" fn(*mut *mut c_void) -> i32;
@@ -41,18 +90,30 @@ unsafe impl Sync for PawnIoDriver {}
 
 impl PawnIoDriver {
     pub fn open() -> EcResult<Self> {
-        let dll_path = locate_pawnio_dll().ok_or_else(|| {
+        let located = locate_pawnio_dll().ok_or_else(|| {
             EcError::DriverNotFound("PawnIOLib.dll not found in standard paths".into())
         })?;
+        validate_dll_trust(
+            &located,
+            is_process_elevated(),
+            verify_authenticode_signature,
+        )?;
+        let dll_path = located.path;
 
         unsafe {
-            let path_wide: Vec<u16> = dll_path
+            let load_path = std::fs::canonicalize(&dll_path).unwrap_or_else(|_| dll_path.clone());
+            let path_wide: Vec<u16> = load_path
                 .to_string_lossy()
                 .encode_utf16()
                 .chain(std::iter::once(0))
                 .collect();
 
-            let module = LoadLibraryW(PCWSTR(path_wide.as_ptr())).map_err(|e| {
+            let module = LoadLibraryExW(
+                PCWSTR(path_wide.as_ptr()),
+                None,
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+            .map_err(|e| {
                 EcError::DriverNotFound(format!("Failed to load {:?}: {}", dll_path, e))
             })?;
 
@@ -86,9 +147,9 @@ impl PawnIoDriver {
                 return Err(EcError::DriverOpenFailed(hr));
             }
 
-            // Prefer the embedded, compile-time verified LpcACPIEC.bin bytecode to prevent
+            // Always load the embedded, compile-time verified LpcACPIEC.bin bytecode to prevent
             // untrusted sidecar driver-module hijacking under elevated privileges.
-            let (blob_data, blob_source) = load_module_blob();
+            let (blob_data, blob_source) = load_module_blob()?;
             let hr_load = load_fn(handle, blob_data.as_ptr(), blob_data.len());
             if hr_load != 0 {
                 let _ = close_fn(handle);
@@ -205,7 +266,81 @@ impl Drop for PawnIoDriver {
     }
 }
 
-fn locate_pawnio_dll() -> Option<PathBuf> {
+/// Inspects the local PawnIO installation and returns a structured [`PawnIoLoadState`]
+/// suitable for GUI/CLI onboarding banners and diagnostics.
+pub fn inspect_pawnio_installation() -> PawnIoLoadState {
+    let Some(located) = locate_pawnio_dll() else {
+        return PawnIoLoadState::NotInstalled;
+    };
+
+    if let Err(err) = validate_dll_trust(
+        &located,
+        is_process_elevated(),
+        verify_authenticode_signature,
+    ) {
+        if located.source == PawnIoDllSource::Sidecar {
+            return PawnIoLoadState::UnsignedSidecarBlocked {
+                dll_path: located.path,
+            };
+        }
+        return PawnIoLoadState::LoadFailed {
+            dll_path: Some(located.path),
+            source: Some(located.source),
+            reason: err.to_string(),
+        };
+    }
+
+    match PawnIoDriver::open() {
+        Ok(drv) => PawnIoLoadState::Ready {
+            dll_path: drv.dll_path().to_path_buf(),
+            source: located.source,
+            version: drv.pawnio_version().ok(),
+        },
+        Err(EcError::DriverOpenFailed(hr)) if hr as u32 == 0x8007_0005 => {
+            PawnIoLoadState::AccessDeniedOrUnprivileged {
+                dll_path: located.path,
+                source: located.source,
+            }
+        }
+        Err(err) => PawnIoLoadState::LoadFailed {
+            dll_path: Some(located.path),
+            source: Some(located.source),
+            reason: err.to_string(),
+        },
+    }
+}
+
+fn validate_dll_trust<F>(located: &LocatedDll, elevated: bool, verify_fn: F) -> EcResult<()>
+where
+    F: Fn(&Path) -> AuthenticodeStatus,
+{
+    if located.source == PawnIoDllSource::Sidecar && elevated {
+        let user_writable = is_path_user_writable(&located.path);
+        let status = verify_fn(&located.path);
+        if status != AuthenticodeStatus::ValidSigned {
+            let reason = if user_writable {
+                format!(
+                    "Refusing to load unsigned or untrusted sidecar PawnIOLib.dll from user-writable path '{}' while elevated ({:?}). Install the official signed PawnIO driver from {}.",
+                    located.path.display(),
+                    status,
+                    PAWNIO_DOWNLOAD_URL
+                )
+            } else {
+                format!(
+                    "Refusing to load unsigned or untrusted sidecar PawnIOLib.dll at '{}' while elevated ({:?}). Install the official signed PawnIO driver from {}.",
+                    located.path.display(),
+                    status,
+                    PAWNIO_DOWNLOAD_URL
+                )
+            };
+            tracing::warn!("{}", reason);
+            return Err(EcError::DriverNotFound(reason));
+        }
+    }
+    Ok(())
+}
+
+fn locate_pawnio_dll() -> Option<LocatedDll> {
     // Search trusted, ACL-protected system installation paths FIRST to prevent elevated DLL
     // planting in a writable working/executable directory.
 
@@ -213,7 +348,10 @@ fn locate_pawnio_dll() -> Option<PathBuf> {
     if let Some(dir) = read_registry_install_dir() {
         let candidate = PathBuf::from(dir).join("PawnIOLib.dll");
         if candidate.exists() {
-            return Some(candidate);
+            return Some(LocatedDll {
+                path: candidate,
+                source: PawnIoDllSource::Registry,
+            });
         }
     }
 
@@ -226,17 +364,23 @@ fn locate_pawnio_dll() -> Option<PathBuf> {
     for path_str in paths {
         let path = PathBuf::from(path_str);
         if path.exists() {
-            return Some(path);
+            return Some(LocatedDll {
+                path,
+                source: PawnIoDllSource::ProgramFiles,
+            });
         }
     }
 
-    // 3. Fallback: side-by-side with current executable (portable deployments)
+    // 3. Fallback: side-by-side with current executable (portable deployments; Authenticode-verified when elevated)
     if let Ok(exe_path) = std::env::current_exe()
         && let Some(parent) = exe_path.parent()
     {
         let candidate = parent.join("PawnIOLib.dll");
         if candidate.exists() {
-            return Some(candidate);
+            return Some(LocatedDll {
+                path: candidate,
+                source: PawnIoDllSource::Sidecar,
+            });
         }
     }
 
@@ -306,23 +450,15 @@ fn decode_reg_sz_utf16(buf: &[u16], buf_size: u32) -> Option<String> {
     }
 }
 
-fn load_module_blob() -> (Vec<u8>, &'static str) {
-    // Always prefer the embedded compile-time verified LpcACPIEC.bin blob over any untrusted
-    // sidecar file in the executable directory (prevents elevated kernel-module hijack).
-    if !EMBEDDED_LPC_BLOB.is_empty() {
-        return (EMBEDDED_LPC_BLOB.to_vec(), "embedded");
+fn load_module_blob() -> EcResult<(&'static [u8], &'static str)> {
+    // Embedded compile-time verified signed LpcACPIEC.bin blob only (never loads untrusted
+    // sidecar kernel bytecode from disk).
+    if EMBEDDED_LPC_BLOB.is_empty() {
+        return Err(EcError::ModuleLoadFailed(
+            "Embedded LpcACPIEC.bin module blob is empty".into(),
+        ));
     }
-
-    if let Ok(exe_path) = std::env::current_exe()
-        && let Some(parent) = exe_path.parent()
-    {
-        let side_path = parent.join("LpcACPIEC.bin");
-        if let Ok(data) = std::fs::read(&side_path) {
-            return (data, "sidecar");
-        }
-    }
-
-    (Vec::new(), "empty")
+    Ok((EMBEDDED_LPC_BLOB, "embedded"))
 }
 
 #[cfg(test)]
@@ -372,5 +508,29 @@ mod tests {
         assert!(is_supported_reg_string_type(REG_EXPAND_SZ.0));
         assert!(!is_supported_reg_string_type(REG_DWORD.0));
         assert!(!is_supported_reg_string_type(REG_BINARY.0));
+    }
+
+    #[test]
+    fn test_elevated_unsigned_sidecar_dll_is_blocked() {
+        let sidecar = LocatedDll {
+            path: PathBuf::from(r"C:\Users\alice\Downloads\OmenMon\PawnIOLib.dll"),
+            source: PawnIoDllSource::Sidecar,
+        };
+        let err = validate_dll_trust(&sidecar, true, |_| AuthenticodeStatus::Unsigned)
+            .expect_err("unsigned sidecar DLL must be blocked when elevated");
+        assert!(matches!(err, EcError::DriverNotFound(_)));
+        assert!(err.to_string().contains("unsigned or untrusted sidecar"));
+
+        // Signed sidecar is allowed even when elevated
+        validate_dll_trust(&sidecar, true, |_| AuthenticodeStatus::ValidSigned)
+            .expect("validly signed sidecar DLL should be permitted");
+
+        // ProgramFiles path does not trigger sidecar block
+        let pf = LocatedDll {
+            path: PathBuf::from(r"C:\Program Files\PawnIO\PawnIOLib.dll"),
+            source: PawnIoDllSource::ProgramFiles,
+        };
+        validate_dll_trust(&pf, true, |_| AuthenticodeStatus::Unsigned)
+            .expect("ProgramFiles DLL should pass trust gate");
     }
 }

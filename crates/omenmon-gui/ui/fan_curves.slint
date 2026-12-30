@@ -23,6 +23,7 @@ export component FanCurvesView inherits VerticalLayout {
     in-out property <int> hover-level: 0;
     in-out property <bool> show-direct-xml-path: false;
     in-out property <string> pending-select-program: "";
+    in-out property <string> pending-delete-program: "";
 
     in-out property <string> new-program-name: "";
     in-out property <string> new-point-temp: "60";
@@ -64,6 +65,7 @@ export component FanCurvesView inherits VerticalLayout {
     }
 
     function request-select-program(name: string) {
+        root.pending-delete-program = "";
         if name == root.selected-program-name {
             root.pending-select-program = "";
             return;
@@ -243,12 +245,55 @@ export component FanCurvesView inherits VerticalLayout {
                     clicked => { root.stop-program(); }
                 }
                 AuroraButton {
-                    text: "Delete";
+                    text: root.pending-delete-program == root.selected-program-name ? "Confirm Delete" : "Delete";
                     danger: true;
                     enabled: root.fan-program-names.length > 1;
                     clicked => {
                         root.pending-select-program = "";
-                        root.delete-program(root.selected-program-name);
+                        if root.pending-delete-program == root.selected-program-name {
+                            root.delete-program(root.selected-program-name);
+                            root.pending-delete-program = "";
+                        } else {
+                            root.pending-delete-program = root.selected-program-name;
+                        }
+                    }
+                }
+            }
+
+            // Inline two-step confirmation bar before deleting a fan profile
+            if root.pending-delete-program != "" : Rectangle {
+                background: #3b1313;
+                border-radius: Theme.r-sm;
+                border-width: 1px;
+                border-color: Theme.danger-btn;
+                HorizontalLayout {
+                    padding: 10px;
+                    spacing: 8px;
+                    alignment: space-between;
+                    Text {
+                        text: "Delete fan program '" + root.pending-delete-program + "' from OmenMon.xml?";
+                        color: Theme.danger-text;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        horizontal-stretch: 0;
+                        ActionChip {
+                            text: "Confirm Delete";
+                            active: true;
+                            active-accent: Theme.danger-btn;
+                            clicked => {
+                                root.delete-program(root.pending-delete-program);
+                                root.pending-delete-program = "";
+                            }
+                        }
+                        ActionChip {
+                            text: "Cancel";
+                            clicked => { root.pending-delete-program = ""; }
+                        }
                     }
                 }
             }

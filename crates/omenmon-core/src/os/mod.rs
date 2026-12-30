@@ -12,7 +12,9 @@ pub use display::{
     restart_system,
 };
 pub use security::{
-    OwnedSecurityAttributes, SDDL_ADMIN_ONLY_PIPE, SDDL_EC_MUTEX, SDDL_FAN_DATA_PIPE,
+    AuthenticodeStatus, OwnedSecurityAttributes, SDDL_ADMIN_ONLY_PIPE, SDDL_EC_MUTEX,
+    SDDL_FAN_DATA_PIPE, SDDL_PROTECTED_ADMIN_SYSTEM, create_private_directory,
+    verify_authenticode_signature,
 };
 pub use sha256::{constant_time_eq_hex, sha256_bytes, sha256_hex};
 pub use single_instance::{
@@ -20,8 +22,8 @@ pub use single_instance::{
 };
 pub use task_scheduler::{
     CommandOutput, SchtasksRunner, TaskDefinitionSpec, Win32SchtasksRunner, Win32TaskScheduler,
-    build_task_xml, parse_task_enabled_from_xml, resolve_task_command, task_args,
-    task_has_logon_trigger, task_name,
+    build_task_xml, check_task_path_safety, is_path_user_writable, parse_task_enabled_from_xml,
+    resolve_task_command, task_args, task_has_logon_trigger, task_name,
 };
 pub use updater::{
     CHECKSUMS_ASSET_NAME, CLI_BINARY_ASSET_NAME, GITHUB_API_LATEST_URL, GITHUB_API_RELEASES_URL,
@@ -29,8 +31,9 @@ pub use updater::{
     MAX_BINARY_ASSET_BYTES, MAX_CHECKSUMS_BYTES, MAX_REDIRECTS, MIN_PE_BINARY_BYTES, NetworkPolicy,
     ParsedHttpsUrl, PreReleaseId, ReleaseAsset, SemVer, StagedUpdateResult, UpdateCheckOutcome,
     UpdateError, UpdateProgress, UpdateReleaseInfo, UpdateStage, UpdateTransport, UpdaterService,
-    WinHttpUpdateTransport, cleanup_old_update_artifacts, current_unix_timestamp, parse_sha256sums,
-    should_auto_check, validate_update_url,
+    WinHttpUpdateTransport, cleanup_old_update_artifacts, current_unix_timestamp,
+    is_cli_binary_path, parse_sha256sums, should_auto_check, validate_update_url,
+    verify_authenticode_downgrade_policy,
 };
 pub use wmi_event::{
     NvMuxState, PermanentSubscriptionSpec, Win32WmiEventWatcher, Win32WmiSubscriptionBackend,

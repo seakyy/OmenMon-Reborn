@@ -16,11 +16,12 @@ use windows::Win32::System::Variant::{
 };
 use windows::Win32::System::Wmi::{
     IWbemClassObject, IWbemLocator, IWbemServices, WBEM_FLAG_FORWARD_ONLY,
-    WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_GENERIC_FLAG_TYPE, WBEM_INFINITE, WbemLocator,
+    WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_GENERIC_FLAG_TYPE, WbemLocator,
 };
 use windows::core::{BSTR, Interface};
 
 const FALLBACK_HPQBINTM_PATH: &str = r#"hpqBIntM.InstanceName="ACPI\\PNP0C14\\0_0""#;
+const WMI_BIOS_ENUM_TIMEOUT_MS: i32 = 5_000;
 
 pub trait BiosTransport: Send + Sync {
     fn send_raw(
@@ -346,7 +347,7 @@ unsafe fn query_hpqbintm_instance_path(services: &IWbemServices) -> Option<Strin
         let mut objs = [None; 1];
         let mut count = 0;
         if enumerator
-            .Next(WBEM_INFINITE, &mut objs, &mut count)
+            .Next(WMI_BIOS_ENUM_TIMEOUT_MS, &mut objs, &mut count)
             .is_ok()
             && count > 0
             && let Some(obj) = &objs[0]
@@ -611,6 +612,10 @@ impl BiosSession {
 
     pub fn has_kbd_color_support(&self) -> BiosResult<bool> {
         if self.is_transcend_14() {
+            tracing::warn!(
+                "{}",
+                BiosError::FirmwareSafetySkip("HasKbdColorSupport", self.board_id.clone())
+            );
             return Ok(false);
         }
         if !self.has_backlight()? {
@@ -622,6 +627,10 @@ impl BiosSession {
 
     pub fn get_color_table(&self) -> BiosResult<ColorTable> {
         if self.is_transcend_14() {
+            tracing::warn!(
+                "{}",
+                BiosError::FirmwareSafetySkip("GetColorTable", self.board_id.clone())
+            );
             return Ok(ColorTable {
                 zone_count: 0,
                 ..Default::default()
@@ -640,6 +649,10 @@ impl BiosSession {
 
     pub fn set_color_table(&self, table: &ColorTable) -> BiosResult<()> {
         if self.is_transcend_14() {
+            tracing::warn!(
+                "{}",
+                BiosError::FirmwareSafetySkip("SetColorTable", self.board_id.clone())
+            );
             return Ok(());
         }
         let bytes = table.to_bytes();
@@ -649,6 +662,10 @@ impl BiosSession {
 
     pub fn get_anim_table(&self) -> BiosResult<AnimTable> {
         if self.is_transcend_14() {
+            tracing::warn!(
+                "{}",
+                BiosError::FirmwareSafetySkip("GetAnimTable", self.board_id.clone())
+            );
             return Ok(AnimTable::default());
         }
         let (rc, data) = self.send(BiosCmd::Keyboard, 0x06, Some(&[0, 0, 0, 0]), 128)?;
@@ -661,6 +678,10 @@ impl BiosSession {
 
     pub fn set_anim_table(&self, table: &AnimTable) -> BiosResult<()> {
         if self.is_transcend_14() {
+            tracing::warn!(
+                "{}",
+                BiosError::FirmwareSafetySkip("SetAnimTable", self.board_id.clone())
+            );
             return Ok(());
         }
         let bytes = table.to_bytes();
@@ -683,7 +704,8 @@ impl BiosSession {
         if rc != 0 || data.len() < 8 {
             return Ok(String::new());
         }
-        Ok(String::from_utf8_lossy(&data[0..8]).to_string())
+        let trimmed = String::from_utf8_lossy(&data[0..8]);
+        Ok(trimmed.trim_end_matches('\0').trim().to_string())
     }
 
     pub fn get_fan_count(&self) -> BiosResult<u8> {
@@ -728,6 +750,9 @@ impl BiosSession {
     pub fn get_max_fan(&self) -> BiosResult<bool> {
         let (rc, data) = self.send(BiosCmd::Default, 0x26, Some(&[0, 0, 0, 0]), 4)?;
         self.check(rc, false)?;
+        if rc != 0 {
+            return Ok(false);
+        }
         Ok(data.first().map(|b| (b & 1) != 0).unwrap_or(false))
     }
 
@@ -751,6 +776,10 @@ impl BiosSession {
 
     pub fn get_fan_table(&self) -> BiosResult<FanTable> {
         if self.is_transcend_14() {
+            tracing::warn!(
+                "{}",
+                BiosError::FirmwareSafetySkip("GetFanTable", self.board_id.clone())
+            );
             return Ok(FanTable::default());
         }
         let (rc, data) = self.send(BiosCmd::Default, 0x2F, Some(&[0, 0, 0, 0]), 128)?;
@@ -763,7 +792,10 @@ impl BiosSession {
 
     pub fn set_fan_table(&self, table: &FanTable) -> BiosResult<()> {
         if self.is_transcend_14() {
-            tracing::warn!("Skipping SetFanTable on 8E41 (Transcend 14) to avoid firmware freeze");
+            tracing::warn!(
+                "{}",
+                BiosError::FirmwareSafetySkip("SetFanTable", self.board_id.clone())
+            );
             return Ok(());
         }
         let bytes = table.to_bytes();
@@ -812,6 +844,10 @@ impl BiosSession {
 
     pub fn get_gpu_power(&self) -> BiosResult<GpuPowerData> {
         if self.is_transcend_14() {
+            tracing::warn!(
+                "{}",
+                BiosError::FirmwareSafetySkip("GetGpuPower", self.board_id.clone())
+            );
             return Ok(GpuPowerData::default());
         }
         let (rc, data) = self.send(BiosCmd::Default, 0x21, Some(&[0, 0, 0, 0]), 4)?;
@@ -832,7 +868,10 @@ impl BiosSession {
         interval: Duration,
     ) -> BiosResult<()> {
         if self.is_transcend_14() {
-            tracing::warn!("Skipping SetGpuPower on 8E41 (Transcend 14) to avoid firmware freeze");
+            tracing::warn!(
+                "{}",
+                BiosError::FirmwareSafetySkip("SetGpuPower", self.board_id.clone())
+            );
             return Ok(());
         }
 
@@ -907,6 +946,10 @@ impl BiosSession {
 
     pub fn get_throttling(&self) -> BiosResult<Throttling> {
         if self.is_transcend_14() {
+            tracing::warn!(
+                "{}",
+                BiosError::FirmwareSafetySkip("GetThrottling", self.board_id.clone())
+            );
             return Ok(Throttling::Unknown);
         }
         let (rc, data) = self.send(BiosCmd::Default, 0x35, Some(&[0, 4, 0, 0]), 128)?;
@@ -949,6 +992,10 @@ impl BiosSession {
     /// undervolt/OC capability, `0x03` observed on unlocked OMEN boards).
     pub fn has_overclock(&self) -> BiosResult<u8> {
         if self.is_transcend_14() {
+            tracing::warn!(
+                "{}",
+                BiosError::FirmwareSafetySkip("HasOverclock", self.board_id.clone())
+            );
             return Ok(0x00);
         }
         let (rc, data) = self.send(BiosCmd::Default, 0x35, Some(&[0, 0, 0, 0]), 128)?;
@@ -961,6 +1008,10 @@ impl BiosSession {
 
     pub fn has_memory_overclock(&self) -> BiosResult<u8> {
         if self.is_transcend_14() {
+            tracing::warn!(
+                "{}",
+                BiosError::FirmwareSafetySkip("HasMemoryOverclock", self.board_id.clone())
+            );
             return Ok(0x00);
         }
         let (rc, data) = self.send(BiosCmd::Default, 0x18, Some(&[0, 0, 0, 0]), 128)?;
@@ -1245,7 +1296,9 @@ unsafe fn get_i32_from_variant(var: &VARIANT) -> i32 {
             VT_I4 => raw.Anonymous.lVal,
             VT_UI4 => raw.Anonymous.ulVal as i32,
             VT_UI1 => raw.Anonymous.bVal as i32,
-            _ => 0,
+            // Treat VT_EMPTY / VT_NULL / unexpected types as client exception (-1),
+            // never masking a missing/corrupt rwReturnCode as BIOS success (0).
+            _ => -1,
         }
     }
 }
@@ -1832,5 +1885,33 @@ mod tests {
         assert!(!is_retryable_wmi_transport_error(&BiosError::WmiNotFound(
             "hpqBIntM".into()
         )));
+    }
+
+    #[test]
+    fn test_get_i32_from_variant_empty_returns_client_exception() {
+        unsafe {
+            let empty = VariantGuard::init();
+            assert_eq!(
+                get_i32_from_variant(empty.as_ref()),
+                -1,
+                "VT_EMPTY must return -1 (ClientException), never 0 (BIOS success)"
+            );
+        }
+    }
+
+    #[test]
+    fn test_get_max_fan_ignores_soft_fail_rc_and_get_born_date_trims_nul() {
+        let (transport_fail, _) = MockTransport::new(|_| Ok((4, vec![1, 0, 0, 0])));
+        let session_fail =
+            BiosSession::with_transport(Box::new(transport_fail), "8BCD", MockClock::new());
+        assert!(
+            !session_fail.get_max_fan().unwrap(),
+            "Non-zero rc on get_max_fan must return Ok(false) even when data[0] == 1"
+        );
+
+        let (transport_born, _) = MockTransport::new(|_| Ok((0, b"20250401\0\0\0\0".to_vec())));
+        let session_born =
+            BiosSession::with_transport(Box::new(transport_born), "8BCD", MockClock::new());
+        assert_eq!(session_born.get_born_date().unwrap(), "20250401");
     }
 }

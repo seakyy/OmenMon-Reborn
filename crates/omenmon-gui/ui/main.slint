@@ -19,7 +19,8 @@ export {
 }
 
 export component MainWindow inherits Window {
-    title: "OmenMon Reborn v2.0.0";
+    in-out property <string> app-version: "";
+    title: root.app-version != "" ? "OmenMon Reborn v" + root.app-version : "OmenMon Reborn";
     icon: @image-url("../../../Resources/Logo128.png");
     preferred-width: 1100px;
     preferred-height: 720px;
@@ -68,6 +69,16 @@ export component MainWindow inherits Window {
     in-out property <bool> bios-available: false;
     in-out property <string> ec-init-error: "";
     in-out property <string> bios-init-error: "";
+    in-out property <string> pawnio-state-code: "unknown";
+    in-out property <string> pawnio-summary: "Checking PawnIO EC driver...";
+    in-out property <string> pawnio-detail: "";
+    in-out property <string> pawnio-dll-path: "";
+    in-out property <string> pawnio-version-str: "";
+    in-out property <string> pawnio-download-url: "https://pawnio.eu/";
+    in-out property <bool> pawnio-can-download: true;
+    in-out property <string> gui-translated-by: "";
+    in-out property <string> msg-thermal-panic-banner: "THERMAL PANIC ACTIVE — Emergency maximum safe cooling engaged.";
+    in-out property <string> msg-driver-setup-btn: "Driver Setup...";
     in-out property <bool> has-max-fan-freeze: false;
     in-out property <bool> thermal-panic-active: false;
     in-out property <bool> in-resume-grace: false;
@@ -137,6 +148,7 @@ export component MainWindow inherits Window {
     in-out property <string> gpu-power: "Maximum";
     in-out property <int> pl1-limit: 65;
     in-out property <int> pl4-limit: 115;
+    in-out property <int> plgpu-limit: 45;
     in-out property <bool> pl-slider-dragging: false;
     in-out property <bool> memory-xmp-enabled: false;
     in-out property <bool> memory-xmp-supported: true;
@@ -242,7 +254,7 @@ export component MainWindow inherits Window {
     in-out property <[HelpTopicItem]> help-topics;
     in-out property <string> help-active-topic: "overview";
     in-out property <string> help-page-header: "OMENMON(1)";
-    in-out property <string> help-page-title: "OmenMon Reborn v2.0.0 Manual";
+    in-out property <string> help-page-title: "OmenMon Reborn Manual";
     in-out property <string> help-page-category: "Overview";
     in-out property <string> help-page-summary: "";
     in-out property <string> help-page-synopsis: "";
@@ -294,7 +306,7 @@ export component MainWindow inherits Window {
 
     callback set-gpu-mode(string);
     callback set-gpu-power(string);
-    callback apply-power-limits(int, int);
+    callback apply-power-limits(int, int, int);
     callback set-memory-xmp(bool);
     callback set-idle(bool);
     callback set-refresh-rate(int);
@@ -347,6 +359,8 @@ export component MainWindow inherits Window {
     callback start-autocal();
     callback cancel-autocal();
     callback run-autodetect();
+    callback recheck-pawnio();
+    callback open-pawnio-download();
     callback generate-diag(bool);
     callback generate-probe(bool);
     callback browse-save-diag();
@@ -422,7 +436,7 @@ export component MainWindow inherits Window {
                         VerticalLayout {
                             alignment: center;
                             Text { text: "OMENMON"; color: Theme.fg-0; font-size: 14px; font-weight: 800; letter-spacing: 1px; }
-                            Text { text: "REBORN v2.0.0"; color: Theme.aurora-1; font-family: Theme.font-mono; font-size: 9px; font-weight: 700; }
+                            Text { text: root.app-version != "" ? "REBORN v" + root.app-version : "REBORN"; color: Theme.aurora-1; font-family: Theme.font-mono; font-size: 9px; font-weight: 700; }
                         }
                     }
 
@@ -539,7 +553,7 @@ export component MainWindow inherits Window {
                             clicked => { root.active-dialog = 3; }
                         }
                         Text {
-                            text: "v2.0.0  ·  About  ·  F1 Help";
+                            text: (root.app-version != "" ? "v" + root.app-version + "  ·  " : "") + "About  ·  F1 Help";
                             color: about-touch.has-hover ? Theme.fg-1 : Theme.fg-3;
                             font-family: Theme.font-mono;
                             font-size: 9px;
@@ -627,7 +641,7 @@ export component MainWindow inherits Window {
                         padding-top: 8px;
                         padding-bottom: 8px;
                         Text {
-                            text: "THERMAL PANIC ACTIVE — Emergency maximum safe cooling engaged.";
+                            text: root.msg-thermal-panic-banner;
                             color: Theme.danger-text;
                             font-size: 12px;
                             font-weight: 700;
@@ -673,6 +687,16 @@ export component MainWindow inherits Window {
                                 color: #93c5fd;
                                 font-size: 11px;
                                 wrap: word-wrap;
+                            }
+                        }
+                        if !root.is-admin || !root.ec-available : VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 0;
+                            ActionChip {
+                                text: root.msg-driver-setup-btn;
+                                active: true;
+                                active-accent: Theme.warn;
+                                clicked => { root.active-dialog = 9; }
                             }
                         }
                     }
@@ -794,6 +818,7 @@ export component MainWindow inherits Window {
                             gpu-power <=> root.gpu-power;
                             pl1-limit <=> root.pl1-limit;
                             pl4-limit <=> root.pl4-limit;
+                            plgpu-limit <=> root.plgpu-limit;
                             pl-slider-dragging <=> root.pl-slider-dragging;
                             memory-xmp-enabled <=> root.memory-xmp-enabled;
                             memory-xmp-supported: root.memory-xmp-supported;
@@ -808,7 +833,7 @@ export component MainWindow inherits Window {
                             is-adaptive-extender-only: root.is-adaptive-extender-only;
                             set-gpu-mode(m) => { root.set-gpu-mode(m); }
                             set-gpu-power(p) => { root.set-gpu-power(p); }
-                            apply-power-limits(p1, p4) => { root.apply-power-limits(p1, p4); }
+                            apply-power-limits(p1, p4, pg) => { root.apply-power-limits(p1, p4, pg); }
                             set-memory-xmp(v) => { root.set-memory-xmp(v); }
                             set-idle(v) => { root.set-idle(v); }
                             set-refresh-rate(hz) => { root.set-refresh-rate(hz); }
@@ -873,6 +898,7 @@ export component MainWindow inherits Window {
                         }
 
                         if root.active-tab == 5 : SettingsView {
+                            app-version: root.app-version;
                             compact-layout: root.width < 960px;
                             advanced-mode <=> root.advanced-mode;
                             battery-glitch-guard <=> root.battery-glitch-guard;
@@ -1013,6 +1039,8 @@ export component MainWindow inherits Window {
         DialogOverlays {
             width: 100%;
             height: 100%;
+            app-version: root.app-version;
+            gui-translated-by: root.gui-translated-by;
             active-dialog <=> root.active-dialog;
             autocal-running: root.autocal-running;
             autocal-phase: root.autocal-phase;
@@ -1031,6 +1059,14 @@ export component MainWindow inherits Window {
             preset-display-name: root.preset-display-name;
             ec-available: root.ec-available;
             bios-available: root.bios-available;
+            is-admin: root.is-admin;
+            pawnio-state-code: root.pawnio-state-code;
+            pawnio-summary: root.pawnio-summary;
+            pawnio-detail: root.pawnio-detail;
+            pawnio-dll-path: root.pawnio-dll-path;
+            pawnio-version-str: root.pawnio-version-str;
+            pawnio-download-url: root.pawnio-download-url;
+            pawnio-can-download: root.pawnio-can-download;
             network-offline-mode: root.network-offline-mode;
             update-checking: root.update-checking;
             update-downloading: root.update-downloading;
@@ -1054,6 +1090,8 @@ export component MainWindow inherits Window {
             confirm-restart-system() => { root.restart-system(); }
             confirm-reset-defaults() => { root.reset-safe-defaults(); }
             run-autodetect() => { root.run-autodetect(); }
+            recheck-pawnio() => { root.recheck-pawnio(); }
+            open-pawnio-download() => { root.open-pawnio-download(); }
             open-help-manual() => {
                 root.active-tab = 6;
                 root.active-tab-changed(6);

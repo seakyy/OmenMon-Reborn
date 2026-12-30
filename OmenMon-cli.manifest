@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a1:assembly manifestVersion="1.0"
+    xmlns:a1="urn:schemas-microsoft-com:asm.v1"
+    xmlns:a3="urn:schemas-microsoft-com:asm.v3"
+    xmlns:c1="urn:schemas-microsoft-com:compatibility.v1"
+    xmlns:ws05="http://schemas.microsoft.com/SMI/2005/WindowsSettings"
+    xmlns:ws16="http://schemas.microsoft.com/SMI/2016/WindowsSettings"
+    xmlns:ws17="http://schemas.microsoft.com/SMI/2017/WindowsSettings"
+    xmlns:ws19="http://schemas.microsoft.com/SMI/2019/WindowsSettings">
+
+    <!--
+
+      //\\   OmenMon CLI: Hardware Monitoring & Control Utility
+     //  \\  Copyright © 2023-2024 Piotr Szczepański; OmenMon-Reborn © 2026 OmenMon Contributors * License: GPL3
+         //  https://github.com/seakyy/OmenMon-Reborn
+
+    -->
+
+    <a1:assemblyIdentity version="2.0.0.0" processorArchitecture="*" name="OmenMon.CLI" type="win32"/>
+
+    <!-- Windows Version Compatibility -->
+    <c1:compatibility>
+        <c1:application>
+            <!-- Windows 10 & 11 -->
+            <c1:supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+        </c1:application>
+    </c1:compatibility>
+
+    <!-- Standard-user CLI invocation: read-only / help / man / config / completions run without UAC -->
+    <a3:trustInfo>
+        <a3:security>
+            <a3:requestedPrivileges>
+                <a3:requestedExecutionLevel level="asInvoker" uiAccess="false" />
+            </a3:requestedPrivileges>
+        </a3:security>
+    </a3:trustInfo>
+
+    <!-- DPI Awareness & Modern Windows Settings -->
+    <a3:application>
+        <a3:windowsSettings>
+            <ws05:dpiAware>true/pm</ws05:dpiAware>
+            <ws16:dpiAwareness>PerMonitorV2</ws16:dpiAwareness>
+            <ws17:gdiScaling>false</ws17:gdiScaling>
+            <ws16:longPathAware>true</ws16:longPathAware>
+            <ws19:activeCodePage>UTF-8</ws19:activeCodePage>
+        </a3:windowsSettings>
+    </a3:application>
+
+</a1:assembly>

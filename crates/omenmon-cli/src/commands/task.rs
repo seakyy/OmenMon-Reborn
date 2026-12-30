@@ -1,12 +1,14 @@
 use crate::args::{TaskArgs, parse_cli_bool};
 use crate::commands::CliContext;
 use crate::error::{CliError, CliResult};
-use crate::format::create_styled_table;
+use crate::format::create_styled_table_with_color;
 use comfy_table::Cell;
 use omenmon_core::hw::traits::TaskKind;
+use omenmon_core::os::check_task_path_safety;
 use omenmon_core::os::task_scheduler::task_name;
 use serde_json::{Value, json};
 use std::io::Write;
+use std::path::PathBuf;
 
 const ALL_TASK_KINDS: [TaskKind; 3] = [TaskKind::Gui, TaskKind::Key, TaskKind::Mux];
 
@@ -97,7 +99,8 @@ fn query_specific_tasks(ctx: &mut CliContext, kinds: &[TaskKind]) -> CliResult<V
 
 fn query_specific_tasks_rows(ctx: &mut CliContext, kinds: &[TaskKind]) -> CliResult<Vec<Value>> {
     let backend = ctx.tasks()?;
-    let mut table = create_styled_table(&["Task", "Scheduled Name", "Exists", "Enabled"]);
+    let mut table =
+        create_styled_table_with_color(&["Task", "Scheduled Name", "Exists", "Enabled"], ctx.color);
     let mut rows = Vec::with_capacity(kinds.len());
 
     for &kind in kinds {
@@ -134,6 +137,20 @@ fn apply_task_updates(ctx: &mut CliContext, updates: &[(TaskKind, bool)]) -> Cli
     Ok(json!({ "updated": results }))
 }
 
+fn resolve_task_target_exe(ctx: &CliContext, kind: TaskKind) -> Option<PathBuf> {
+    let base_exe = ctx
+        .current_exe_override
+        .clone()
+        .or_else(|| std::env::current_exe().ok())?;
+    match kind {
+        TaskKind::Gui => base_exe
+            .parent()
+            .map(|p| p.join("omenmon-gui.exe"))
+            .or(Some(base_exe)),
+        TaskKind::Key | TaskKind::Mux => Some(base_exe),
+    }
+}
+
 fn apply_task_updates_rows(
     ctx: &mut CliContext,
     updates: &[(TaskKind, bool)],
@@ -142,6 +159,17 @@ fn apply_task_updates_rows(
     let mut results = Vec::with_capacity(updates.len());
 
     for &(kind, enabled) in updates {
+        let security_warning = if enabled {
+            resolve_task_target_exe(ctx, kind)
+                .and_then(|exe_path| check_task_path_safety(&exe_path))
+        } else {
+            None
+        };
+
+        if let Some(ref warn_msg) = security_warning {
+            writeln!(ctx.err, "Warning: {}", warn_msg)?;
+        }
+
         backend.set_enabled(kind, enabled)?;
         let sched_name = task_name(kind);
         if !ctx.json {
@@ -157,11 +185,15 @@ fn apply_task_updates_rows(
                 }
             )?;
         }
-        results.push(json!({
+        let mut item = json!({
             "kind": format!("{:?}", kind),
             "name": sched_name,
             "enabled": enabled,
-        }));
+        });
+        if let Some(warn_msg) = security_warning {
+            item["security_warning"] = json!(warn_msg);
+        }
+        results.push(item);
     }
 
     Ok(results)
@@ -261,5 +293,56 @@ mod tests {
         assert_eq!(queried[0]["enabled"], false);
         assert_eq!(queried[1]["kind"], "Gui");
         assert_eq!(queried[1]["enabled"], true);
+    }
+
+    #[test]
+    fn test_task_registration_warns_for_user_writable_path_and_stays_clean_for_program_files() {
+        let err_user = SharedBuffer::new();
+        let mut ctx_user = CliContext::mock(
+            MockTaskBackend::new(),
+            Box::new(SharedBuffer::new()),
+            Box::new(err_user.clone()),
+        )
+        .with_json(true)
+        .with_current_exe_override(Some(PathBuf::from(
+            r"C:\Users\alice\Downloads\OmenMon\omenmon.exe",
+        )));
+
+        let val_user = execute_task_command(
+            &mut ctx_user,
+            &TaskArgs {
+                ops: vec!["add".into(), "Gui".into()],
+            },
+        )
+        .unwrap();
+        assert!(
+            err_user.as_string().contains("Warning:"),
+            "stderr={}",
+            err_user.as_string()
+        );
+        assert!(val_user["updated"][0]["security_warning"].is_string());
+
+        let err_pf = SharedBuffer::new();
+        let mut ctx_pf = CliContext::mock(
+            MockTaskBackend::new(),
+            Box::new(SharedBuffer::new()),
+            Box::new(err_pf.clone()),
+        )
+        .with_json(true)
+        .with_current_exe_override(Some(PathBuf::from(r"C:\Program Files\OmenMon\omenmon.exe")));
+
+        let val_pf = execute_task_command(
+            &mut ctx_pf,
+            &TaskArgs {
+                ops: vec!["add".into(), "Key".into()],
+            },
+        )
+        .unwrap();
+        assert!(
+            err_pf.as_string().is_empty(),
+            "unexpected warning for Program Files: {}",
+            err_pf.as_string()
+        );
+        assert!(val_pf["updated"][0].get("security_warning").is_none());
     }
 }

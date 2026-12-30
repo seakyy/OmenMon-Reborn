@@ -24,6 +24,8 @@ use windows::core::PCWSTR;
 pub const DEFAULT_GUI_IPC_PIPE: &str = r"\\.\pipe\OmenMon_GUI_IPC";
 const PIPE_WAIT_TIMEOUT_MS: u32 = 300;
 const PIPE_BUSY_MAX_RETRIES: usize = 5;
+const PIPE_NOT_FOUND_MAX_RETRIES: usize = 5;
+const PIPE_NOT_FOUND_RETRY_DELAY: Duration = Duration::from_millis(30);
 const IPC_IO_TIMEOUT: Duration = Duration::from_secs(2);
 const IPC_MAX_REPLY_BYTES: usize = 512;
 const POST_LAUNCH_IPC_WAIT_TOTAL: Duration = Duration::from_secs(3);
@@ -256,21 +258,35 @@ fn read_reply_overlapped(
 /// impersonation by a squatted pipe), bounded overlapped read/write timeouts, and
 /// a strict maximum reply length.
 pub fn send_ipc_command(pipe_name: &str, cmd: &str) -> CliResult<IpcSendStatus> {
-    send_ipc_command_with_limits(pipe_name, cmd, IPC_IO_TIMEOUT, IPC_MAX_REPLY_BYTES)
+    send_ipc_command_with_options(pipe_name, cmd, IPC_IO_TIMEOUT, IPC_MAX_REPLY_BYTES, true)
 }
 
+#[cfg(test)]
 fn send_ipc_command_with_limits(
     pipe_name: &str,
     cmd: &str,
     io_timeout: Duration,
     max_reply_bytes: usize,
 ) -> CliResult<IpcSendStatus> {
+    send_ipc_command_with_options(pipe_name, cmd, io_timeout, max_reply_bytes, true)
+}
+
+fn send_ipc_command_with_options(
+    pipe_name: &str,
+    cmd: &str,
+    io_timeout: Duration,
+    max_reply_bytes: usize,
+    retry_not_found: bool,
+) -> CliResult<IpcSendStatus> {
     let pipe_wide: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
     let open_flags = FILE_FLAGS_AND_ATTRIBUTES(
         FILE_FLAG_OVERLAPPED.0 | SECURITY_SQOS_PRESENT.0 | SECURITY_ANONYMOUS.0,
     );
 
-    for attempt in 0..=PIPE_BUSY_MAX_RETRIES {
+    let mut busy_retries = 0usize;
+    let mut not_found_retries = 0usize;
+
+    loop {
         let open_res = unsafe {
             CreateFileW(
                 PCWSTR(pipe_wide.as_ptr()),
@@ -305,12 +321,13 @@ fn send_ipc_command_with_limits(
             }
             Ok(_) => return Ok(IpcSendStatus::NotRunning),
             Err(e) if WIN32_ERROR::from_error(&e) == Some(ERROR_PIPE_BUSY) => {
-                if attempt == PIPE_BUSY_MAX_RETRIES {
+                if busy_retries >= PIPE_BUSY_MAX_RETRIES {
                     return Err(CliError::Task(format!(
                         "GUI IPC pipe '{}' remained busy after {} retries",
                         pipe_name, PIPE_BUSY_MAX_RETRIES
                     )));
                 }
+                busy_retries += 1;
                 let waited =
                     unsafe { WaitNamedPipeW(PCWSTR(pipe_wide.as_ptr()), PIPE_WAIT_TIMEOUT_MS) };
                 if !waited.as_bool() {
@@ -318,6 +335,13 @@ fn send_ipc_command_with_limits(
                 }
             }
             Err(e) if WIN32_ERROR::from_error(&e) == Some(ERROR_FILE_NOT_FOUND) => {
+                // Retry brief ERROR_FILE_NOT_FOUND windows (~150 ms) that can occur between
+                // sequential multi-verb IPC calls while the GUI server re-arms the pipe instance.
+                if retry_not_found && not_found_retries < PIPE_NOT_FOUND_MAX_RETRIES {
+                    not_found_retries += 1;
+                    std::thread::sleep(PIPE_NOT_FOUND_RETRY_DELAY);
+                    continue;
+                }
                 return Ok(IpcSendStatus::NotRunning);
             }
             Err(e) => {
@@ -328,13 +352,11 @@ fn send_ipc_command_with_limits(
             }
         }
     }
-
-    Ok(IpcSendStatus::NotRunning)
 }
 
 fn is_post_launch_ipc_verb(cmd: &str) -> bool {
     let lower = cmd.trim().to_ascii_lowercase();
-    lower.starts_with("fanmode=") || lower.starts_with("fanmax=")
+    lower == "key" || lower.starts_with("fanmode=") || lower.starts_with("fanmax=")
 }
 
 fn resolve_ipc_verbs(args: &GuiArgs) -> CliResult<Vec<String>> {
@@ -351,6 +373,9 @@ fn resolve_ipc_verbs(args: &GuiArgs) -> CliResult<Vec<String>> {
     if let Some(max) = args.fanmax {
         cmds.push(format!("fanmax={}", if max { 1 } else { 0 }));
     }
+    if args.key {
+        cmds.push("key".to_string());
+    }
     if args.quit {
         cmds.push("quit".to_string());
     } else if args.hide {
@@ -365,18 +390,19 @@ fn resolve_ipc_verbs(args: &GuiArgs) -> CliResult<Vec<String>> {
     if let Some(ref raw) = args.cmd {
         let trimmed = raw.trim();
         let lower = trimmed.to_ascii_lowercase();
+        let normalized = if lower == "omenkey" { "key" } else { trimmed };
         if matches!(
             lower.as_str(),
-            "show" | "hide" | "minimize" | "toggle" | "quit"
+            "show" | "hide" | "minimize" | "toggle" | "quit" | "key" | "omenkey"
         ) || lower.starts_with("fanmode=")
             || lower.starts_with("fanmax=")
         {
-            if !cmds.iter().any(|c| c.eq_ignore_ascii_case(trimmed)) {
-                cmds.push(trimmed.to_string());
+            if !cmds.iter().any(|c| c.eq_ignore_ascii_case(normalized)) {
+                cmds.push(normalized.to_string());
             }
         } else {
             return Err(CliError::Usage(format!(
-                "Unknown GUI IPC command '{}'. Valid commands: show, hide, minimize, toggle, quit, fanmode=<mode>, fanmax=<0|1>",
+                "Unknown GUI IPC command '{}'. Valid commands: show, hide, minimize, toggle, quit, key, fanmode=<mode>, fanmax=<0|1>",
                 trimmed
             )));
         }
@@ -469,7 +495,16 @@ fn wait_and_apply_post_launch_ipc(
     loop {
         while applied_idx < pending_cmds.len() {
             let cmd = &pending_cmds[applied_idx];
-            match send_ipc_command(&ctx.gui_pipe_name, cmd)? {
+            // Only retry transient ERROR_FILE_NOT_FOUND once we know the server is alive
+            // (applied_idx > 0); while waiting for initial startup, the outer poll loop handles retries.
+            let retry_nf = applied_idx > 0;
+            match send_ipc_command_with_options(
+                &ctx.gui_pipe_name,
+                cmd,
+                IPC_IO_TIMEOUT,
+                IPC_MAX_REPLY_BYTES,
+                retry_nf,
+            )? {
                 IpcSendStatus::AckOk => {
                     applied_idx += 1;
                 }
@@ -992,5 +1027,104 @@ mod tests {
         assert_eq!(val2["ipc_applied"], false);
         assert!(err_buf.as_string().contains("Warning:"));
         assert!(err_buf.as_string().contains("fanmode=quiet"));
+    }
+
+    #[test]
+    fn test_gui_ipc_key_verb_and_flag_and_transient_not_found_retry() {
+        // 1. Verb resolution accepts both `key`, `omenkey`, and `--key`
+        assert_eq!(
+            resolve_ipc_verbs(&GuiArgs {
+                cmd: Some("key".into()),
+                ..Default::default()
+            })
+            .unwrap(),
+            vec!["key"]
+        );
+        assert_eq!(
+            resolve_ipc_verbs(&GuiArgs {
+                cmd: Some("OmenKey".into()),
+                ..Default::default()
+            })
+            .unwrap(),
+            vec!["key"]
+        );
+        assert_eq!(
+            resolve_ipc_verbs(&GuiArgs {
+                key: true,
+                ..Default::default()
+            })
+            .unwrap(),
+            vec!["key"]
+        );
+
+        // 2. Transient ERROR_FILE_NOT_FOUND (~60 ms window before server re-creates pipe) succeeds!
+        let id = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pipe_name = format!(
+            r"\\.\pipe\OmenMon_CLI_RetryNF_{}_{}",
+            std::process::id(),
+            id
+        );
+        let srv_pipe = pipe_name.clone();
+        let received = Arc::new(Mutex::new(Vec::<String>::new()));
+        let rx_clone = Arc::clone(&received);
+
+        let server = std::thread::spawn(move || {
+            // Simulate brief pipe re-arm window where client sees ERROR_FILE_NOT_FOUND first
+            std::thread::sleep(Duration::from_millis(60));
+            let wide: Vec<u16> = srv_pipe.encode_utf16().chain(std::iter::once(0)).collect();
+            let handle = unsafe {
+                CreateNamedPipeW(
+                    PCWSTR(wide.as_ptr()),
+                    FILE_FLAGS_AND_ATTRIBUTES(0x0000_0003),
+                    PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+                    1,
+                    512,
+                    512,
+                    0,
+                    None,
+                )
+            };
+            assert_ne!(handle, INVALID_HANDLE_VALUE);
+            let _ = unsafe { ConnectNamedPipe(handle, None) };
+            let mut buf = [0u8; 128];
+            let mut read = 0u32;
+            if unsafe { ReadFile(handle, Some(&mut buf), Some(&mut read), None).is_ok() }
+                && read > 0
+            {
+                rx_clone.lock().unwrap().push(
+                    String::from_utf8_lossy(&buf[..read as usize])
+                        .trim()
+                        .to_string(),
+                );
+                let mut written = 0u32;
+                let _ = unsafe { WriteFile(handle, Some(b"OK\n"), Some(&mut written), None) };
+                let _ = unsafe { FlushFileBuffers(handle) };
+            }
+            let _ = unsafe { DisconnectNamedPipe(handle) };
+            let _ = unsafe { CloseHandle(handle) };
+        });
+
+        let mut ctx = CliContext::mock(
+            MockTaskBackend::new(),
+            Box::new(SharedBuffer::new()),
+            Box::new(SharedBuffer::new()),
+        )
+        .with_gui_pipe_name(&pipe_name)
+        .with_json(true);
+
+        let val = execute_gui_command(
+            &mut ctx,
+            &GuiArgs {
+                key: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        server.join().unwrap();
+
+        assert_eq!(val["action"], "ipc");
+        assert_eq!(val["command"], "key");
+        assert_eq!(val["ack"], "OK");
+        assert_eq!(*received.lock().unwrap(), vec!["key"]);
     }
 }

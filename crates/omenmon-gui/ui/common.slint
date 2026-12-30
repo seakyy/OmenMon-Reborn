@@ -77,6 +77,8 @@ export component NavItem inherits Rectangle {
 
     height: 36px;
     vertical-stretch: 0;
+    accessible-role: tab;
+    accessible-label: root.title;
     background: touch.has-hover ? (root.active ? Theme.aurora-1.transparentize(84%) : #ffffff.transparentize(94%))
                                 : (root.active ? Theme.aurora-1.transparentize(90%) : Colors.transparent);
     border-radius: Theme.r-sm;
@@ -392,6 +394,7 @@ export component AuroraSlider inherits Rectangle {
     in property <float> step: 1;
     in-out property <float> value: 0;
     in property <bool> enabled: true;
+    in property <string> accessible-name: "Slider";
     in property <brush> fill-brush: Theme.aurora-1;
     in property <color> thumb-color: Theme.fg-0;
     out property <bool> dragging: root.is-dragging;
@@ -399,6 +402,14 @@ export component AuroraSlider inherits Rectangle {
     callback changed(float);
     callback committed(float);
     callback dragging-changed(bool);
+
+    accessible-role: slider;
+    accessible-label: root.accessible-name;
+    accessible-value: Math.round(root.clamped-val) + "";
+    accessible-value-minimum: root.minimum;
+    accessible-value-maximum: root.maximum;
+    accessible-value-step: root.key-step;
+    accessible-enabled: root.enabled;
 
     property <bool> is-dragging: false;
     property <float> span: Math.max(0.0001, root.maximum - root.minimum);
@@ -581,6 +592,10 @@ export component ModeButton inherits Rectangle {
 
     property <bool> show-active: root.active && root.enabled;
 
+    accessible-role: button;
+    accessible-label: root.subtext != "" ? root.text + " — " + root.subtext : root.text;
+    accessible-enabled: root.enabled;
+
     min-height: 46px;
     preferred-height: 46px;
     vertical-stretch: 0;
@@ -650,6 +665,10 @@ export component ActionChip inherits Rectangle {
 
     property <bool> show-active: root.active && root.enabled;
 
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+
     height: 28px;
     vertical-stretch: 0;
     opacity: root.enabled ? 1.0 : 0.48;
@@ -703,6 +722,9 @@ export component AuroraButton inherits Rectangle {
 
     height: 32px;
     vertical-stretch: 0;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
     opacity: root.enabled ? 1.0 : 0.48;
     background: !root.enabled
         ? Theme.bg-1
@@ -770,6 +792,10 @@ export component AuroraSwitch {
 
     fs := FocusScope {
         enabled: root.enabled;
+        accessible-role: switch;
+        accessible-label: root.text;
+        accessible-checked: root.checked;
+        accessible-enabled: root.enabled;
 
         key-pressed(ev) => {
             if root.enabled && (ev.text == " " || ev.text == Key.Return) {
@@ -861,6 +887,10 @@ export component AuroraCheckBox {
 
     fs := FocusScope {
         enabled: root.enabled;
+        accessible-role: checkbox;
+        accessible-label: root.text;
+        accessible-checked: root.checked;
+        accessible-enabled: root.enabled;
 
         key-pressed(ev) => {
             if root.enabled && (ev.text == " " || ev.text == Key.Return) {
@@ -977,6 +1007,9 @@ export component AuroraInput inherits Rectangle {
         text <=> root.text;
         enabled: root.enabled;
         input-type: root.input-type;
+        accessible-role: text-input;
+        accessible-placeholder-text: root.placeholder-text;
+        accessible-enabled: root.enabled;
         color: Theme.fg-0;
         font-size: 12px;
         selection-background-color: Theme.aurora-2;

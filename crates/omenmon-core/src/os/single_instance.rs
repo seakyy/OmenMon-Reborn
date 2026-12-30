@@ -1,4 +1,5 @@
 use crate::error::{OmenError, Result};
+use crate::os::security::OwnedSecurityAttributes;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{
@@ -51,10 +52,23 @@ impl SingleInstanceLock {
             ));
         }
 
+        let sec_attrs = match OwnedSecurityAttributes::owner_and_system_only() {
+            Ok(sa) => Some(sa),
+            Err(err) => {
+                tracing::warn!(
+                    "Failed to build owner+SYSTEM DACL for single-instance mutex '{}': {}; falling back to default DACL",
+                    trimmed,
+                    err
+                );
+                None
+            }
+        };
+        let sa_ptr = sec_attrs.as_ref().map(OwnedSecurityAttributes::as_ptr);
+
         let wide: Vec<u16> = trimmed.encode_utf16().chain(std::iter::once(0)).collect();
         unsafe {
             SetLastError(ERROR_SUCCESS);
-            match CreateMutexW(None, true, PCWSTR(wide.as_ptr())) {
+            match CreateMutexW(sa_ptr, true, PCWSTR(wide.as_ptr())) {
                 Ok(handle) => {
                     if handle.is_invalid() {
                         return Err(OmenError::Platform(

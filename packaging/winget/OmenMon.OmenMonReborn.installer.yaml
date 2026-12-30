@@ -1,0 +1,43 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+
+PackageIdentifier: OmenMon.OmenMonReborn
+PackageVersion: 2.0.0
+Platform:
+  - Windows.Desktop
+MinimumOSVersion: 10.0.17763.0
+InstallModes:
+  - interactive
+  - silent
+  - silentWithProgress
+UpgradeBehavior: install
+Commands:
+  - omenmon
+  - omenmon-gui
+ReleaseDate: 2026-12-30
+Installers:
+  - Architecture: x64
+    InstallerType: wix
+    Scope: machine
+    ElevationRequirement: elevationRequired
+    InstallerUrl: https://github.com/seakyy/OmenMon-Reborn/releases/download/v2.0.0/OmenMon-v2.0.0-x64.msi
+    # Stamped by packaging/winget/update-manifests.ps1 from release SHA256SUMS.txt
+    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+    AppsAndFeaturesEntries:
+      - DisplayName: OmenMon Reborn
+        Publisher: OmenMon Contributors
+        DisplayVersion: 2.0.0.0
+        UpgradeCode: "{8D4E9F2A-7B1C-4E6A-9F3D-2C5A1B8E4D70}"
+        InstallerType: wix
+  - Architecture: x64
+    InstallerType: zip
+    NestedInstallerType: portable
+    NestedInstallerFiles:
+      - RelativeFilePath: omenmon.exe
+        PortableCommandAlias: omenmon
+      - RelativeFilePath: omenmon-gui.exe
+        PortableCommandAlias: omenmon-gui
+    InstallerUrl: https://github.com/seakyy/OmenMon-Reborn/releases/download/v2.0.0/OmenMon-v2.0.0-Release.zip
+    # Stamped by packaging/winget/update-manifests.ps1 from release SHA256SUMS.txt
+    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+ManifestType: installer
+ManifestVersion: 1.6.0

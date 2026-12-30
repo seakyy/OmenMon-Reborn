@@ -82,11 +82,11 @@ impl FanMode {
             "custom" => Some(Self::Custom),
             other => {
                 if let Some(hex) = other.strip_prefix("0x") {
-                    u8::from_str_radix(hex, 16).ok().map(Self::from_u8)
+                    u8::from_str_radix(hex, 16).ok().and_then(Self::try_from_u8)
                 } else if let Some(bin) = other.strip_prefix("0b") {
-                    u8::from_str_radix(bin, 2).ok().map(Self::from_u8)
+                    u8::from_str_radix(bin, 2).ok().and_then(Self::try_from_u8)
                 } else if let Ok(v) = other.parse::<u8>() {
-                    Some(Self::from_u8(v))
+                    Self::try_from_u8(v)
                 } else {
                     None
                 }
@@ -94,24 +94,29 @@ impl FanMode {
         }
     }
 
-    pub fn from_u8(val: u8) -> Self {
+    /// Strict byte-to-`FanMode` conversion returning `None` for unrecognized raw mode bytes.
+    pub fn try_from_u8(val: u8) -> Option<Self> {
         match val {
-            0 => Self::LegacyDefault,
-            1 => Self::Boot,
-            2 => Self::LegacyCool,
-            3 => Self::Quiet,
-            4 => Self::LegacyExtreme,
-            16 => Self::L0,
-            17 => Self::L5,
-            32 => Self::L1,
-            33 => Self::L6,
-            48 => Self::Default,
-            49 => Self::Performance,
-            64 => Self::L3,
-            80 => Self::Cool,
-            99 => Self::Custom,
-            _other => Self::Default,
+            0 => Some(Self::LegacyDefault),
+            1 => Some(Self::Boot),
+            2 => Some(Self::LegacyCool),
+            3 => Some(Self::Quiet),
+            4 => Some(Self::LegacyExtreme),
+            16 => Some(Self::L0),
+            17 => Some(Self::L5),
+            32 => Some(Self::L1),
+            33 => Some(Self::L6),
+            48 => Some(Self::Default),
+            49 => Some(Self::Performance),
+            64 => Some(Self::L3),
+            80 => Some(Self::Cool),
+            99 => Some(Self::Custom),
+            _ => None,
         }
+    }
+
+    pub fn from_u8(val: u8) -> Self {
+        Self::try_from_u8(val).unwrap_or(Self::Default)
     }
 }
 
@@ -633,6 +638,13 @@ mod tests {
         assert_eq!(FanMode::parse_str("0x31"), Some(FanMode::Performance));
         assert_eq!(FanMode::parse_str("48"), Some(FanMode::Default));
         assert_eq!(FanMode::parse_str("invalid_mode"), None);
+        // Unknown numeric bytes must be rejected instead of silently falling back to LegacyDefault
+        assert_eq!(FanMode::parse_str("255"), None);
+        assert_eq!(FanMode::parse_str("0xFF"), None);
+        assert_eq!(FanMode::parse_str("0b11111111"), None);
+        assert_eq!(FanMode::parse_str("42"), None);
+        assert_eq!(FanMode::try_from_u8(0x31), Some(FanMode::Performance));
+        assert_eq!(FanMode::try_from_u8(0xFF), None);
 
         // Constant aliases
         assert_eq!(FanMode::Boot, FanMode::LegacyPerformance);

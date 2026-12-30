@@ -1,7 +1,10 @@
 pub mod batcare;
 pub mod bios;
 pub mod cal;
+pub mod completions;
+pub mod config;
 pub mod diag;
+pub mod display;
 pub mod ec;
 pub mod ecmon;
 pub mod fan;
@@ -11,11 +14,12 @@ pub mod probe;
 pub mod prog;
 pub mod run;
 pub mod task;
+pub mod update;
 
 use crate::commands::run::MuxOps;
 use crate::ctrlc::CtrlCGuard;
 use crate::error::{CliError, CliResult};
-use omenmon_core::config::AppConfig;
+use omenmon_core::config::{AppConfig, ConfigPathSource};
 use omenmon_core::hw::autocal::AutoCalStore;
 use omenmon_core::hw::battery_care::{BatteryCareClient, WmiBatteryCareClient};
 use omenmon_core::hw::bios::BiosSession;
@@ -25,7 +29,9 @@ use omenmon_core::hw::traits::{
     BiosClient, Clock, EcIo, SystemClock, TaskSchedulerBackend, WmiSysInfo,
 };
 use omenmon_core::hw::wmi_info::WmiInfo;
+use omenmon_core::os::display::{DisplayController, Win32DisplayController};
 use omenmon_core::os::task_scheduler::Win32TaskScheduler;
+use omenmon_core::os::updater::{UpdateTransport, WinHttpUpdateTransport};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -66,16 +72,22 @@ pub struct CliContext {
     tasks: Option<Arc<dyn TaskSchedulerBackend>>,
     tasks_live: bool,
     battery_care: LazySlot<Arc<dyn BatteryCareClient>>,
+    display: Option<Arc<dyn DisplayController>>,
+    update_transport: Option<Arc<dyn UpdateTransport>>,
     pub mux_ops: Option<Arc<dyn MuxOps>>,
     pub cancel_flag: Option<Arc<AtomicBool>>,
     pub clock: Arc<dyn Clock>,
     pub config: AppConfig,
     pub config_path: Option<PathBuf>,
+    pub config_path_source: Option<ConfigPathSource>,
     pub autocal_path: Option<PathBuf>,
     pub gui_pipe_name: String,
     pub json: bool,
     pub verbose: bool,
+    pub color: bool,
     pub live_host_diag: bool,
+    pub current_exe_override: Option<PathBuf>,
+    pub update_min_pe_bytes: Option<usize>,
     pub stdin: Option<Box<dyn BufRead>>,
     pub bios_password_env: Option<Option<String>>,
     #[cfg(test)]
@@ -87,8 +99,31 @@ pub struct CliContext {
 impl CliContext {
     /// Creates a production context backed by live Windows HAL implementations
     /// (resolved lazily on demand).
-    pub fn live(json: bool, verbose: bool) -> Self {
-        Self {
+    pub fn live(
+        json: bool,
+        verbose: bool,
+        no_color: bool,
+        config_override: Option<PathBuf>,
+    ) -> CliResult<Self> {
+        let (config, config_path, config_path_source) = if let Some(explicit) = config_override {
+            let cfg = if explicit.exists() {
+                AppConfig::load_from_path(&explicit)?
+            } else {
+                AppConfig::default()
+            };
+            (cfg, Some(explicit), None)
+        } else {
+            let resolved = omenmon_core::resolve_default_config_path();
+            let path = resolved.as_ref().map(|r| r.path.clone());
+            let source = resolved.as_ref().map(|r| r.source);
+            let cfg = AppConfig::load_from_paths(
+                path.as_deref(),
+                AppConfig::legacy_toml_path().as_deref(),
+            );
+            (cfg, path, source)
+        };
+
+        Ok(Self {
             bios: LazySlot::Resolved(None),
             bios_live: true,
             bios_init_error: None,
@@ -107,23 +142,29 @@ impl CliContext {
                     .ok()
                     .map(|b| Arc::new(b) as Arc<dyn BatteryCareClient>)
             }),
+            display: None,
+            update_transport: None,
             mux_ops: None,
             cancel_flag: None,
             clock: Arc::new(SystemClock),
-            config: AppConfig::load_or_default(),
-            config_path: AppConfig::default_xml_path(),
+            config,
+            config_path,
+            config_path_source,
             autocal_path: AutoCalStore::default_sidecar_path(),
             gui_pipe_name: crate::commands::gui::DEFAULT_GUI_IPC_PIPE.to_string(),
             json,
             verbose,
+            color: crate::format::should_use_color(no_color),
             live_host_diag: true,
+            current_exe_override: None,
+            update_min_pe_bytes: None,
             stdin: None,
             bios_password_env: None,
             #[cfg(test)]
             gui_launcher: None,
             out: Box::new(std::io::stdout()),
             err: Box::new(std::io::stderr()),
-        }
+        })
     }
 
     /// Creates a completely isolated mock context (no live hardware or host probes).
@@ -144,16 +185,22 @@ impl CliContext {
             tasks: Some(tasks),
             tasks_live: false,
             battery_care: LazySlot::Resolved(None),
+            display: None,
+            update_transport: None,
             mux_ops: None,
-            cancel_flag: None,
+            cancel_flag: Some(Arc::new(AtomicBool::new(false))),
             clock: Arc::new(SystemClock),
             config: AppConfig::default(),
             config_path: None,
+            config_path_source: None,
             autocal_path: None,
             gui_pipe_name: crate::commands::gui::DEFAULT_GUI_IPC_PIPE.to_string(),
             json: false,
             verbose: false,
+            color: false,
             live_host_diag: false,
+            current_exe_override: None,
+            update_min_pe_bytes: None,
             stdin: None,
             bios_password_env: Some(None),
             gui_launcher: None,
@@ -232,6 +279,42 @@ impl CliContext {
     #[cfg(test)]
     pub fn with_config_path(mut self, path: Option<PathBuf>) -> Self {
         self.config_path = path;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_config_path_source(mut self, source: Option<ConfigPathSource>) -> Self {
+        self.config_path_source = source;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_color(mut self, color: bool) -> Self {
+        self.color = color;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_display(mut self, display: Arc<dyn DisplayController>) -> Self {
+        self.display = Some(display);
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_update_transport(mut self, transport: Arc<dyn UpdateTransport>) -> Self {
+        self.update_transport = Some(transport);
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_current_exe_override(mut self, path: Option<PathBuf>) -> Self {
+        self.current_exe_override = path;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_update_min_pe_bytes(mut self, min_bytes: Option<usize>) -> Self {
+        self.update_min_pe_bytes = min_bytes;
         self
     }
 
@@ -361,6 +444,24 @@ impl CliContext {
 
     pub fn battery_care(&mut self) -> Option<Arc<dyn BatteryCareClient>> {
         self.battery_care.get()
+    }
+
+    pub fn display(&mut self) -> Arc<dyn DisplayController> {
+        if let Some(ref d) = self.display {
+            return Arc::clone(d);
+        }
+        let arc: Arc<dyn DisplayController> = Arc::new(Win32DisplayController::new());
+        self.display = Some(Arc::clone(&arc));
+        arc
+    }
+
+    pub fn update_transport(&mut self) -> Arc<dyn UpdateTransport> {
+        if let Some(ref t) = self.update_transport {
+            return Arc::clone(t);
+        }
+        let arc: Arc<dyn UpdateTransport> = Arc::new(WinHttpUpdateTransport::new());
+        self.update_transport = Some(Arc::clone(&arc));
+        arc
     }
 
     pub fn tasks(&mut self) -> CliResult<Arc<dyn TaskSchedulerBackend>> {
@@ -905,6 +1006,50 @@ pub mod mocks {
         ) -> CoreResult<()> {
             *self.limit.lock().unwrap() = BatteryCareLimit::parse_str(value);
             *self.last_password.lock().unwrap() = bios_password.map(ToOwned::to_owned);
+            Ok(())
+        }
+    }
+
+    pub struct MockDisplayController {
+        pub available: Vec<u32>,
+        pub current: Mutex<u32>,
+        pub off_calls: Mutex<Vec<bool>>,
+        pub reload_color_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl MockDisplayController {
+        pub fn new(available: Vec<u32>, current: u32) -> Self {
+            Self {
+                available,
+                current: Mutex::new(current),
+                off_calls: Mutex::new(Vec::new()),
+                reload_color_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl DisplayController for MockDisplayController {
+        fn available_refresh_rates(&self) -> CoreResult<Vec<u32>> {
+            Ok(self.available.clone())
+        }
+
+        fn current_refresh_rate(&self) -> CoreResult<u32> {
+            Ok(*self.current.lock().unwrap())
+        }
+
+        fn set_refresh_rate(&self, hz: u32) -> CoreResult<()> {
+            *self.current.lock().unwrap() = hz;
+            Ok(())
+        }
+
+        fn set_display_off(&self, keep_awake: bool) -> CoreResult<()> {
+            self.off_calls.lock().unwrap().push(keep_awake);
+            Ok(())
+        }
+
+        fn reload_color_settings(&self) -> CoreResult<()> {
+            self.reload_color_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }
     }

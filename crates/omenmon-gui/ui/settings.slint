@@ -48,6 +48,7 @@ component ClickableUpdatePill inherits Rectangle {
 }
 
 export component SettingsView inherits VerticalLayout {
+    in property <string> app-version: "";
     in property <bool> compact-layout: false;
 
     // Advanced developer mode toggle (gates EC Inspector in sidebar & developer card controls)
@@ -349,7 +350,7 @@ export component SettingsView inherits VerticalLayout {
                             padding-left: 10px;
                             padding-right: 10px;
                             Text {
-                                text: root.update-checking ? "CHECKING..." : "ONLINE · v2.0.0";
+                                text: root.update-checking ? "CHECKING..." : (root.app-version != "" ? "ONLINE · v" + root.app-version : "ONLINE");
                                 color: root.update-checking ? Theme.aurora-2 : Theme.fg-2;
                                 font-family: Theme.font-mono;
                                 font-size: 10px;
@@ -475,7 +476,7 @@ export component SettingsView inherits VerticalLayout {
             // Pre-Release Switch
             AuroraSwitch {
                 text: "Include Pre-Releases (RC / Beta)";
-                subtitle: "Also detect release candidates (e.g. v2.0.0-rc1) before final stable releases.";
+                subtitle: "Also detect release candidates (e.g. beta / RC builds) before final stable releases.";
                 enabled: !root.network-offline-mode;
                 checked <=> root.auto-update-include-prerelease;
                 toggled => { root.save-toggle-settings(); }

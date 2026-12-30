@@ -12,6 +12,9 @@ export component DialogOverlays inherits Rectangle {
     // 6 = Unknown Model Auto-Detect Offer
     // 7 = Reset Settings to Safe Defaults Confirmation
     // 8 = Update Available & SHA-256 Installer
+    // 9 = PawnIO Driver Setup & Onboarding
+    in property <string> app-version: "";
+    in property <string> gui-translated-by: "";
     in-out property <int> active-dialog: 0;
 
     // AutoCal state
@@ -36,6 +39,16 @@ export component DialogOverlays inherits Rectangle {
     in property <string> preset-display-name: "Default";
     in property <bool> ec-available: false;
     in property <bool> bios-available: false;
+    in property <bool> is-admin: false;
+
+    // PawnIO Driver Onboarding
+    in property <string> pawnio-state-code: "unknown";
+    in property <string> pawnio-summary: "Checking PawnIO EC driver...";
+    in property <string> pawnio-detail: "";
+    in property <string> pawnio-dll-path: "";
+    in property <string> pawnio-version-str: "";
+    in property <string> pawnio-download-url: "https://pawnio.eu/";
+    in property <bool> pawnio-can-download: true;
 
     // Updates & SHA-256 Installer
     in property <bool> network-offline-mode: false;
@@ -62,6 +75,8 @@ export component DialogOverlays inherits Rectangle {
     callback confirm-restart-system();
     callback confirm-reset-defaults();
     callback run-autodetect();
+    callback recheck-pawnio();
+    callback open-pawnio-download();
     callback open-help-manual();
     callback check-for-updates();
     callback download-and-install-update();
@@ -369,17 +384,34 @@ export component DialogOverlays inherits Rectangle {
                 }
 
                 Text {
-                    text: "Version 2.0.0 — Rust + Slint + PawnIO Hardware Monitor & Control";
+                    text: "Version " + (root.app-version != "" ? root.app-version : "dev") + " — Rust + Slint + PawnIO Hardware Monitor & Control";
                     color: Theme.aurora-1;
                     font-size: 12px;
                     font-weight: 700;
                     wrap: word-wrap;
                 }
                 Text {
-                    text: "License: GPL-3.0-or-later\nOriginal OmenMon: Copyright (c) 2023-2024 Piotr Szczepanski\nOmenMon-Reborn: Copyright (c) 2026 OmenMon Contributors\nRepository: https://github.com/seakyy/OmenMon-Reborn";
+                    text: "License: GPL-3.0-only (GNU General Public License v3.0)\nOriginal OmenMon: Copyright (c) 2023-2024 Piotr Szczepański\nOmenMon-Reborn: Copyright (c) 2026 OmenMon Contributors\nRepository: https://github.com/seakyy/OmenMon-Reborn"
+                        + (root.gui-translated-by != "" ? "\nLocalization: " + root.gui-translated-by : "");
                     color: Theme.fg-1;
                     font-size: 11px;
                     wrap: word-wrap;
+                }
+                Rectangle {
+                    background: Theme.bg-1;
+                    border-radius: Theme.r-sm;
+                    border-width: 1px;
+                    border-color: Theme.hairline;
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 4px;
+                        Text {
+                            text: "GNU GPL v3.0 §5(d) Notice: This program comes with ABSOLUTELY NO WARRANTY. This is free software, and you are welcome to redistribute it under the conditions of the GNU General Public License v3.0. See LICENSE.md and THIRD_PARTY_NOTICES.md alongside this executable for full license terms and third-party notices.";
+                            color: Theme.fg-2;
+                            font-size: 10px;
+                            wrap: word-wrap;
+                        }
+                    }
                 }
                 Rectangle { height: 1px; background: Theme.hairline; }
                 Text {
@@ -675,7 +707,7 @@ export component DialogOverlays inherits Rectangle {
                     padding: 12px;
                     spacing: 4px;
                     Text {
-                        text: "Current: v2.0.0  ->  New: " + (root.update-available-tag != "" ? root.update-available-tag : root.update-available-version);
+                        text: "Current: v" + (root.app-version != "" ? root.app-version : "dev") + "  ->  New: " + (root.update-available-tag != "" ? root.update-available-tag : root.update-available-version);
                         color: Theme.aurora-1;
                         font-family: Theme.font-mono;
                         font-size: 12px;
@@ -800,6 +832,98 @@ export component DialogOverlays inherits Rectangle {
                         enabled: !root.network-offline-mode && root.update-available && !root.update-downloading;
                         clicked => { root.download-and-install-update(); }
                     }
+                }
+            }
+        }
+    }
+
+    // 9: PawnIO Driver Setup & Onboarding Modal
+    if root.active-dialog == 9 : Card {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: Math.min(580px, parent.width - 48px);
+        height: Math.min(self.preferred-height, parent.height - 48px);
+        border-radius: Theme.r-lg;
+        border-color: root.ec-available ? Theme.aurora-1 : Theme.warn;
+
+        VerticalLayout {
+            padding: 22px;
+            spacing: 12px;
+
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: 8px;
+                Text {
+                    text: "PawnIO EC Driver Setup & Diagnostics";
+                    color: Theme.fg-0;
+                    font-size: 16px;
+                    font-weight: 800;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+                AuroraButton {
+                    text: "Close";
+                    clicked => { root.active-dialog = 0; }
+                }
+            }
+
+            Rectangle {
+                background: root.ec-available ? #07281e : #2b1f09;
+                border-radius: Theme.r-sm;
+                border-width: 1px;
+                border-color: root.ec-available ? Theme.aurora-1 : Theme.warn;
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 4px;
+                    Text {
+                        text: "Status: " + root.pawnio-summary;
+                        color: root.ec-available ? Theme.aurora-1 : Theme.warn-text;
+                        font-family: Theme.font-mono;
+                        font-size: 12px;
+                        font-weight: 700;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: root.pawnio-detail != ""
+                            ? root.pawnio-detail
+                            : "OmenMon Reborn uses the Microsoft-signed PawnIO driver (replacing WinRing0) for safe Embedded Controller fan & thermal telemetry.";
+                        color: Theme.fg-1;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                    if root.pawnio-dll-path != "" || root.pawnio-version-str != "" : Text {
+                        text: (root.pawnio-dll-path != "" ? "Path: " + root.pawnio-dll-path : "")
+                            + (root.pawnio-dll-path != "" && root.pawnio-version-str != "" ? "   |   " : "")
+                            + (root.pawnio-version-str != "" ? "Driver: " + root.pawnio-version-str : "")
+                            + "   |   Elevation: " + (root.is-admin ? "Administrator" : "Standard User");
+                        color: Theme.fg-2;
+                        font-family: Theme.font-mono;
+                        font-size: 10px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            Text {
+                text: "Setup Steps:\n1. Install the official Microsoft-signed PawnIO driver from " + root.pawnio-download-url + " (Windows Defender safe).\n2. Ensure OmenMon Reborn runs as Administrator for direct EC register access.\n3. Close conflicting vendor EC utilities (e.g. OMEN Gaming Hub) if EC timeouts occur, then click Re-check Driver below.";
+                color: Theme.fg-1;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                AuroraButton {
+                    text: root.network-offline-mode ? "Download Blocked (Offline)" : "Download PawnIO (pawnio.eu)";
+                    enabled: !root.network-offline-mode && root.pawnio-can-download;
+                    clicked => { root.open-pawnio-download(); }
+                }
+                AuroraButton {
+                    text: "Re-check Driver";
+                    primary: true;
+                    clicked => { root.recheck-pawnio(); }
                 }
             }
         }

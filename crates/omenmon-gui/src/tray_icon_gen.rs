@@ -12,6 +12,10 @@ const ICON_TRAY_ICO_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../Resources/IconTray.ico"
 ));
+const ICON_TRAY_OUTLINE_ICO_BYTES: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../Resources/IconTrayOutline.ico"
+));
 
 /// Raw 32-bit RGBA bitmap buffer suitable for `tray_icon::Icon::from_rgba` and headless tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,10 +184,21 @@ pub fn render_temperature_badge(
     })
 }
 
-/// Loads the embedded static fallback tray icon (`Resources/IconTray.ico`) as RGBA bytes.
-pub fn load_static_tray_icon_rgba() -> Result<RgbaIconData> {
-    let img = image::load_from_memory(ICON_TRAY_ICO_BYTES)
-        .context("Failed to decode embedded Resources/IconTray.ico")?
+/// Loads the embedded static fallback tray icon (`Resources/IconTray.ico` for dark taskbar,
+/// `Resources/IconTrayOutline.ico` for light taskbar) as RGBA bytes.
+pub fn load_static_tray_icon_rgba_for_theme(light_taskbar: bool) -> Result<RgbaIconData> {
+    let bytes = if light_taskbar {
+        ICON_TRAY_OUTLINE_ICO_BYTES
+    } else {
+        ICON_TRAY_ICO_BYTES
+    };
+    let label = if light_taskbar {
+        "Resources/IconTrayOutline.ico"
+    } else {
+        "Resources/IconTray.ico"
+    };
+    let img = image::load_from_memory(bytes)
+        .with_context(|| format!("Failed to decode embedded {}", label))?
         .to_rgba8();
     let (width, height) = img.dimensions();
     Ok(RgbaIconData {
@@ -191,6 +206,34 @@ pub fn load_static_tray_icon_rgba() -> Result<RgbaIconData> {
         width,
         height,
     })
+}
+
+/// Loads the embedded static fallback tray icon (`Resources/IconTray.ico`) as RGBA bytes.
+pub fn load_static_tray_icon_rgba() -> Result<RgbaIconData> {
+    load_static_tray_icon_rgba_for_theme(false)
+}
+
+/// Produces the `tray_icon::Icon` honoring `IconDyn` / `IconDynBg`, DPI icon size, and
+/// Windows taskbar light/dark theme, falling back to the embedded static `.ico` on failure.
+pub fn build_tray_icon_with_options(
+    temp_c: u8,
+    use_fahrenheit: bool,
+    dynamic_enabled: bool,
+    has_background: bool,
+    icon_size: u32,
+    light_taskbar: bool,
+) -> Result<tray_icon::Icon> {
+    let data = if dynamic_enabled {
+        match render_temperature_badge(temp_c, use_fahrenheit, has_background, icon_size) {
+            Ok(badge) if badge.non_transparent_pixels() > 0 => badge,
+            Ok(_) | Err(_) => load_static_tray_icon_rgba_for_theme(light_taskbar)?,
+        }
+    } else {
+        load_static_tray_icon_rgba_for_theme(light_taskbar)?
+    };
+
+    tray_icon::Icon::from_rgba(data.rgba, data.width, data.height)
+        .context("Failed to construct tray_icon::Icon from RGBA buffer")
 }
 
 /// Produces the `tray_icon::Icon` honoring `IconDyn` / `IconDynBg`, automatically falling back
@@ -201,17 +244,14 @@ pub fn build_tray_icon(
     dynamic_enabled: bool,
     has_background: bool,
 ) -> Result<tray_icon::Icon> {
-    let data = if dynamic_enabled {
-        match render_temperature_badge(temp_c, use_fahrenheit, has_background, DEFAULT_ICON_SIZE) {
-            Ok(badge) if badge.non_transparent_pixels() > 0 => badge,
-            Ok(_) | Err(_) => load_static_tray_icon_rgba()?,
-        }
-    } else {
-        load_static_tray_icon_rgba()?
-    };
-
-    tray_icon::Icon::from_rgba(data.rgba, data.width, data.height)
-        .context("Failed to construct tray_icon::Icon from RGBA buffer")
+    build_tray_icon_with_options(
+        temp_c,
+        use_fahrenheit,
+        dynamic_enabled,
+        has_background,
+        DEFAULT_ICON_SIZE,
+        false,
+    )
 }
 
 fn draw_rounded_badge_bg(rgba: &mut [u8], size: u32, fill: [u8; 4], border: [u8; 4]) {
@@ -302,11 +342,14 @@ mod tests {
 
     #[test]
     fn test_static_tray_icon_fallback_loads_valid_rgba() {
-        let icon = load_static_tray_icon_rgba().expect("IconTray.ico should decode");
-        assert!(icon.width >= 16);
-        assert!(icon.height >= 16);
-        assert_eq!(icon.rgba.len(), (icon.width * icon.height * 4) as usize);
-        assert!(icon.non_transparent_pixels() > 0);
+        for light in [false, true] {
+            let icon =
+                load_static_tray_icon_rgba_for_theme(light).expect("Tray icon .ico should decode");
+            assert!(icon.width >= 16);
+            assert!(icon.height >= 16);
+            assert_eq!(icon.rgba.len(), (icon.width * icon.height * 4) as usize);
+            assert!(icon.non_transparent_pixels() > 0);
+        }
     }
 
     #[test]

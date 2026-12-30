@@ -217,6 +217,8 @@ pub struct DriverStatusReport {
     pub hvci_enabled: Option<bool>,
     pub hvci_hint: String,
     pub lock_timeout_count: u64,
+    #[serde(default)]
+    pub wait_read_fail_count: u64,
 }
 
 /// Live fan telemetry snapshot from `Platform`.
@@ -716,6 +718,7 @@ impl DiagReport {
         );
 
         let lock_timeout_count = ec.map(|e| e.lock_timeout_count()).unwrap_or(0);
+        let wait_read_fail_count = ec.map(|e| e.wait_read_fail_count()).unwrap_or(0);
         let effective_pawnio_version = env_opts
             .pawnio_version
             .or_else(|| ec.and_then(|e| e.pawnio_version()));
@@ -732,6 +735,7 @@ impl DiagReport {
             hvci_enabled: env_opts.hvci_enabled,
             hvci_hint,
             lock_timeout_count,
+            wait_read_fail_count,
         };
 
         let bios_last_warning = bios
@@ -858,6 +862,11 @@ impl DiagReport {
             md,
             "- **EC lock timeouts this session:** `{}`",
             self.driver_status.lock_timeout_count
+        );
+        let _ = writeln!(
+            md,
+            "- **EC WaitRead failures this session:** `{}`",
+            self.driver_status.wait_read_fail_count
         );
         let _ = writeln!(md, "- **Hint:** {}", self.driver_status.hvci_hint);
         if let Some(ref warn) = self.bios_last_warning {

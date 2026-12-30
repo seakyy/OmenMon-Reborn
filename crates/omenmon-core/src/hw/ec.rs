@@ -1,11 +1,18 @@
 use crate::error::{EcError, EcResult, Result};
-use crate::hw::ec_mutex::{EcMutex, EcMutexGuard, is_ec_lock_quiet};
+use crate::hw::ec_mutex::{EcMutex, EcMutexGuard, OwnedEcMutexGuard, is_ec_lock_quiet};
 use crate::hw::ec_trace::{EcTrace, EcTraceEntry};
 use crate::hw::pawnio::PawnIoDriver;
 use crate::hw::traits::EcIo;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+/// Maximum time `EmbeddedController::dump()` holds `Global\Access_EC` in a single continuous
+/// slice before releasing and re-acquiring so sibling tools (HWiNFO/OGH) are never starved.
+pub const DEFAULT_DUMP_LOCK_SLICE: Duration = Duration::from_millis(100);
+
+/// Maximum wall-clock budget for a single `EmbeddedController::dump()` call on a wedged EC.
+pub const DEFAULT_DUMP_TOTAL_BUDGET: Duration = Duration::from_secs(5);
 
 #[repr(u32)]
 #[derive(Debug, Clone, Copy)]
@@ -44,7 +51,8 @@ impl EcPortIo for PawnIoDriver {
 }
 
 pub trait EcLockGuard {}
-impl EcLockGuard for EcMutexGuard {}
+impl EcLockGuard for EcMutexGuard<'_> {}
+impl EcLockGuard for OwnedEcMutexGuard {}
 
 pub trait EcLockBackend: Send + Sync {
     fn lock(&self, timeout_ms: u32) -> EcResult<Box<dyn EcLockGuard>>;
@@ -52,7 +60,7 @@ pub trait EcLockBackend: Send + Sync {
 
 impl EcLockBackend for EcMutex {
     fn lock(&self, timeout_ms: u32) -> EcResult<Box<dyn EcLockGuard>> {
-        let guard = EcMutex::lock(self, timeout_ms)?;
+        let guard = EcMutex::lock_owned(self, timeout_ms)?;
         Ok(Box::new(guard))
     }
 }
@@ -363,7 +371,7 @@ impl EmbeddedController {
     }
 
     fn write_byte_with_retry(&self, register: u8, value: u8) -> EcResult<()> {
-        let attempts = self.retry_limit.max(2);
+        let attempts = self.retry_limit.max(1);
         for _ in 0..attempts {
             match self.write_byte_internal(register, value) {
                 Ok(()) => return Ok(()),
@@ -377,15 +385,62 @@ impl EmbeddedController {
         ))
     }
 
-    /// Atomic 256-byte EC dump under a single mutex lock (bypasses trace ring buffer to avoid flooding)
+    /// 256-byte EC dump bypassing the trace ring buffer to avoid flooding.
+    ///
+    /// On healthy ECs all 256 bytes complete under a single `Global\Access_EC` lock acquisition.
+    /// If the EC stalls past [`DEFAULT_DUMP_LOCK_SLICE`] (100 ms), the lock is released and
+    /// re-acquired between registers so sibling ACPI/EC tools are never starved, and the dump
+    /// aborts cleanly if [`DEFAULT_DUMP_TOTAL_BUDGET`] (5 s) is exceeded.
     pub fn dump(&self) -> EcResult<[u8; 256]> {
-        let _local_guard = EC_LOCAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _mutex_guard = self.acquire_lock(self.mutex_timeout_ms.max(1000))?;
+        self.dump_with_budget(DEFAULT_DUMP_LOCK_SLICE, DEFAULT_DUMP_TOTAL_BUDGET)
+    }
+
+    /// Budgeted 256-byte EC dump allowing deterministic slice/budget verification in tests.
+    pub fn dump_with_budget(
+        &self,
+        lock_slice: Duration,
+        total_budget: Duration,
+    ) -> EcResult<[u8; 256]> {
+        let lock_timeout = self.mutex_timeout_ms.max(1000);
+        let dump_started = Instant::now();
+        let mut local_guard = Some(EC_LOCAL_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut mutex_guard = Some(self.acquire_lock(lock_timeout)?);
+        let mut slice_started = dump_started;
 
         let mut buffer = [0u8; 256];
         let mut any_ok = false;
+        let mut budget_exceeded = false;
         let mut first_err: Option<EcError> = None;
         for (reg, byte) in buffer.iter_mut().enumerate() {
+            if reg > 0 {
+                let now = Instant::now();
+                if now.saturating_duration_since(dump_started) >= total_budget {
+                    tracing::warn!(
+                        "EmbeddedController::dump() reached {:?} budget at register 0x{:02X}; aborting remaining reads",
+                        total_budget,
+                        reg
+                    );
+                    budget_exceeded = true;
+                    if first_err.is_none() {
+                        first_err = Some(EcError::WaitTimeout(format!(
+                            "dump() budget exceeded at 0x{:02X}",
+                            reg
+                        )));
+                    }
+                    break;
+                }
+                if !lock_slice.is_zero()
+                    && now.saturating_duration_since(slice_started) >= lock_slice
+                {
+                    // Release Global\Access_EC + local lock briefly so other EC consumers can run.
+                    drop(mutex_guard.take());
+                    drop(local_guard.take());
+                    std::thread::yield_now();
+                    local_guard = Some(EC_LOCAL_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
+                    mutex_guard = Some(self.acquire_lock(lock_timeout)?);
+                    slice_started = Instant::now();
+                }
+            }
             match self.read_byte_internal(reg as u8) {
                 Ok(val) => {
                     *byte = val;
@@ -398,7 +453,9 @@ impl EmbeddedController {
                 }
             }
         }
-        if !any_ok {
+        drop(mutex_guard);
+        drop(local_guard);
+        if budget_exceeded || !any_ok {
             return Err(first_err.unwrap_or_else(|| EcError::WaitTimeout("dump()".into())));
         }
         Ok(buffer)
@@ -447,7 +504,7 @@ impl EmbeddedController {
     }
 
     fn read_byte_internal(&self, register: u8) -> EcResult<u8> {
-        let attempts = self.retry_limit.max(2);
+        let attempts = self.retry_limit.max(1);
         for _ in 0..attempts {
             if self.wait_write()? {
                 self.driver
@@ -532,6 +589,10 @@ impl EcIo for EmbeddedController {
 
     fn lock_timeout_count(&self) -> u64 {
         EmbeddedController::lock_timeout_count(self)
+    }
+
+    fn wait_read_fail_count(&self) -> u64 {
+        EmbeddedController::wait_read_fail_count(self)
     }
 
     fn read_registers(&self, regs: &[u8], out: &mut [u8]) -> Result<()> {
@@ -1220,5 +1281,67 @@ mod tests {
         assert_eq!(out, [61, 54, 48, 44, 28, 31]);
         assert_eq!(locks.load(Ordering::SeqCst), 1);
         assert!(ec.trace_snapshot().is_empty());
+    }
+
+    #[test]
+    fn test_single_byte_retry_limit_one_honored_and_wait_read_fail_exposed_on_trait() {
+        let timing = EcTimingConfig {
+            retry_limit: 1,
+            wait_limit: 2,
+            wait_spin_count: 1,
+            wait_yield_count: 0,
+            mutex_timeout_ms: 50,
+        };
+        let ec = EmbeddedController::with_backends_and_timing(
+            Box::new(ObNeverReadyPort),
+            Box::new(MockLock {
+                fail_timeout: false,
+            }),
+            timing,
+        );
+        assert!(matches!(ec.read_byte(0x57), Err(EcError::WaitTimeout(_))));
+        // With retry_limit=1, single-byte read attempts once instead of forcing 2 retries.
+        let trait_obj: &dyn EcIo = &ec;
+        assert_eq!(trait_obj.wait_read_fail_count(), 1);
+    }
+
+    #[test]
+    fn test_dump_with_budget_releases_lock_and_respects_budget() {
+        struct SlowPortIo {
+            spin_delay: Duration,
+        }
+        impl EcPortIo for SlowPortIo {
+            fn read_io_port(&self, port: u32) -> EcResult<u8> {
+                if port == EcPort::Command as u32 {
+                    return Ok(EcStatus::OutFull as u8);
+                }
+                let start = Instant::now();
+                while start.elapsed() < self.spin_delay {
+                    std::hint::spin_loop();
+                }
+                Ok(0x33)
+            }
+            fn write_io_port(&self, _port: u32, _value: u8) -> EcResult<()> {
+                Ok(())
+            }
+        }
+
+        let locks = std::sync::Arc::new(AtomicU64::new(0));
+        let ec = EmbeddedController::with_backends(
+            Box::new(SlowPortIo {
+                spin_delay: Duration::from_millis(2),
+            }),
+            Box::new(CountingLock {
+                locks: locks.clone(),
+            }),
+        );
+        // 2ms spin per byte with 1ms lock_slice and 30ms total_budget deterministically
+        // releases/re-acquires the lock multiple times and aborts cleanly with WaitTimeout.
+        let res = ec.dump_with_budget(Duration::from_millis(1), Duration::from_millis(30));
+        assert!(matches!(res, Err(EcError::WaitTimeout(_))));
+        assert!(
+            locks.load(Ordering::SeqCst) >= 2,
+            "dump_with_budget must release and re-acquire lock across time slices"
+        );
     }
 }

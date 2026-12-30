@@ -222,9 +222,11 @@ export component PowerGpuView inherits VerticalLayout {
     in-out property <string> gpu-power: "Maximum";
     in-out property <int> pl1-limit: 65;
     in-out property <int> pl4-limit: 115;
+    in-out property <int> plgpu-limit: 45;
     in-out property <bool> pl-slider-dragging: false;
     in-out property <float> pl1-slider-val: 65;
     in-out property <float> pl4-slider-val: 115;
+    in-out property <float> plgpu-slider-val: 45;
 
     in-out property <bool> memory-xmp-enabled: false;
     in property <bool> memory-xmp-supported: true;
@@ -243,6 +245,7 @@ export component PowerGpuView inherits VerticalLayout {
         root.pl-slider-dragging = false;
         root.pl1-slider-val = root.pl1-limit;
         root.pl4-slider-val = root.pl4-limit;
+        root.plgpu-slider-val = root.plgpu-limit;
     }
 
     changed pl1-limit => {
@@ -257,9 +260,15 @@ export component PowerGpuView inherits VerticalLayout {
         }
     }
 
+    changed plgpu-limit => {
+        if Math.round(root.plgpu-slider-val) != root.plgpu-limit {
+            root.plgpu-slider-val = root.plgpu-limit;
+        }
+    }
+
     callback set-gpu-mode(string);
     callback set-gpu-power(string);
-    callback apply-power-limits(int, int);
+    callback apply-power-limits(int, int, int);
     callback set-memory-xmp(bool);
     callback set-idle(bool);
     callback set-refresh-rate(int);
@@ -396,10 +405,11 @@ export component PowerGpuView inherits VerticalLayout {
                     minimum: 15;
                     maximum: 150;
                     step: 1;
+                    accessible-name: "Sustained CPU Power Limit PL1";
                     value <=> root.pl1-slider-val;
                     fill-brush: Theme.cpu-bar-grad;
                     dragging-changed(_) => {
-                        root.pl-slider-dragging = pl1-slider.dragging || pl4-slider.dragging;
+                        root.pl-slider-dragging = pl1-slider.dragging || pl4-slider.dragging || plgpu-slider.dragging;
                     }
                     changed(v) => {
                         root.pl1-limit = Math.round(v);
@@ -426,21 +436,59 @@ export component PowerGpuView inherits VerticalLayout {
                     minimum: 35;
                     maximum: 255;
                     step: 1;
+                    accessible-name: "Peak Burst CPU Power Limit PL4";
                     value <=> root.pl4-slider-val;
                     fill-brush: Theme.gpu-bar-grad;
                     dragging-changed(_) => {
-                        root.pl-slider-dragging = pl1-slider.dragging || pl4-slider.dragging;
+                        root.pl-slider-dragging = pl1-slider.dragging || pl4-slider.dragging || plgpu-slider.dragging;
                     }
                     changed(v) => {
                         root.pl4-limit = Math.round(v);
                         if root.pl1-limit > root.pl4-limit {
                             root.pl1-limit = root.pl4-limit;
                         }
+                        if root.plgpu-limit > root.pl4-limit {
+                            root.plgpu-limit = root.pl4-limit;
+                        }
                     }
                     committed(v) => {
                         root.pl4-limit = Math.round(v);
                         if root.pl1-limit > root.pl4-limit {
                             root.pl1-limit = root.pl4-limit;
+                        }
+                        if root.plgpu-limit > root.pl4-limit {
+                            root.plgpu-limit = root.pl4-limit;
+                        }
+                    }
+                }
+            }
+            VerticalLayout {
+                spacing: 4px;
+                HorizontalLayout {
+                    alignment: space-between;
+                    Text { text: "CPU Power with Active GPU (PLGPU)"; color: Theme.fg-1; font-size: 12px; }
+                    Text { text: root.plgpu-limit + " W"; color: Theme.aurora-2; font-family: Theme.font-mono; font-size: 12px; font-weight: 700; }
+                }
+                plgpu-slider := AuroraSlider {
+                    minimum: 15;
+                    maximum: 150;
+                    step: 1;
+                    accessible-name: "CPU Power Limit with Active GPU PLGPU";
+                    value <=> root.plgpu-slider-val;
+                    fill-brush: Theme.aurora-2;
+                    dragging-changed(_) => {
+                        root.pl-slider-dragging = pl1-slider.dragging || pl4-slider.dragging || plgpu-slider.dragging;
+                    }
+                    changed(v) => {
+                        root.plgpu-limit = Math.round(v);
+                        if root.pl4-limit < root.plgpu-limit {
+                            root.pl4-limit = root.plgpu-limit;
+                        }
+                    }
+                    committed(v) => {
+                        root.plgpu-limit = Math.round(v);
+                        if root.pl4-limit < root.plgpu-limit {
+                            root.pl4-limit = root.plgpu-limit;
                         }
                     }
                 }
@@ -454,7 +502,7 @@ export component PowerGpuView inherits VerticalLayout {
                     horizontal-stretch: 0;
                     clicked => {
                         root.pl-slider-dragging = false;
-                        root.apply-power-limits(root.pl1-limit, root.pl4-limit);
+                        root.apply-power-limits(root.pl1-limit, root.pl4-limit, root.plgpu-limit);
                     }
                 }
                 AuroraSwitch {
@@ -484,7 +532,7 @@ export component PowerGpuView inherits VerticalLayout {
                         primary: true;
                         clicked => {
                             root.pl-slider-dragging = false;
-                            root.apply-power-limits(root.pl1-limit, root.pl4-limit);
+                            root.apply-power-limits(root.pl1-limit, root.pl4-limit, root.plgpu-limit);
                         }
                     }
                 }

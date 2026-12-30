@@ -2,7 +2,7 @@ use crate::args::{BiosArgs, parse_cli_bool};
 use crate::commands::CliContext;
 use crate::commands::ec::parse_u64_literal;
 use crate::error::{CliError, CliResult};
-use crate::format::create_styled_table;
+use crate::format::create_styled_table_with_color;
 use comfy_table::Cell;
 use omenmon_core::diag::REDACTED_SERIAL;
 use omenmon_core::hw::bios_types::*;
@@ -857,7 +857,7 @@ fn query_full_bios_status(
     bios: &dyn BiosClient,
     wmi: Option<&dyn WmiSysInfo>,
 ) -> CliResult<Value> {
-    let mut table = create_styled_table(&["Property", "Value", "Notes"]);
+    let mut table = create_styled_table_with_color(&["Property", "Value", "Notes"], ctx.color);
     let mut obj = Map::new();
 
     obj.insert("board_id".into(), json!(bios.board_id()));

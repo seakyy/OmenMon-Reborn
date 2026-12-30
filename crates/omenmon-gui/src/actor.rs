@@ -1,11 +1,13 @@
 use crate::state::{
-    AutoCalProgress, GuardStatus, MonitorSnapshot, PowerEvent, SensorReading, SettingsUpdate,
-    TaskStatuses, UiAction, UpdateUiState, fan_level_to_percent, fan_mode_display_name,
-    format_color_table_hex, parse_color_preset, parse_ui_fan_mode, scale_fan_percent_to_level,
+    AutoCalProgress, GuardStatus, MonitorSnapshot, PawnIoDriverStatus, PowerEvent, SensorReading,
+    SettingsUpdate, TaskStatuses, UiAction, UpdateUiState, fan_level_to_percent,
+    fan_mode_display_name, format_color_table_hex, localized_msg, parse_color_preset,
+    parse_ui_fan_mode, scale_fan_percent_to_level,
 };
+use crate::tray_icon_gen::celsius_to_fahrenheit;
 use omenmon_core::config::{
     AppConfig, FanProgramConfig, MAX_UPDATE_MONITOR_INTERVAL_MS, MIN_UPDATE_MONITOR_INTERVAL_MS,
-    SensorSource,
+    SensorSource, resolve_default_config_path,
 };
 use omenmon_core::diag::{DiagEnvOptions, DiagReport, ProbeOptions, ProbeReport};
 use omenmon_core::guards::{
@@ -26,6 +28,7 @@ use omenmon_core::hw::ec_diff_scanner::{
 };
 use omenmon_core::hw::fan_curve::{LEVEL_MAX_DEFAULT, resolve_writable_ceiling};
 use omenmon_core::hw::fan_program::FanProgramRunner;
+use omenmon_core::hw::pawnio::inspect_pawnio_installation;
 use omenmon_core::hw::platform::Platform;
 use omenmon_core::hw::preset::TempPolicy;
 use omenmon_core::hw::traits::{
@@ -35,7 +38,9 @@ use omenmon_core::hw::traits::{
 use omenmon_core::hw::wmi_info::WmiInfo;
 use omenmon_core::ipc::pipe::FanDataPipeServer;
 use omenmon_core::os::display::{DisplayController, Win32DisplayController, is_process_elevated};
-use omenmon_core::os::task_scheduler::{Win32TaskScheduler, query_single_task_enabled};
+use omenmon_core::os::task_scheduler::{
+    Win32TaskScheduler, check_task_path_safety, query_single_task_enabled,
+};
 use omenmon_core::os::updater::{
     NetworkPolicy, StagedUpdateResult, UpdateCheckOutcome, UpdateError, UpdateProgress,
     UpdateReleaseInfo, UpdateTransport, UpdaterService, WinHttpUpdateTransport,
@@ -131,6 +136,7 @@ pub enum ActorCommand {
     SetCpuPowerLimits {
         pl1: u8,
         pl4: u8,
+        plgpu: u8,
     },
     SetMemoryXmp(bool),
     SetIdle(bool),
@@ -176,6 +182,7 @@ pub enum ActorCommand {
     StartAutoCal,
     CancelAutoCal,
     RunAutoDetectUnknownModel,
+    RecheckPawnIo,
 
     PowerEvent(PowerEvent),
     WmiEvent(WmiEventKind),
@@ -242,6 +249,30 @@ impl UpdateTransport for ArcUpdateTransport {
     }
 }
 
+/// Formats the Thermal Panic engagement title and body honoring `TemperatureUseFahrenheit`
+/// (`°C` vs `°F`) and `<Messages>` overrides from `OmenMon.xml`.
+pub fn format_thermal_panic_message(
+    hot_c: u8,
+    threshold_c: u8,
+    use_fahrenheit: bool,
+    cfg: &AppConfig,
+) -> (String, String) {
+    let title = localized_msg(cfg, "ThermalPanicTitle", "OmenMon — Thermal Panic").to_string();
+    let body = if use_fahrenheit {
+        format!(
+            "THERMAL PANIC ACTIVE: {}°F exceeded {}°F threshold — maximum cooling engaged.",
+            celsius_to_fahrenheit(hot_c),
+            celsius_to_fahrenheit(threshold_c)
+        )
+    } else {
+        format!(
+            "THERMAL PANIC ACTIVE: {}°C exceeded {}°C threshold — maximum cooling engaged.",
+            hot_c, threshold_c
+        )
+    };
+    (title, body)
+}
+
 fn default_update_status_text(cfg: &AppConfig) -> String {
     if cfg.network_offline_mode {
         "Offline Mode active — all outbound internet access is blocked.".into()
@@ -287,7 +318,7 @@ impl ActorDeps {
     /// Connects fast core platform reusing an already-loaded `AppConfig` and a SINGLE
     /// `WmiInfo::connect()` session (eliminates 3x `OmenMon.xml` parsing & duplicate WMI connects).
     fn connect_live_core(config: AppConfig) -> LiveCoreInit {
-        let config_path = AppConfig::default_xml_path();
+        let config_path = resolve_default_config_path().map(|resolved| resolved.path);
         let autocal_path = AutoCalStore::default_sidecar_path();
 
         let wmi_live = WmiInfo::connect().ok();
@@ -887,6 +918,8 @@ struct ActorRuntime {
     gpu_power: String,
     pl1_limit: u8,
     pl4_limit: u8,
+    plgpu_limit: u8,
+    pawnio_status: PawnIoDriverStatus,
     memory_xmp_enabled: bool,
     memory_xmp_supported: bool,
     idle_enabled: bool,
@@ -1005,6 +1038,7 @@ impl ActorRuntime {
         let mut gpu_power = deps.config.gpu_power_default.clone();
         let mut is_fan_max = false;
         let mut pl4_limit = 115u8;
+        let mut plgpu_limit = 45u8;
         let mut adapter_status = AdapterStatus::NotSupported;
         let mut throttling = Throttling::Unknown;
         let mut memory_xmp_supported = false;
@@ -1053,10 +1087,13 @@ impl ActorRuntime {
             if let Ok(mf) = bios.get_max_fan() {
                 is_fan_max = mf;
             }
-            if let Ok(sys) = bios.get_system_data()
-                && sys.default_cpu_power_limit4 > 0
-            {
-                pl4_limit = sys.default_cpu_power_limit4;
+            if let Ok(sys) = bios.get_system_data() {
+                if sys.default_cpu_power_limit4 > 0 {
+                    pl4_limit = sys.default_cpu_power_limit4;
+                }
+                if sys.default_cpu_power_limit_with_gpu > 0 {
+                    plgpu_limit = sys.default_cpu_power_limit_with_gpu;
+                }
             }
             if let Ok(ad) = bios.get_adapter() {
                 adapter_status = ad;
@@ -1110,6 +1147,15 @@ impl ActorRuntime {
             .bios_init_error()
             .map(str::to_string)
             .or(bios_init_error);
+
+        let pawnio_status = if live_mode {
+            PawnIoDriverStatus::from_load_state(&inspect_pawnio_installation())
+        } else {
+            PawnIoDriverStatus::from_ec_availability(
+                deps.platform.ec.is_some(),
+                resolved_ec_err.as_deref(),
+            )
+        };
 
         let initial_status = if deps.platform.ec.is_some() && deps.platform.bios.is_some() {
             "Hardware operating normally.".to_string()
@@ -1219,6 +1265,8 @@ impl ActorRuntime {
             gpu_power,
             pl1_limit: 65,
             pl4_limit,
+            plgpu_limit,
+            pawnio_status,
             memory_xmp_enabled: false,
             memory_xmp_supported,
             idle_enabled: false,
@@ -1314,15 +1362,33 @@ impl ActorRuntime {
         *self.fan_runner.config_mut() = make_fan_runner_config(&self.config);
     }
 
-    fn persist_config(&mut self) {
+    fn persist_config(&mut self) -> Result<PathBuf, String> {
         self.config_arc = Arc::new(self.config.clone());
-        let res = if let Some(ref path) = self.config_path {
-            self.config.save_to_path(path)
-        } else {
-            self.config.save()
+        let target_path = self
+            .config_path
+            .clone()
+            .or_else(|| resolve_default_config_path().map(|r| r.path));
+        let res = match &target_path {
+            Some(path) => self.config.save_to_path(path),
+            None => self.config.save(),
         };
-        if let Err(e) = res {
-            self.set_warning(format!("Failed to persist OmenMon.xml: {}", e));
+        match res {
+            Ok(()) => Ok(target_path.unwrap_or_else(|| PathBuf::from("OmenMon.xml"))),
+            Err(e) => {
+                let path_label = target_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "OmenMon.xml".into());
+                let prefix = localized_msg(
+                    &self.config,
+                    "ErrConfigSave",
+                    "Failed to save configuration data",
+                );
+                let msg = format!("{} ({}): {}", prefix, path_label, e);
+                self.set_warning(msg.clone());
+                self.status_message = msg.clone();
+                Err(msg)
+            }
         }
     }
 
@@ -1445,7 +1511,14 @@ impl ActorRuntime {
                                 "disabled"
                             }
                         );
-                        self.clear_warning();
+                        if requested_enabled
+                            && let Ok(exe) = std::env::current_exe()
+                            && let Some(safety_warn) = check_task_path_safety(&exe)
+                        {
+                            self.set_warning(safety_warn);
+                        } else {
+                            self.clear_warning();
+                        }
                     }
                     Err(e) => {
                         self.set_warning(format!("Task Scheduler {:?} failed: {}", kind, e));
@@ -1978,7 +2051,7 @@ impl ActorRuntime {
                 prog.name = name.clone();
                 self.config.fan_programs.insert(name.clone(), prog);
                 self.sync_fan_runner_config();
-                self.persist_config();
+                let saved = self.persist_config();
 
                 if self.fan_runner.is_enabled()
                     && self.fan_runner.name().eq_ignore_ascii_case(&name)
@@ -1986,8 +2059,10 @@ impl ActorRuntime {
                     let is_alt = self.fan_runner.is_alternate();
                     let _ = self.fan_runner.run(&self.platform, &name, is_alt);
                 }
-                self.status_message = format!("Saved fan program '{}'", name);
-                self.clear_warning();
+                if saved.is_ok() {
+                    self.status_message = format!("Saved fan program '{}'", name);
+                    self.clear_warning();
+                }
             }
             ActorCommand::DeleteFanProgram(name) => {
                 if self.config.fan_programs.len() <= 1 {
@@ -2008,17 +2083,21 @@ impl ActorRuntime {
                 if let Some(k) = key {
                     self.config.fan_programs.remove(&k);
                     self.sync_fan_runner_config();
-                    self.persist_config();
-                    self.status_message = format!("Deleted fan program '{}'", k);
+                    if self.persist_config().is_ok() {
+                        self.status_message = format!("Deleted fan program '{}'", k);
+                        self.clear_warning();
+                    }
                 }
             }
             ActorCommand::ImportFanProfilePath(path) => {
                 match self.config.import_fan_program(&path) {
                     Ok(imported_name) => {
                         self.sync_fan_runner_config();
-                        self.persist_config();
-                        self.status_message = format!("Imported fan profile '{}'", imported_name);
-                        self.clear_warning();
+                        if self.persist_config().is_ok() {
+                            self.status_message =
+                                format!("Imported fan profile '{}'", imported_name);
+                            self.clear_warning();
+                        }
                     }
                     Err(e) => self.set_warning(format!("Import fan profile failed: {}", e)),
                 }
@@ -2027,9 +2106,11 @@ impl ActorRuntime {
                 match self.config.import_fan_program_from_str(&xml) {
                     Ok(imported_name) => {
                         self.sync_fan_runner_config();
-                        self.persist_config();
-                        self.status_message = format!("Imported fan profile '{}'", imported_name);
-                        self.clear_warning();
+                        if self.persist_config().is_ok() {
+                            self.status_message =
+                                format!("Imported fan profile '{}'", imported_name);
+                            self.clear_warning();
+                        }
                     }
                     Err(e) => self.set_warning(format!("Import fan profile XML failed: {}", e)),
                 }
@@ -2260,9 +2341,11 @@ impl ActorRuntime {
                 self.config
                     .color_presets
                     .insert(trimmed.clone(), normalized);
-                self.persist_config();
-                self.status_message = format!("Saved color preset '{}' to OmenMon.xml.", trimmed);
-                self.clear_warning();
+                if self.persist_config().is_ok() {
+                    self.status_message =
+                        format!("Saved color preset '{}' to OmenMon.xml.", trimmed);
+                    self.clear_warning();
+                }
             }
             ActorCommand::DeleteColorPreset(name) => {
                 let key = self
@@ -2273,9 +2356,10 @@ impl ActorRuntime {
                     .cloned();
                 if let Some(k) = key {
                     self.config.color_presets.remove(&k);
-                    self.persist_config();
-                    self.status_message = format!("Deleted color preset '{}'.", k);
-                    self.clear_warning();
+                    if self.persist_config().is_ok() {
+                        self.status_message = format!("Deleted color preset '{}'.", k);
+                        self.clear_warning();
+                    }
                 } else {
                     self.set_warning(format!("Color preset '{}' not found.", name));
                 }
@@ -2442,11 +2526,19 @@ impl ActorRuntime {
                     }
                 }
             }
-            ActorCommand::SetCpuPowerLimits { pl1, pl4 } => {
+            ActorCommand::SetCpuPowerLimits { pl1, pl4, plgpu } => {
                 if pl1 > pl4 {
                     self.set_warning(format!(
                         "Invalid CPU power limits: Sustained PL1 ({}W) cannot exceed Peak PL4 ({}W).",
                         pl1, pl4
+                    ));
+                    self.settings_sync_seq = self.settings_sync_seq.saturating_add(1);
+                    return true;
+                }
+                if plgpu > pl4 {
+                    self.set_warning(format!(
+                        "Invalid CPU power limits: Concurrent GPU PL ({}W) cannot exceed Peak PL4 ({}W).",
+                        plgpu, pl4
                     ));
                     self.settings_sync_seq = self.settings_sync_seq.saturating_add(1);
                     return true;
@@ -2456,19 +2548,22 @@ impl ActorRuntime {
                     self.settings_sync_seq = self.settings_sync_seq.saturating_add(1);
                     return true;
                 };
-                // Single atomic BIOS call setting PL1, PL2=PL1, and PL4 together (no half-applied state)
+                // Single atomic BIOS call setting PL1, PL2=PL1, PL4, and PL-with-GPU together
                 let payload = CpuPowerData {
                     limit1: pl1,
                     limit2: pl1,
                     limit4: pl4,
-                    limit_with_gpu: 0xFF,
+                    limit_with_gpu: plgpu,
                 };
                 match bios.set_cpu_power(&payload) {
                     Ok(()) => {
                         self.pl1_limit = pl1;
                         self.pl4_limit = pl4;
-                        self.status_message =
-                            format!("Applied CPU power limits: PL1={}W, PL4={}W", pl1, pl4);
+                        self.plgpu_limit = plgpu;
+                        self.status_message = format!(
+                            "Applied CPU power limits: PL1={}W, PL4={}W, PL+GPU={}W",
+                            pl1, pl4, plgpu
+                        );
                         self.clear_warning();
                     }
                     Err(e) => {
@@ -2711,18 +2806,27 @@ impl ActorRuntime {
                     let _ = self.fan_pipe.start_listening();
                 }
                 self.clear_warning();
+                let mut auto_cfg_warn: Option<String> = None;
                 if !was_auto_config && self.config.auto_config {
                     let ac_online = self.policy.is_on_ac();
                     if let Err(e) = self
                         .fan_runner
                         .apply_power_profile(&self.platform, ac_online)
                     {
-                        self.set_warning(format!("AutoConfig failed to apply fan program: {}", e));
+                        auto_cfg_warn =
+                            Some(format!("AutoConfig failed to apply fan program: {}", e));
                     }
                 }
-                self.persist_config();
+                let persist_res = self.persist_config();
                 self.settings_sync_seq = self.settings_sync_seq.saturating_add(1);
-                self.status_message = "Settings saved to OmenMon.xml.".into();
+                if let Ok(saved_path) = persist_res {
+                    if let Some(w) = auto_cfg_warn {
+                        self.set_warning(w);
+                    } else {
+                        self.status_message =
+                            format!("Settings saved to {}.", saved_path.display());
+                    }
+                }
             }
             ActorCommand::SetUiUpdateInterval(ms) => {
                 let clamped = ms.clamp(
@@ -2732,9 +2836,11 @@ impl ActorRuntime {
                 self.config.update_monitor_interval_ms = clamped;
                 self.use_dynamic_poll_interval = true;
                 self.clear_warning();
-                self.persist_config();
+                let saved = self.persist_config();
                 self.settings_sync_seq = self.settings_sync_seq.saturating_add(1);
-                self.status_message = format!("UI update interval set to {} ms.", clamped);
+                if saved.is_ok() {
+                    self.status_message = format!("UI update interval set to {} ms.", clamped);
+                }
             }
             ActorCommand::SetShowAllSensors(show_all) => {
                 self.show_all_sensors = show_all;
@@ -2742,12 +2848,14 @@ impl ActorRuntime {
             ActorCommand::SetAdvancedMode(enabled) => {
                 self.config.advanced_mode = enabled;
                 self.clear_warning();
-                self.persist_config();
+                let saved = self.persist_config();
                 self.settings_sync_seq = self.settings_sync_seq.saturating_add(1);
-                self.status_message = format!(
-                    "Advanced Mode {}.",
-                    if enabled { "enabled" } else { "disabled" }
-                );
+                if saved.is_ok() {
+                    self.status_message = format!(
+                        "Advanced Mode {}.",
+                        if enabled { "enabled" } else { "disabled" }
+                    );
+                }
             }
             ActorCommand::ResetSafeDefaults => {
                 self.config.reset_safe_defaults();
@@ -2771,7 +2879,7 @@ impl ActorRuntime {
                 if self.config.fan_data_pipe_server && !self.fan_pipe.is_running() {
                     let _ = self.fan_pipe.start_listening();
                 }
-                self.persist_config();
+                let saved = self.persist_config();
                 self.settings_sync_seq = self.settings_sync_seq.saturating_add(1);
                 if !self.update_state.checking
                     && !self.update_state.downloading
@@ -2781,14 +2889,19 @@ impl ActorRuntime {
                     self.update_state.status_text = default_update_status_text(&self.config);
                     self.update_seq = self.update_seq.saturating_add(1);
                 }
-                self.clear_warning();
-                self.status_message =
-                    "Settings reset to safe defaults (motherboard database preserved).".into();
-                self.push_notification(
-                    "Settings Reset",
-                    "Safe default settings restored and saved to OmenMon.xml.",
-                    false,
-                );
+                if let Ok(saved_path) = saved {
+                    self.clear_warning();
+                    self.status_message =
+                        "Settings reset to safe defaults (motherboard database preserved).".into();
+                    self.push_notification(
+                        "Settings Reset",
+                        format!(
+                            "Safe default settings restored and saved to {}.",
+                            saved_path.display()
+                        ),
+                        false,
+                    );
+                }
             }
             ActorCommand::ClearWarning => {
                 self.clear_warning();
@@ -2805,12 +2918,14 @@ impl ActorRuntime {
                     }
                 }
                 self.sync_fan_runner_config();
-                self.persist_config();
-                self.status_message = format!(
-                    "Sensor {} {} for thermal evaluation",
-                    name,
-                    if enabled { "enabled" } else { "disabled" }
-                );
+                if self.persist_config().is_ok() {
+                    self.status_message = format!(
+                        "Sensor {} {} for thermal evaluation",
+                        name,
+                        if enabled { "enabled" } else { "disabled" }
+                    );
+                    self.clear_warning();
+                }
             }
             ActorCommand::SetTaskScheduler { kind, enabled } => {
                 if let Some(ref sched) = self.task_scheduler {
@@ -2842,7 +2957,18 @@ impl ActorRuntime {
                                     kind,
                                     if enabled { "enabled" } else { "disabled" }
                                 );
-                                self.clear_warning();
+                                let exe_check = self
+                                    .current_exe_override
+                                    .clone()
+                                    .or_else(|| std::env::current_exe().ok());
+                                if enabled
+                                    && let Some(exe) = exe_check
+                                    && let Some(safety_warn) = check_task_path_safety(&exe)
+                                {
+                                    self.set_warning(safety_warn);
+                                } else {
+                                    self.clear_warning();
+                                }
                             }
                             Err(e) => {
                                 self.set_warning(format!(
@@ -2949,21 +3075,22 @@ impl ActorRuntime {
                             self.autocal_path.as_deref(),
                         );
                         self.sync_fan_runner_config();
-                        self.persist_config();
-                        self.schedule_fast_repoll();
-                        self.status_message = format!(
-                            "Read-only scan confirmed register layout for {} and saved to OmenMon.xml.",
-                            board_id
-                        );
-                        self.clear_warning();
-                        self.push_notification(
-                            "OmenMon — Model Configured",
-                            format!(
-                                "Saved detected EC layout for board {} to OmenMon.xml.",
+                        if self.persist_config().is_ok() {
+                            self.schedule_fast_repoll();
+                            self.status_message = format!(
+                                "Read-only scan confirmed register layout for {} and saved to OmenMon.xml.",
                                 board_id
-                            ),
-                            false,
-                        );
+                            );
+                            self.clear_warning();
+                            self.push_notification(
+                                "OmenMon — Model Configured",
+                                format!(
+                                    "Saved detected EC layout for board {} to OmenMon.xml.",
+                                    board_id
+                                ),
+                                false,
+                            );
+                        }
                     }
                     Ok(None) => {
                         self.set_warning(format!(
@@ -2974,6 +3101,43 @@ impl ActorRuntime {
                     Err(e) => {
                         self.set_warning(format!("Read-only EC auto-detect failed: {}", e));
                     }
+                }
+            }
+            ActorCommand::RecheckPawnIo => {
+                if self.live_mode {
+                    let state = inspect_pawnio_installation();
+                    self.pawnio_status = PawnIoDriverStatus::from_load_state(&state);
+                    if self.platform.ec.is_none() {
+                        let timing = EcTimingConfig::from_app_config(&self.config);
+                        match EmbeddedController::open_with_timing(timing) {
+                            Ok(ec) => {
+                                self.platform.ec = Some(Arc::new(ec));
+                                self.ec_init_error = None;
+                                self.status_message =
+                                    "PawnIO EC driver connected — live EC telemetry active.".into();
+                                self.clear_warning();
+                                self.push_notification(
+                                    "PawnIO Connected",
+                                    "Embedded Controller driver is now active.",
+                                    false,
+                                );
+                                self.schedule_fast_repoll();
+                            }
+                            Err(e) => {
+                                let msg = e.to_string();
+                                self.ec_init_error = Some(msg.clone());
+                                self.status_message = format!("EC re-check: {}", msg);
+                            }
+                        }
+                    } else {
+                        self.status_message = self.pawnio_status.summary.clone();
+                    }
+                } else {
+                    self.pawnio_status = PawnIoDriverStatus::from_ec_availability(
+                        self.platform.ec.is_some(),
+                        self.ec_init_error.as_deref(),
+                    );
+                    self.status_message = self.pawnio_status.summary.clone();
                 }
             }
             ActorCommand::PowerEvent(ev) => match ev {
@@ -3332,15 +3496,16 @@ impl ActorRuntime {
                     };
                     self.update_seq = self.update_seq.saturating_add(1);
                     self.settings_sync_seq = self.settings_sync_seq.saturating_add(1);
-                    self.persist_config();
-                    self.status_message =
-                        "Offline Mode enabled — all outbound internet access blocked.".into();
-                    self.clear_warning();
-                    self.push_notification(
-                        "Offline Mode Enabled",
-                        "All outbound internet access is blocked. Manual and automatic update checks are disabled.",
-                        false,
-                    );
+                    if self.persist_config().is_ok() {
+                        self.status_message =
+                            "Offline Mode enabled — all outbound internet access blocked.".into();
+                        self.clear_warning();
+                        self.push_notification(
+                            "Offline Mode Enabled",
+                            "All outbound internet access is blocked. Manual and automatic update checks are disabled.",
+                            false,
+                        );
+                    }
                 } else {
                     self.config.network_offline_mode = false;
                     self.update_state.error = None;
@@ -3352,15 +3517,16 @@ impl ActorRuntime {
                     }
                     self.update_seq = self.update_seq.saturating_add(1);
                     self.settings_sync_seq = self.settings_sync_seq.saturating_add(1);
-                    self.persist_config();
-                    self.status_message =
-                        "Internet access restored for opt-in update checks.".into();
-                    self.clear_warning();
-                    self.push_notification(
-                        "Internet Access Restored",
-                        "Opt-in GitHub Releases update checks are available again.",
-                        false,
-                    );
+                    if self.persist_config().is_ok() {
+                        self.status_message =
+                            "Internet access restored for opt-in update checks.".into();
+                        self.clear_warning();
+                        self.push_notification(
+                            "Internet Access Restored",
+                            "Opt-in GitHub Releases update checks are available again.",
+                            false,
+                        );
+                    }
                 }
             }
             ActorCommand::CheckForUpdates { manual } => {
@@ -3456,7 +3622,7 @@ impl ActorRuntime {
                 match outcome {
                     Ok(UpdateCheckOutcome::UpToDate { latest_version, .. }) => {
                         self.config.auto_update_last_check_unix = current_unix_timestamp();
-                        self.persist_config();
+                        let _ = self.persist_config();
                         self.pending_release = None;
                         self.clear_available_update_fields();
                         self.update_state.error = None;
@@ -3483,7 +3649,7 @@ impl ActorRuntime {
                     }
                     Ok(UpdateCheckOutcome::UpdateAvailable(info)) => {
                         self.config.auto_update_last_check_unix = current_unix_timestamp();
-                        self.persist_config();
+                        let _ = self.persist_config();
                         if !manual
                             && !self.config.auto_update_skipped_tag.is_empty()
                             && self
@@ -3738,7 +3904,7 @@ impl ActorRuntime {
                 } else {
                     format!("Skipped update {}.", clean)
                 };
-                self.persist_config();
+                let _ = self.persist_config();
                 self.update_seq = self.update_seq.saturating_add(1);
             }
         }
@@ -4492,16 +4658,23 @@ impl ActorRuntime {
             ThermalPanicAction::EngageMaxFan => {
                 self.apply_fan_max(true, true);
                 let hot_c = max_temp_c.max(cpu_temp_c);
-                let msg = format!(
-                    "THERMAL PANIC ACTIVE: {}°C exceeded {}°C threshold — maximum cooling engaged.",
-                    hot_c, self.config.thermal_panic_temperature
+                let (title, msg) = format_thermal_panic_message(
+                    hot_c,
+                    self.config.thermal_panic_temperature,
+                    self.config.temperature_use_fahrenheit,
+                    &self.config,
                 );
                 self.set_warning(msg.clone());
-                self.push_notification("OmenMon — Thermal Panic", msg, true);
+                self.push_notification(title, msg, true);
             }
             ThermalPanicAction::Release => {
                 self.apply_fan_max(false, true);
-                let msg = "Temperature normalized — normal fan control restored.".to_string();
+                let msg = localized_msg(
+                    &self.config,
+                    "ThermalPanicCleared",
+                    "Temperature normalized — normal fan control restored.",
+                )
+                .to_string();
                 self.status_message = msg.clone();
                 self.push_notification("OmenMon — Thermal Panic Cleared", msg, false);
             }
@@ -4626,6 +4799,12 @@ impl ActorRuntime {
             bios_available: self.platform.bios.is_some(),
             ec_init_error: self.ec_init_error.clone(),
             bios_init_error: self.bios_init_error.clone(),
+            pawnio_status: self.pawnio_status.clone(),
+            config_path_display: self
+                .config_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
             has_max_fan_freeze: self.platform.has_max_fan_freeze(),
             is_transcend_14: self.platform.is_transcend_14(),
             fan_writable_ceiling: ceiling,
@@ -4665,6 +4844,7 @@ impl ActorRuntime {
             gpu_power: self.gpu_power.clone(),
             pl1_limit: self.pl1_limit,
             pl4_limit: self.pl4_limit,
+            plgpu_limit: self.plgpu_limit,
             memory_xmp_enabled: self.memory_xmp_enabled,
             memory_xmp_supported: self.memory_xmp_supported,
             idle_enabled: self.idle_enabled,
@@ -5871,7 +6051,11 @@ mod tests {
         );
 
         // PL1 > PL4 must be rejected without mutating stored limits
-        actor.send(ActorCommand::SetCpuPowerLimits { pl1: 120, pl4: 80 });
+        actor.send(ActorCommand::SetCpuPowerLimits {
+            pl1: 120,
+            pl4: 80,
+            plgpu: 45,
+        });
         let after_bad_pl = wait_snapshot(&snap_rx);
         assert!(after_bad_pl.last_warning.is_some());
         assert_eq!(after_bad_pl.pl1_limit, init.pl1_limit);
@@ -6036,7 +6220,11 @@ mod tests {
         assert!(s_idle.last_warning.is_some());
         assert!(!s_idle.idle_enabled);
 
-        actor2.send(ActorCommand::SetCpuPowerLimits { pl1: 50, pl4: 90 });
+        actor2.send(ActorCommand::SetCpuPowerLimits {
+            pl1: 50,
+            pl4: 90,
+            plgpu: 45,
+        });
         let s_pl = wait_snapshot(&rx2);
         assert!(s_pl.last_warning.is_some());
         assert_eq!(s_pl.pl1_limit, init2.pl1_limit);
@@ -6478,7 +6666,11 @@ mod tests {
 
         // PowerEvent::Resume triggers WMI event watcher reconnect via forward_wmi_events
         actor.send(ActorCommand::PowerEvent(PowerEvent::Resume));
-        let _ = wait_snapshot(&rx);
+        let resumed = wait_snapshot_until(&rx, Duration::from_secs(5), |s| {
+            eprintln!("[dbg] status={:?} warn={:?}", s.status_message, s.last_warning);
+            s.status_message.contains("System resumed")
+        });
+        eprintln!("[dbg] resumed status={}", resumed.status_message);
         let deadline = Instant::now() + Duration::from_secs(2);
         while wmi_src.reconnect_calls.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
@@ -6838,6 +7030,129 @@ mod tests {
         actor.send(ActorCommand::ForcePoll);
         let _ = wait_snapshot(&rx);
         assert_eq!(transport.call_count(), 1);
+        actor.shutdown();
+    }
+
+    #[test]
+    fn test_format_thermal_panic_message_celsius_fahrenheit_and_locale() {
+        let mut cfg = AppConfig::code_defaults();
+
+        let (title_c, body_c) = format_thermal_panic_message(92, 90, false, &cfg);
+        assert_eq!(title_c, "OmenMon: Thermal Panic");
+        assert!(body_c.contains("92°C"), "expected 92°C in: {}", body_c);
+        assert!(body_c.contains("90°C"), "expected 90°C in: {}", body_c);
+        assert!(!body_c.contains("°F"));
+
+        let (title_f, body_f) = format_thermal_panic_message(92, 90, true, &cfg);
+        assert_eq!(title_f, "OmenMon: Thermal Panic");
+        assert!(body_f.contains("198°F"), "expected 198°F in: {}", body_f);
+        assert!(body_f.contains("194°F"), "expected 194°F in: {}", body_f);
+        assert!(
+            !body_f.contains("°C"),
+            "Fahrenheit panic message must never hardcode °C: {}",
+            body_f
+        );
+
+        // Verify <Messages> localization override
+        cfg.messages
+            .insert("ThermalPanicTitle".into(), "Alerte Thermique".into());
+        let (title_loc, _) = format_thermal_panic_message(95, 90, false, &cfg);
+        assert_eq!(title_loc, "Alerte Thermique");
+    }
+
+    #[test]
+    fn test_actor_config_save_failure_shows_honest_error_not_saved() {
+        // Point config_path to an existing directory so atomic save_to_path fails deterministically.
+        let dir = TempDir::new().unwrap();
+        let ec = MockEc::new([0u8; 256]);
+        let bios = MockBios::new("8A4C");
+        let deps = make_test_deps("8A4C", ec, bios, Some(dir.path().to_path_buf()));
+
+        let (tx, rx) = mpsc::channel();
+        let actor = HardwareActor::spawn_with_deps(deps, move |s| {
+            let _ = tx.send(s);
+        });
+        let _ = wait_snapshot(&rx);
+
+        let mut patch = SettingsUpdate::from_config(&AppConfig::code_defaults());
+        patch.gui_stay_on_top = true;
+        actor.send(ActorCommand::UpdateSettings(patch));
+        let snap = wait_snapshot(&rx);
+
+        assert!(
+            snap.last_warning.is_some(),
+            "Write failure must surface a warning banner"
+        );
+        assert!(
+            !snap
+                .status_message
+                .contains("Settings saved to OmenMon.xml"),
+            "Write failure must NOT falsely claim Settings saved: {}",
+            snap.status_message
+        );
+        assert!(
+            snap.status_message
+                .to_ascii_lowercase()
+                .contains("failed to save"),
+            "Status message should honestly report save failure: {}",
+            snap.status_message
+        );
+
+        // Also test SetAdvancedMode save failure honesty
+        actor.send(ActorCommand::SetAdvancedMode(true));
+        let adv = wait_snapshot(&rx);
+        assert!(adv.last_warning.is_some());
+        assert!(
+            adv.status_message
+                .to_ascii_lowercase()
+                .contains("failed to save"),
+            "Advanced mode save failure must be reported honestly: {}",
+            adv.status_message
+        );
+
+        actor.shutdown();
+    }
+
+    #[test]
+    fn test_actor_set_cpu_power_limits_passes_plgpu_and_validates_bounds() {
+        let ec = MockEc::new([0u8; 256]);
+        let bios = MockBios::new("8A4C");
+        let deps = make_test_deps("8A4C", ec, bios, None);
+
+        let (tx, rx) = mpsc::channel();
+        let actor = HardwareActor::spawn_with_deps(deps, move |s| {
+            let _ = tx.send(s);
+        });
+        let _ = wait_snapshot(&rx);
+
+        // plgpu > pl4 must be rejected cleanly
+        actor.send(ActorCommand::SetCpuPowerLimits {
+            pl1: 45,
+            pl4: 65,
+            plgpu: 80,
+        });
+        let rejected = wait_snapshot(&rx);
+        assert!(
+            rejected
+                .last_warning
+                .as_deref()
+                .is_some_and(|w| w.contains("Concurrent GPU PL")),
+            "Expected Concurrent GPU PL validation warning, got: {:?}",
+            rejected.last_warning
+        );
+
+        // Valid PL1/PL4/PLGPU succeeds and updates snapshot
+        actor.send(ActorCommand::SetCpuPowerLimits {
+            pl1: 45,
+            pl4: 90,
+            plgpu: 55,
+        });
+        let applied = wait_snapshot(&rx);
+        assert_eq!(applied.pl1_limit, 45);
+        assert_eq!(applied.pl4_limit, 90);
+        assert_eq!(applied.plgpu_limit, 55);
+        assert!(applied.status_message.contains("PL+GPU=55W"));
+
         actor.shutdown();
     }
 }

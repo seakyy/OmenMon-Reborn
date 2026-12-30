@@ -1,0 +1,11 @@
+# OmenMon-Reborn Rust Toolchain Configuration
+# Requires Rust Edition 2024 (MSRV: Rust 1.85.0+).
+# Uses the `stable` channel with required formatting/linting components so CI and
+# local developer checkouts stay aligned without triggering unexpected toolchain
+# downloads in offline environments.
+
+[toolchain]
+channel = "stable"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
+targets = ["x86_64-pc-windows-msvc"]

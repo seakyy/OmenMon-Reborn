@@ -1,7 +1,7 @@
 use crate::args::ProgArgs;
 use crate::commands::CliContext;
 use crate::error::{CliError, CliResult};
-use crate::format::create_styled_table;
+use crate::format::create_styled_table_with_color;
 use comfy_table::Cell;
 use omenmon_core::config::AppConfig;
 use omenmon_core::hw::fan_program::{FanProgramRunner, TickOutcome};
@@ -16,36 +16,26 @@ use std::time::Duration;
 /// aborting and restoring baseline fan control.
 pub const MAX_CONSECUTIVE_PROG_ERRORS: u32 = 5;
 
-fn parse_runner_status_metrics(msg: &str) -> Option<(u8, u8, u8, u8)> {
-    // Matches `FanProgramRunner::update`:
-    // "CPU {:02} C GPU {:02} C Fans {:02}, {:02}"
-    let after_cpu = msg.strip_prefix("CPU ")?;
-    let (cpu_s, rest) = after_cpu.split_once(" C GPU ")?;
-    let (gpu_s, fans_s) = rest.split_once(" C Fans ")?;
-    let (c_lvl_s, g_lvl_s) = fans_s.split_once(',')?;
-    Some((
-        cpu_s.trim().parse().ok()?,
-        gpu_s.trim().parse().ok()?,
-        c_lvl_s.trim().parse().ok()?,
-        g_lvl_s.trim().parse().ok()?,
-    ))
-}
-
 /// Extracts the initial `TickOutcome` already executed by `FanProgramRunner::run()`
-/// without issuing a duplicate `runner.update()` hardware write.
+/// directly from `runner.last_outcome()` (or structured `ProgramStatusEvent` fields)
+/// without issuing a duplicate `runner.update()` hardware write or parsing status text.
 fn initial_outcome_from_runner(runner: &FanProgramRunner) -> TickOutcome {
+    if let Some(outcome) = runner.last_outcome() {
+        return outcome.clone();
+    }
     let Some(status) = runner.last_status() else {
         return TickOutcome::default();
     };
-    let Some((cpu_temp, gpu_temp, cpu_level, gpu_level)) =
-        parse_runner_status_metrics(&status.message)
-    else {
-        return TickOutcome {
-            applied: true,
-            status: Some(status.clone()),
-            ..Default::default()
-        };
-    };
+    let cpu_temp = status
+        .cpu_temp
+        .and_then(|t| u8::try_from(t).ok())
+        .unwrap_or(0);
+    let gpu_temp = status
+        .gpu_temp
+        .and_then(|t| u8::try_from(t).ok())
+        .unwrap_or(0);
+    let cpu_level = status.fan1_level.unwrap_or(0);
+    let gpu_level = status.fan2_level.unwrap_or(0);
     let (effective_cpu_temp, effective_gpu_temp) = if runner.config().fan_program_shared_temperature
     {
         let shared = cpu_temp.max(gpu_temp);
@@ -168,8 +158,10 @@ fn split_export_spec(spec: &str) -> CliResult<(&str, &str)> {
 }
 
 fn list_programs(ctx: &mut CliContext) -> CliResult<Value> {
-    let mut table =
-        create_styled_table(&["Program", "Role", "Fan Mode", "GPU Power", "Curve Points"]);
+    let mut table = create_styled_table_with_color(
+        &["Program", "Role", "Fan Mode", "GPU Power", "Curve Points"],
+        ctx.color,
+    );
     let mut list_json = Vec::new();
 
     for (name, prog) in &ctx.config.fan_programs {
@@ -833,5 +825,44 @@ mod tests {
             *bios2.fan_mode.lock().unwrap(),
             omenmon_core::hw::bios_types::FanMode::Default
         );
+    }
+
+    #[test]
+    fn test_initial_outcome_from_runner_uses_structured_fields_not_text_parsing() {
+        let mut regs = [0u8; 256];
+        regs[0x57] = 72; // CPU = 72 C
+        regs[0xB7] = 64; // GPU = 64 C
+        let ec = MockEc::new(regs);
+        let bios = MockBios::new("8BCD");
+        let wmi = MockWmi::new("8BCD", "SER");
+        let cfg = AppConfig::default();
+
+        let mut ctx = CliContext::mock(
+            MockTaskBackend::new(),
+            Box::new(SharedBuffer::new()),
+            Box::new(SharedBuffer::new()),
+        )
+        .with_bios(Some(bios))
+        .with_ec(Some(ec))
+        .with_wmi(Some(wmi))
+        .with_config(cfg.clone())
+        .with_clock(InstantClock::new());
+
+        let platform = ctx.build_platform();
+        let mut runner = FanProgramRunner::new(cfg, InstantClock::new());
+        assert!(runner.run(&platform, "Power", false).unwrap());
+
+        let last_outcome = runner.last_outcome().expect("runner exposes last_outcome");
+        let status = runner.last_status().expect("runner exposes last_status");
+        assert_eq!(status.cpu_temp, Some(72));
+        assert_eq!(status.gpu_temp, Some(64));
+
+        let extracted = initial_outcome_from_runner(&runner);
+        assert_eq!(extracted.cpu_temp, last_outcome.cpu_temp);
+        assert_eq!(extracted.gpu_temp, last_outcome.gpu_temp);
+        assert_eq!(extracted.cpu_level, last_outcome.cpu_level);
+        assert_eq!(extracted.gpu_level, last_outcome.gpu_level);
+        assert_eq!(extracted.cpu_temp, 72);
+        assert_eq!(extracted.gpu_temp, 64);
     }
 }

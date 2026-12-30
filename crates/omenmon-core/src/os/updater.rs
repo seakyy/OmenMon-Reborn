@@ -15,6 +15,9 @@
 
 use crate::config::AppConfig;
 use crate::error::OmenError;
+use crate::os::security::{
+    AuthenticodeStatus, create_private_directory, verify_authenticode_signature,
+};
 use crate::os::sha256;
 use serde::Deserialize;
 use std::cmp::Ordering as CmpOrdering;
@@ -24,7 +27,7 @@ use std::fmt;
 use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, GetLastError};
 use windows::Win32::Networking::WinHttp::{
@@ -66,6 +69,8 @@ const ALLOWED_GITHUB_PREFIX: &str = "/seakyy/OmenMon-Reborn/releases/";
 const MAX_REDIRECT_HEADER_BYTES: u32 = 16 * 1024;
 const READ_CHUNK_SIZE: usize = 64 * 1024;
 
+static UPDATE_STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
 pub enum UpdateError {
     #[error("Offline Mode is enabled; all outbound network access is blocked")]
@@ -94,6 +99,8 @@ pub enum UpdateError {
         expected: String,
         actual: String,
     },
+    #[error("Authenticode signature verification failed: {0}")]
+    SignatureVerificationFailed(String),
     #[error("Release is missing required asset '{0}'")]
     MissingAsset(String),
     #[error("Installation directory is not writable: {0}")]
@@ -1245,37 +1252,63 @@ impl<T: UpdateTransport> UpdaterService<T> {
             })?;
         probe_directory_writable(exe_dir)?;
 
-        // 2. Locate and allowlist-validate required assets.
+        // 2. Determine whether `current_exe` is the CLI (`omenmon.exe`) or GUI (`omenmon-gui.exe`)
+        //    binary so invoking the updater from either binary updates both safely without
+        //    overwriting CLI with GUI or colliding on the sibling path.
+        let primary_is_cli = is_cli_binary_path(current_exe);
         let checksums_asset = release
             .find_asset(CHECKSUMS_ASSET_NAME)
             .ok_or(UpdateError::MissingChecksums)?;
-        let gui_asset = release
-            .find_asset(GUI_BINARY_ASSET_NAME)
-            .ok_or_else(|| UpdateError::MissingAsset(GUI_BINARY_ASSET_NAME.into()))?;
-
         validate_update_url(&checksums_asset.download_url)?;
-        validate_update_url(&gui_asset.download_url)?;
-
-        let cli_exe_path = exe_dir.join(CLI_BINARY_ASSET_NAME);
-        let cli_asset = if cli_exe_path.exists() {
-            release.find_asset(CLI_BINARY_ASSET_NAME)
-        } else {
-            None
-        };
-        if let Some(cli) = cli_asset {
-            validate_update_url(&cli.download_url)?;
-        }
-
         if checksums_asset.size > MAX_CHECKSUMS_BYTES as u64 {
             return Err(UpdateError::ResponseTooLarge(MAX_CHECKSUMS_BYTES));
         }
-        if gui_asset.size > MAX_BINARY_ASSET_BYTES as u64 {
-            return Err(UpdateError::ResponseTooLarge(MAX_BINARY_ASSET_BYTES));
+
+        let (gui_target, gui_asset, cli_target, cli_asset) = if primary_is_cli {
+            let cli_asset = release
+                .find_asset(CLI_BINARY_ASSET_NAME)
+                .ok_or_else(|| UpdateError::MissingAsset(CLI_BINARY_ASSET_NAME.into()))?;
+            let sibling_gui = exe_dir.join(GUI_BINARY_ASSET_NAME);
+            let gui_asset = if sibling_gui.exists() {
+                release.find_asset(GUI_BINARY_ASSET_NAME)
+            } else {
+                None
+            };
+            (
+                gui_asset.map(|_| sibling_gui),
+                gui_asset,
+                Some(current_exe.to_path_buf()),
+                Some(cli_asset),
+            )
+        } else {
+            let gui_asset = release
+                .find_asset(GUI_BINARY_ASSET_NAME)
+                .ok_or_else(|| UpdateError::MissingAsset(GUI_BINARY_ASSET_NAME.into()))?;
+            let sibling_cli = exe_dir.join(CLI_BINARY_ASSET_NAME);
+            let cli_asset = if sibling_cli.exists() {
+                release.find_asset(CLI_BINARY_ASSET_NAME)
+            } else {
+                None
+            };
+            (
+                Some(current_exe.to_path_buf()),
+                Some(gui_asset),
+                cli_asset.map(|_| sibling_cli),
+                cli_asset,
+            )
+        };
+
+        if let Some(gui) = gui_asset {
+            validate_update_url(&gui.download_url)?;
+            if gui.size > MAX_BINARY_ASSET_BYTES as u64 {
+                return Err(UpdateError::ResponseTooLarge(MAX_BINARY_ASSET_BYTES));
+            }
         }
-        if let Some(cli) = cli_asset
-            && cli.size > MAX_BINARY_ASSET_BYTES as u64
-        {
-            return Err(UpdateError::ResponseTooLarge(MAX_BINARY_ASSET_BYTES));
+        if let Some(cli) = cli_asset {
+            validate_update_url(&cli.download_url)?;
+            if cli.size > MAX_BINARY_ASSET_BYTES as u64 {
+                return Err(UpdateError::ResponseTooLarge(MAX_BINARY_ASSET_BYTES));
+            }
         }
 
         // 3. Download and parse SHA256SUMS.txt.
@@ -1305,9 +1338,15 @@ impl<T: UpdateTransport> UpdaterService<T> {
             .map_err(|e| UpdateError::Parse(format!("SHA256SUMS.txt is not valid UTF-8: {}", e)))?;
         let checksums = parse_sha256sums(&checksums_text)?;
 
-        let expected_gui_sha = lookup_checksum_case_insensitive(&checksums, GUI_BINARY_ASSET_NAME)
-            .ok_or(UpdateError::MissingChecksums)?
-            .to_string();
+        let expected_gui_sha = if gui_asset.is_some() {
+            Some(
+                lookup_checksum_case_insensitive(&checksums, GUI_BINARY_ASSET_NAME)
+                    .ok_or(UpdateError::MissingChecksums)?
+                    .to_string(),
+            )
+        } else {
+            None
+        };
         let expected_cli_sha = if cli_asset.is_some() {
             Some(
                 lookup_checksum_case_insensitive(&checksums, CLI_BINARY_ASSET_NAME)
@@ -1318,7 +1357,7 @@ impl<T: UpdateTransport> UpdaterService<T> {
             None
         };
 
-        // 4. Download omenmon-gui.exe (+ optional sibling omenmon.exe).
+        // 4. Download required binary + optional sibling binary.
         if policy.offline_mode {
             return Err(UpdateError::OfflineModeEnabled);
         }
@@ -1326,35 +1365,40 @@ impl<T: UpdateTransport> UpdaterService<T> {
             return Err(UpdateError::Cancelled);
         }
 
-        let has_cli = cli_asset.is_some();
-        let gui_pct_start: u8 = 10;
-        let gui_pct_span: u8 = if has_cli { 50 } else { 70 };
-        on_progress(UpdateProgress {
-            stage: UpdateStage::DownloadingBinary,
-            message: format!("Downloading {}...", GUI_BINARY_ASSET_NAME),
-            bytes_downloaded: 0,
-            total_bytes: (gui_asset.size > 0).then_some(gui_asset.size),
-            percent: gui_pct_start,
-        });
-
-        let gui_bytes = self.transport.get_bytes(
-            &gui_asset.download_url,
-            "application/octet-stream",
-            policy,
-            MAX_BINARY_ASSET_BYTES,
-            cancel,
-            &mut |dl, total| {
-                let effective_total = total.or((gui_asset.size > 0).then_some(gui_asset.size));
-                let pct = compute_stage_percent(gui_pct_start, gui_pct_span, dl, effective_total);
-                on_progress(UpdateProgress {
-                    stage: UpdateStage::DownloadingBinary,
-                    message: format!("Downloading {}...", GUI_BINARY_ASSET_NAME),
-                    bytes_downloaded: dl,
-                    total_bytes: effective_total,
-                    percent: pct,
-                });
-            },
-        )?;
+        let both_present = gui_asset.is_some() && cli_asset.is_some();
+        let gui_bytes = if let Some(gui) = gui_asset {
+            let gui_pct_start: u8 = 10;
+            let gui_pct_span: u8 = if both_present { 50 } else { 70 };
+            on_progress(UpdateProgress {
+                stage: UpdateStage::DownloadingBinary,
+                message: format!("Downloading {}...", GUI_BINARY_ASSET_NAME),
+                bytes_downloaded: 0,
+                total_bytes: (gui.size > 0).then_some(gui.size),
+                percent: gui_pct_start,
+            });
+            let bytes = self.transport.get_bytes(
+                &gui.download_url,
+                "application/octet-stream",
+                policy,
+                MAX_BINARY_ASSET_BYTES,
+                cancel,
+                &mut |dl, total| {
+                    let effective_total = total.or((gui.size > 0).then_some(gui.size));
+                    let pct =
+                        compute_stage_percent(gui_pct_start, gui_pct_span, dl, effective_total);
+                    on_progress(UpdateProgress {
+                        stage: UpdateStage::DownloadingBinary,
+                        message: format!("Downloading {}...", GUI_BINARY_ASSET_NAME),
+                        bytes_downloaded: dl,
+                        total_bytes: effective_total,
+                        percent: pct,
+                    });
+                },
+            )?;
+            Some(bytes)
+        } else {
+            None
+        };
 
         let cli_bytes = if let Some(cli) = cli_asset {
             if policy.offline_mode {
@@ -1363,8 +1407,8 @@ impl<T: UpdateTransport> UpdaterService<T> {
             if cancel.load(Ordering::Acquire) {
                 return Err(UpdateError::Cancelled);
             }
-            let cli_pct_start: u8 = 60;
-            let cli_pct_span: u8 = 20;
+            let cli_pct_start: u8 = if both_present { 60 } else { 10 };
+            let cli_pct_span: u8 = if both_present { 20 } else { 70 };
             on_progress(UpdateProgress {
                 stage: UpdateStage::DownloadingBinary,
                 message: format!("Downloading {}...", CLI_BINARY_ASSET_NAME),
@@ -1396,6 +1440,12 @@ impl<T: UpdateTransport> UpdaterService<T> {
             None
         };
 
+        let primary_bytes_len = if primary_is_cli {
+            cli_bytes.as_ref().map(|b| b.len()).unwrap_or(0)
+        } else {
+            gui_bytes.as_ref().map(|b| b.len()).unwrap_or(0)
+        } as u64;
+
         // 5. Verify CNG SHA-256 + PE "MZ" header + minimum PE size.
         if cancel.load(Ordering::Acquire) {
             return Err(UpdateError::Cancelled);
@@ -1403,17 +1453,20 @@ impl<T: UpdateTransport> UpdaterService<T> {
         on_progress(UpdateProgress {
             stage: UpdateStage::VerifyingChecksum,
             message: "Verifying SHA-256 cryptographic checksums...".into(),
-            bytes_downloaded: gui_bytes.len() as u64,
-            total_bytes: Some(gui_bytes.len() as u64),
+            bytes_downloaded: primary_bytes_len,
+            total_bytes: Some(primary_bytes_len),
             percent: 85,
         });
 
-        let verified_gui_sha = verify_binary_payload(
-            GUI_BINARY_ASSET_NAME,
-            &gui_bytes,
-            &expected_gui_sha,
-            min_pe_bytes,
-        )?;
+        let verified_gui_sha = match (&gui_bytes, &expected_gui_sha) {
+            (Some(bytes), Some(expected)) => Some(verify_binary_payload(
+                GUI_BINARY_ASSET_NAME,
+                bytes,
+                expected,
+                min_pe_bytes,
+            )?),
+            _ => None,
+        };
         let verified_cli_sha = match (&cli_bytes, &expected_cli_sha) {
             (Some(bytes), Some(expected)) => Some(verify_binary_payload(
                 CLI_BINARY_ASSET_NAME,
@@ -1424,32 +1477,55 @@ impl<T: UpdateTransport> UpdaterService<T> {
             _ => None,
         };
 
-        // 6. Stage verified binaries to temp files with flush & sync_all.
+        // 6. Stage verified binaries into a freshly created unique owner+SYSTEM-only temp
+        //    directory (`create_private_directory` + `create_new(true)`) to eliminate
+        //    symlink/hardlink TOCTOU races in user-writable portable folders.
         if cancel.load(Ordering::Acquire) {
             return Err(UpdateError::Cancelled);
         }
         on_progress(UpdateProgress {
             stage: UpdateStage::Staging,
             message: "Staging verified executables...".into(),
-            bytes_downloaded: gui_bytes.len() as u64,
-            total_bytes: Some(gui_bytes.len() as u64),
+            bytes_downloaded: primary_bytes_len,
+            total_bytes: Some(primary_bytes_len),
             percent: 90,
         });
 
-        let gui_stage_path = exe_dir.join(".omenmon-gui.exe.update.new");
-        let cli_stage_path = exe_dir.join(".omenmon.exe.update.new");
+        let stage_dir = allocate_private_stage_dir(exe_dir)?;
+        let mut cleanup_guard = TempCleanupGuard::with_dir(stage_dir.clone());
 
-        let mut cleanup_guard = TempCleanupGuard::default();
-        write_and_sync_file(&gui_stage_path, &gui_bytes)?;
-        cleanup_guard.track(gui_stage_path.clone());
-
-        let staged_cli = if let Some(bytes) = &cli_bytes {
-            write_and_sync_file(&cli_stage_path, bytes)?;
-            cleanup_guard.track(cli_stage_path.clone());
-            Some((cli_exe_path.clone(), cli_stage_path.clone()))
-        } else {
-            None
+        let staged_gui = match (&gui_target, &gui_bytes) {
+            (Some(target), Some(bytes)) => {
+                let stage_path = stage_dir.join("omenmon-gui.exe.new");
+                write_and_sync_new_file(&stage_path, bytes)?;
+                cleanup_guard.track(stage_path.clone());
+                Some((target.clone(), stage_path))
+            }
+            _ => None,
         };
+
+        let staged_cli = match (&cli_target, &cli_bytes) {
+            (Some(target), Some(bytes)) => {
+                let stage_path = stage_dir.join("omenmon.exe.new");
+                write_and_sync_new_file(&stage_path, bytes)?;
+                cleanup_guard.track(stage_path.clone());
+                Some((target.clone(), stage_path))
+            }
+            _ => None,
+        };
+
+        // 6b. Authenticode downgrade protection (`WinVerifyTrust`): if the currently running
+        //     binary is validly signed, require all downloaded binaries to also carry a valid
+        //     Authenticode signature.
+        let current_sig = verify_authenticode_signature(current_exe);
+        if let Some((_, ref gui_stage)) = staged_gui {
+            let staged_sig = verify_authenticode_signature(gui_stage);
+            verify_authenticode_downgrade_policy(current_sig, staged_sig, GUI_BINARY_ASSET_NAME)?;
+        }
+        if let Some((_, ref cli_stage)) = staged_cli {
+            let staged_sig = verify_authenticode_signature(cli_stage);
+            verify_authenticode_downgrade_policy(current_sig, staged_sig, CLI_BINARY_ASSET_NAME)?;
+        }
 
         if cancel.load(Ordering::Acquire) {
             return Err(UpdateError::Cancelled);
@@ -1459,49 +1535,124 @@ impl<T: UpdateTransport> UpdaterService<T> {
         on_progress(UpdateProgress {
             stage: UpdateStage::Swapping,
             message: "Applying atomic binary update...".into(),
-            bytes_downloaded: gui_bytes.len() as u64,
-            total_bytes: Some(gui_bytes.len() as u64),
+            bytes_downloaded: primary_bytes_len,
+            total_bytes: Some(primary_bytes_len),
             percent: 95,
         });
 
-        let gui_backup_path = backup_path_for(current_exe);
-        let cli_backup_path = staged_cli
-            .as_ref()
-            .map(|(cli_path, _)| backup_path_for(cli_path));
+        let gui_backup_path = staged_gui.as_ref().map(|(p, _)| backup_path_for(p));
+        let cli_backup_path = staged_cli.as_ref().map(|(p, _)| backup_path_for(p));
 
-        swap_staged_binaries(
-            current_exe,
-            &gui_stage_path,
-            &gui_backup_path,
-            staged_cli.as_ref().zip(cli_backup_path.as_ref()).map(
-                |((cli_cur, cli_stage), cli_bak)| {
-                    (cli_cur.as_path(), cli_stage.as_path(), cli_bak.as_path())
-                },
-            ),
-            move_file_replace_win32,
-        )?;
+        if primary_is_cli {
+            let (cli_cur, cli_stage) = staged_cli
+                .as_ref()
+                .ok_or_else(|| UpdateError::MissingAsset(CLI_BINARY_ASSET_NAME.into()))?;
+            let cli_bak = cli_backup_path
+                .as_ref()
+                .ok_or_else(|| UpdateError::MissingAsset(CLI_BINARY_ASSET_NAME.into()))?;
+            swap_staged_binaries(
+                cli_cur.as_path(),
+                cli_stage.as_path(),
+                cli_bak.as_path(),
+                staged_gui.as_ref().zip(gui_backup_path.as_ref()).map(
+                    |((gui_cur, gui_stage), gui_bak)| {
+                        (gui_cur.as_path(), gui_stage.as_path(), gui_bak.as_path())
+                    },
+                ),
+                move_file_replace_win32,
+            )?;
+        } else {
+            let (gui_cur, gui_stage) = staged_gui
+                .as_ref()
+                .ok_or_else(|| UpdateError::MissingAsset(GUI_BINARY_ASSET_NAME.into()))?;
+            let gui_bak = gui_backup_path
+                .as_ref()
+                .ok_or_else(|| UpdateError::MissingAsset(GUI_BINARY_ASSET_NAME.into()))?;
+            swap_staged_binaries(
+                gui_cur.as_path(),
+                gui_stage.as_path(),
+                gui_bak.as_path(),
+                staged_cli.as_ref().zip(cli_backup_path.as_ref()).map(
+                    |((cli_cur, cli_stage), cli_bak)| {
+                        (cli_cur.as_path(), cli_stage.as_path(), cli_bak.as_path())
+                    },
+                ),
+                move_file_replace_win32,
+            )?;
+        }
 
-        cleanup_guard.disarm();
+        cleanup_guard.disarm_files();
+        drop(cleanup_guard);
 
         on_progress(UpdateProgress {
             stage: UpdateStage::Completed,
             message: format!("Update {} installed. Restart to launch.", release.tag_name),
-            bytes_downloaded: gui_bytes.len() as u64,
-            total_bytes: Some(gui_bytes.len() as u64),
+            bytes_downloaded: primary_bytes_len,
+            total_bytes: Some(primary_bytes_len),
             percent: 100,
         });
 
         Ok(StagedUpdateResult {
             release_tag: release.tag_name.clone(),
             version: release.version.clone(),
-            updated_gui_exe: current_exe.to_path_buf(),
-            backup_gui_exe: gui_backup_path,
+            updated_gui_exe: staged_gui.map(|(p, _)| p).unwrap_or_default(),
+            backup_gui_exe: gui_backup_path.unwrap_or_default(),
             updated_cli_exe: staged_cli.map(|(p, _)| p),
             backup_cli_exe: cli_backup_path,
-            gui_sha256: verified_gui_sha,
+            gui_sha256: verified_gui_sha.unwrap_or_default(),
             cli_sha256: verified_cli_sha,
         })
     }
+}
+
+/// Returns `true` when `exe_path` refers to the CLI binary (`omenmon.exe`) rather than
+/// `omenmon-gui.exe`.
+pub fn is_cli_binary_path(exe_path: &Path) -> bool {
+    exe_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("omenmon"))
+}
+
+/// Enforces Authenticode signature downgrade protection:
+/// - If the currently running executable is validly signed (`ValidSigned`), every downloaded
+///   binary MUST also pass `WinVerifyTrust` (`ValidSigned`).
+/// - Even when running an unsigned community/dev build, explicitly tampered or distrusted
+///   signatures (`TRUST_E_BAD_DIGEST`, `TRUST_E_EXPLICIT_DISTRUST`, `CERT_E_REVOKED`,
+///   `CERT_E_UNTRUSTEDROOT`, `TRUST_E_FAIL`) are rejected.
+pub fn verify_authenticode_downgrade_policy(
+    current_status: AuthenticodeStatus,
+    staged_status: AuthenticodeStatus,
+    asset_name: &str,
+) -> std::result::Result<(), UpdateError> {
+    const EXPLICIT_TAMPER_CODES: &[u32] = &[
+        0x8009_6010, // TRUST_E_BAD_DIGEST
+        0x800B_0111, // TRUST_E_EXPLICIT_DISTRUST
+        0x800B_010C, // CERT_E_REVOKED
+        0x800B_0109, // CERT_E_UNTRUSTEDROOT
+        0x800B_010B, // TRUST_E_FAIL
+    ];
+
+    if let AuthenticodeStatus::InvalidOrUntrusted(hr) = staged_status
+        && EXPLICIT_TAMPER_CODES.contains(&hr)
+    {
+        return Err(UpdateError::SignatureVerificationFailed(format!(
+            "Downloaded '{}' failed Authenticode integrity verification (0x{:08X})",
+            asset_name, hr
+        )));
+    }
+
+    if current_status == AuthenticodeStatus::ValidSigned
+        && staged_status != AuthenticodeStatus::ValidSigned
+    {
+        return Err(UpdateError::SignatureVerificationFailed(format!(
+            "Refusing signed-to-unsigned downgrade for '{}': current binary is validly signed, \
+             but downloaded binary verification returned {:?}",
+            asset_name, staged_status
+        )));
+    }
+
+    Ok(())
 }
 
 /// Removes leftover `*.exe.old` and `.omenmon-*.update.*` update staging artifacts in `exe_dir`.
@@ -1516,18 +1667,19 @@ pub fn cleanup_old_update_artifacts(exe_dir: &Path) {
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
-        if !file_type.is_file() {
-            continue;
-        }
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
             continue;
         };
         let lower = name_str.to_ascii_lowercase();
-        let is_old_backup = lower.ends_with(".exe.old");
-        let is_update_temp = lower.starts_with(".omenmon-") && lower.contains(".update.");
-        if is_old_backup || is_update_temp {
+        let is_old_backup = file_type.is_file() && lower.ends_with(".exe.old");
+        let is_update_temp_file =
+            file_type.is_file() && lower.starts_with(".omenmon-") && lower.contains(".update.");
+        let is_update_stage_dir = file_type.is_dir() && lower.starts_with(".omenmon-stage.update.");
+        if is_old_backup || is_update_temp_file {
             let _ = std::fs::remove_file(entry.path());
+        } else if is_update_stage_dir {
+            let _ = std::fs::remove_dir_all(entry.path());
         }
     }
 }
@@ -1626,11 +1778,36 @@ fn probe_directory_writable(dir: &Path) -> std::result::Result<(), UpdateError> 
     }
 }
 
-fn write_and_sync_file(path: &Path, bytes: &[u8]) -> std::result::Result<(), UpdateError> {
+fn allocate_private_stage_dir(exe_dir: &Path) -> std::result::Result<PathBuf, UpdateError> {
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    for _ in 0..16 {
+        let seq = UPDATE_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = exe_dir.join(format!(".omenmon-stage.update.{}.{}.{}", pid, nanos, seq));
+        match create_private_directory(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(UpdateError::Io(format!(
+                    "Failed to create private update staging directory '{}': {}",
+                    candidate.display(),
+                    e
+                )));
+            }
+        }
+    }
+    Err(UpdateError::Io(
+        "Failed to allocate unique private update staging directory after 16 attempts".into(),
+    ))
+}
+
+fn write_and_sync_new_file(path: &Path, bytes: &[u8]) -> std::result::Result<(), UpdateError> {
     let mut file = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .open(path)
         .map_err(|e| UpdateError::Io(format!("Failed to create '{}': {}", path.display(), e)))?;
     let write_res = (|| -> std::io::Result<()> {
@@ -1718,27 +1895,39 @@ where
 
 #[derive(Default)]
 struct TempCleanupGuard {
+    stage_dir: Option<PathBuf>,
     paths: Vec<PathBuf>,
-    armed: bool,
+    armed_files: bool,
 }
 
 impl TempCleanupGuard {
-    fn track(&mut self, path: PathBuf) {
-        self.paths.push(path);
-        self.armed = true;
+    fn with_dir(dir: PathBuf) -> Self {
+        Self {
+            stage_dir: Some(dir),
+            paths: Vec::new(),
+            armed_files: false,
+        }
     }
 
-    fn disarm(&mut self) {
-        self.armed = false;
+    fn track(&mut self, path: PathBuf) {
+        self.paths.push(path);
+        self.armed_files = true;
+    }
+
+    fn disarm_files(&mut self) {
+        self.armed_files = false;
     }
 }
 
 impl Drop for TempCleanupGuard {
     fn drop(&mut self) {
-        if self.armed {
+        if self.armed_files {
             for path in &self.paths {
                 let _ = std::fs::remove_file(path);
             }
+        }
+        if let Some(ref dir) = self.stage_dir {
+            let _ = std::fs::remove_dir(dir);
         }
     }
 }
@@ -2518,5 +2707,169 @@ mod tests {
         assert_eq!(std::fs::read(&cli_cur).unwrap(), b"OLD_CLI_2");
         assert!(!gui_bak.exists());
         assert!(!cli_bak.exists());
+    }
+
+    #[test]
+    fn test_cli_binary_identity_updates_cli_and_optional_sibling_gui() {
+        assert!(is_cli_binary_path(Path::new(r"C:\OmenMon\omenmon.exe")));
+        assert!(is_cli_binary_path(Path::new(r"C:\OmenMon\OMENMON.EXE")));
+        assert!(!is_cli_binary_path(Path::new(
+            r"C:\OmenMon\omenmon-gui.exe"
+        )));
+
+        let make_fake_pe = |len: usize, fill: u8| -> Vec<u8> {
+            let mut buf = vec![fill; len];
+            buf[0] = b'M';
+            buf[1] = b'Z';
+            buf
+        };
+
+        let old_cli = make_fake_pe(512, 0x11);
+        let new_cli = make_fake_pe(512, 0x22);
+        let old_gui = make_fake_pe(512, 0x33);
+        let new_gui = make_fake_pe(512, 0x44);
+        let new_cli_sha = sha256::sha256_hex(&new_cli).unwrap();
+        let new_gui_sha = sha256::sha256_hex(&new_gui).unwrap();
+
+        let sums_url =
+            "https://github.com/seakyy/OmenMon-Reborn/releases/download/v2.0.2/SHA256SUMS.txt";
+        let gui_url = "https://objects.githubusercontent.com/release/omenmon-gui.exe";
+        let cli_url = "https://release-assets.githubusercontent.com/release/omenmon.exe";
+        let sums_content = format!(
+            "{}  omenmon-gui.exe\r\n{}  omenmon.exe\r\n",
+            new_gui_sha, new_cli_sha
+        );
+
+        let release = UpdateReleaseInfo {
+            tag_name: "v2.0.2".into(),
+            name: "v2.0.2".into(),
+            version: SemVer::parse("2.0.2").unwrap(),
+            prerelease: false,
+            html_url: "https://github.com/seakyy/OmenMon-Reborn/releases/tag/v2.0.2".into(),
+            published_at: "2026-12-29T00:00:00Z".into(),
+            body: "CLI updater test".into(),
+            assets: vec![
+                ReleaseAsset {
+                    name: CHECKSUMS_ASSET_NAME.into(),
+                    download_url: sums_url.into(),
+                    size: sums_content.len() as u64,
+                },
+                ReleaseAsset {
+                    name: GUI_BINARY_ASSET_NAME.into(),
+                    download_url: gui_url.into(),
+                    size: new_gui.len() as u64,
+                },
+                ReleaseAsset {
+                    name: CLI_BINARY_ASSET_NAME.into(),
+                    download_url: cli_url.into(),
+                    size: new_cli.len() as u64,
+                },
+            ],
+        };
+
+        // Case 1: Solo CLI (`omenmon.exe` without sibling GUI) -> updates CLI only, never writes GUI bytes to CLI.
+        let solo_dir = TempDir::new().unwrap();
+        let solo_cli = solo_dir.path().join("omenmon.exe");
+        std::fs::write(&solo_cli, &old_cli).unwrap();
+        let transport1 = MockTransport::new()
+            .with_response(sums_url, sums_content.as_bytes())
+            .with_response(gui_url, new_gui.clone())
+            .with_response(cli_url, new_cli.clone());
+        let svc1 = UpdaterService::new(transport1);
+        let cancel = AtomicBool::new(false);
+        let res1 = svc1
+            .download_verify_and_install_with_min_size(
+                &release,
+                &solo_cli,
+                NetworkPolicy::ONLINE,
+                &cancel,
+                256,
+                |_| {},
+            )
+            .unwrap();
+        assert_eq!(std::fs::read(&solo_cli).unwrap(), new_cli);
+        assert_eq!(res1.cli_sha256.as_deref(), Some(new_cli_sha.as_str()));
+        assert!(!solo_dir.path().join("omenmon-gui.exe").exists());
+        assert!(
+            std::fs::read_dir(solo_dir.path())
+                .unwrap()
+                .flatten()
+                .all(|e| !e.file_name().to_string_lossy().contains(".update.")),
+            "No staging directory may remain after successful update"
+        );
+
+        // Case 2: CLI with sibling GUI -> updates BOTH binaries with their respective payloads.
+        let pair_dir = TempDir::new().unwrap();
+        let pair_cli = pair_dir.path().join("omenmon.exe");
+        let pair_gui = pair_dir.path().join("omenmon-gui.exe");
+        std::fs::write(&pair_cli, &old_cli).unwrap();
+        std::fs::write(&pair_gui, &old_gui).unwrap();
+        let transport2 = MockTransport::new()
+            .with_response(sums_url, sums_content.as_bytes())
+            .with_response(gui_url, new_gui.clone())
+            .with_response(cli_url, new_cli.clone());
+        let svc2 = UpdaterService::new(transport2);
+        let res2 = svc2
+            .download_verify_and_install_with_min_size(
+                &release,
+                &pair_cli,
+                NetworkPolicy::ONLINE,
+                &cancel,
+                256,
+                |_| {},
+            )
+            .unwrap();
+        assert_eq!(std::fs::read(&pair_cli).unwrap(), new_cli);
+        assert_eq!(std::fs::read(&pair_gui).unwrap(), new_gui);
+        assert_eq!(res2.gui_sha256, new_gui_sha);
+        assert_eq!(res2.cli_sha256.as_deref(), Some(new_cli_sha.as_str()));
+    }
+
+    #[test]
+    fn test_authenticode_downgrade_policy_blocks_signed_to_unsigned_and_tamper() {
+        // Signed current binary requires signed downloaded binary.
+        assert!(
+            verify_authenticode_downgrade_policy(
+                AuthenticodeStatus::ValidSigned,
+                AuthenticodeStatus::ValidSigned,
+                "omenmon-gui.exe"
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            verify_authenticode_downgrade_policy(
+                AuthenticodeStatus::ValidSigned,
+                AuthenticodeStatus::Unsigned,
+                "omenmon-gui.exe"
+            ),
+            Err(UpdateError::SignatureVerificationFailed(_))
+        ));
+        assert!(matches!(
+            verify_authenticode_downgrade_policy(
+                AuthenticodeStatus::ValidSigned,
+                AuthenticodeStatus::InvalidOrUntrusted(0x800B_0100),
+                "omenmon-gui.exe"
+            ),
+            Err(UpdateError::SignatureVerificationFailed(_))
+        ));
+
+        // Unsigned community/dev build allows unsigned download (verified by SHA-256),
+        // but rejects explicitly tampered / distrusted signatures.
+        assert!(
+            verify_authenticode_downgrade_policy(
+                AuthenticodeStatus::Unsigned,
+                AuthenticodeStatus::Unsigned,
+                "omenmon-gui.exe"
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            verify_authenticode_downgrade_policy(
+                AuthenticodeStatus::Unsigned,
+                AuthenticodeStatus::InvalidOrUntrusted(0x8009_6010),
+                "omenmon-gui.exe"
+            ),
+            Err(UpdateError::SignatureVerificationFailed(_))
+        ));
     }
 }

@@ -1,79 +1,57 @@
-# PawnIO module
+# PawnIO Module (`LpcACPIEC.bin`)
 
-OmenMon Reborn (Rust v2.0.0) talks to the HP Omen / Victus Embedded Controller via
-[PawnIO](https://pawnio.eu/) instead of WinRing0. PawnIO ships a
-Microsoft-signed kernel driver, so Windows Defender does not flag it.
+OmenMon-Reborn (Rust v2.0.0) communicates with the HP Omen / Victus Embedded Controller via [PawnIO](https://pawnio.eu/) instead of WinRing0. PawnIO ships a Microsoft-signed kernel driver (`PawnIO.sys`), avoiding WinRing0 vulnerabilities and HVCI/Defender blocks.
 
-## How it works
+## How It Works
 
-The production PawnIO driver only loads modules signed with the
-maintainer's RSA-2048 key. To stay compatible with the unmodified,
-signed driver — which is the whole point of moving away from WinRing0
-— OmenMon uses the official, namazso-signed module
-[`LpcACPIEC`](https://github.com/namazso/PawnIO.Modules/blob/main/LpcACPIEC.p).
-That module exposes byte-granular I/O port read/write restricted to
-the ACPI EC ports `0x62` and `0x66`, which is exactly what
-`crates/omenmon-core/src/hw/ec.rs` talks to.
+The production PawnIO driver only loads modules signed with the PawnIO maintainer's RSA-2048 key. To remain compatible with the unmodified, Microsoft-signed driver, OmenMon-Reborn uses the official namazso-signed module [`LpcACPIEC`](https://github.com/namazso/PawnIO.Modules/blob/main/LpcACPIEC.p). That module restricts byte-granular I/O port reads and writes exclusively to the ACPI EC ports `0x62` and `0x66`, which is all `crates/omenmon-core/src/hw/ec.rs` requires.
 
-The signed `LpcACPIEC.bin` lives in `Resources/LpcACPIEC.bin` and is
-embedded directly at compile time into `omenmon-core` via `include_bytes!`
-in `crates/omenmon-core/src/hw/pawnio.rs` (`EMBEDDED_LPC_ACPI_EC`), with
-an optional side-by-side `<exe_dir>/LpcACPIEC.bin` override.
-`PawnIoDriver` calls its exports `ioctl_pio_read` / `ioctl_pio_write`
-through `PawnIOLib.dll` and frees the DLL deterministically on error and
-in `Drop`.
+### Embedded-Only Module & Hardened DLL Resolution
 
-## End-user setup
+- **Embedded-only `LpcACPIEC.bin`:** `Resources/LpcACPIEC.bin` is compiled directly into `omenmon-core` via `include_bytes!` (`crates/omenmon-core/src/hw/pawnio.rs`). OmenMon-Reborn does **not** load untrusted sidecar `LpcACPIEC.bin` files from disk at runtime, preventing elevated kernel-module hijacking.
+- **Trusted `PawnIOLib.dll` lookup order:** `PawnIoDriver::open()` resolves `PawnIOLib.dll` in strict trust order:
+  1. `HKLM\SOFTWARE\PawnIO\InstallDir` (`REG_SZ` / `REG_EXPAND_SZ` validated)
+  2. Standard ACL-protected installation directories (`C:\Program Files\PawnIO\PawnIOLib.dll`, `C:\Program Files (x86)\PawnIO\PawnIOLib.dll`)
+  3. Signed portable sidecar (`<exe_dir>\PawnIOLib.dll`) — when running elevated, sidecar DLLs are Authenticode-verified via `WinVerifyTrust`, and unsigned sidecar DLLs in user-writable folders are refused.
+- **Safe dynamic loading:** `PawnIOLib.dll` is loaded via `LoadLibraryExW` with `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32` and freed deterministically via `FreeLibrary` on error and in `Drop`.
+- `PawnIoDriver` invokes `ioctl_pio_read` and `ioctl_pio_write`, validating `return_size >= out_array.len()` on every call.
 
-1. Install PawnIO from <https://pawnio.eu/>. The MSI puts
-   `PawnIOLib.dll` in `C:\Program Files\PawnIO` and registers the
-   signed `PawnIO.sys` kernel driver.
-2. Run `omenmon.exe` or `omenmon-gui.exe` as administrator (release
-   builds embed `OmenMon.manifest` with `requireAdministrator`).
+## End-User Setup
 
-## Updating the embedded module
+1. Install PawnIO from <https://pawnio.eu/> (MSI installer). This installs `PawnIOLib.dll` under `C:\Program Files\PawnIO` and registers the Microsoft-signed `PawnIO.sys` kernel driver.
+2. Launch `omenmon-gui.exe` (embeds `requireAdministrator`) or run `omenmon.exe` from an elevated terminal for hardware/EC operations. (Non-hardware CLI commands such as `omenmon --help`, `omenmon man`, `omenmon config`, and `omenmon completions` run unprivileged via `asInvoker`.)
 
-When namazso publishes a new release of `PawnIO.Modules`:
+## Updating the Embedded Module (Maintainers / Contributors)
 
-1. Download the `release_X_Y_Z.zip` from
-   <https://github.com/namazso/PawnIO.Modules/releases>.
-2. Replace `Resources/LpcACPIEC.bin` with the new one from the zip.
-3. Rebuild the workspace (`cargo build --release --workspace`).
+Because `LpcACPIEC.bin` is embedded-only at compile time, updating it requires rebuilding the binaries:
 
-## Adding new kernel-mode operations
+1. Download the latest `release_X_Y_Z.zip` from <https://github.com/namazso/PawnIO.Modules/releases>.
+2. Replace `Resources/LpcACPIEC.bin` with the signed `LpcACPIEC.bin` from the archive.
+3. Rebuild and verify the workspace:
+   ```powershell
+   cargo build --locked -p omenmon-cli
+   cargo test --workspace --locked --no-fail-fast
+   cargo build --release --locked --workspace
+   ```
 
-Custom Pawn modules can't be loaded into the production driver — they
-would need namazso to sign them. So extending OmenMon's kernel-mode
-surface means picking up an additional officially-signed module that
-exposes the operation you need:
+See [`../docs/RELEASING.md`](../docs/RELEASING.md) for the full module rotation checklist and [`../THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) for GPL-3.0 §6 corresponding-source attribution.
 
-| Need               | Use module                              |
-|--------------------|-----------------------------------------|
-| MSR read/write     | `IntelMSR.bin` / `AMDFamily17.bin` etc. |
-| Generic LPC ports  | `LpcIO.bin`                             |
-| PCI config         | `IntelMCHBAR.bin`, `SmbusI801.bin`, …   |
-| Dell SMM           | `DellSMM.bin`                           |
+## Adding New Kernel-Mode Operations
 
-The same `crates/omenmon-core/src/hw/pawnio.rs` pattern works: open a
-second `PawnIoDriver` handle, load the additional module, add function
-name constants pointing at its exports, and invoke `PawnIoDriver::execute`.
+Custom Pawn modules cannot be loaded into the production signed PawnIO driver unless signed by namazso. Extending OmenMon-Reborn's kernel-mode surface therefore requires using another officially signed module from `PawnIO.Modules`:
 
-If you genuinely need a custom Pawn module signed with your own key,
-you'd have to use the unrestricted PawnIO driver build — but that
-defeats the migration's purpose because it isn't Microsoft-signed and
-will trigger Defender just like WinRing0 did.
+| Need | Signed Module |
+| :--- | :--- |
+| MSR read/write | `IntelMSR.bin` / `AMDFamily17.bin` etc. |
+| Generic LPC ports | `LpcIO.bin` |
+| PCI config | `IntelMCHBAR.bin`, `SmbusI801.bin`, ... |
+| Dell SMM | `DellSMM.bin` |
+
+The same `crates/omenmon-core/src/hw/pawnio.rs` pattern applies: embed the signed module via `include_bytes!`, open a `PawnIoDriver` handle, load the embedded module, and invoke its exported functions through `PawnIoDriver::execute`.
 
 ## Troubleshooting
 
-- **`PawnIOLib.dll not found`** at runtime → PawnIO is not installed.
-  Install from <https://pawnio.eu/>.
-- **`pawnio_load returned 0x80070057`** → your `LpcACPIEC.bin` is
-  missing, corrupted, or out of date. Re-download it from
-  [PawnIO.Modules releases](https://github.com/namazso/PawnIO.Modules/releases).
-  If you're an end user, place `LpcACPIEC.bin` next to `omenmon.exe` /
-  `omenmon-gui.exe` so `crates/omenmon-core/src/hw/pawnio.rs` loads it
-  as a side-by-side override. If you're updating the embedded copy
-  in-source, replace `Resources/LpcACPIEC.bin` and rebuild the workspace.
-- **EC operations time out** → another process holds the
-  `Global\Access_EC` mutex. Close HP Omen Gaming Hub and similar
-  vendor utilities while running OmenMon.
+- **`PawnIOLib.dll not found`** at runtime -> PawnIO is not installed. Install the official PawnIO MSI from <https://pawnio.eu/>.
+- **Unsigned sidecar `PawnIOLib.dll` refused** -> Remove any stray `PawnIOLib.dll` from the OmenMon executable directory and install the official signed PawnIO package into `C:\Program Files\PawnIO`.
+- **`pawnio_load returned 0x80070057`** -> Ensure your installed PawnIO driver version is up to date (reinstall the latest PawnIO MSI from <https://pawnio.eu/>) and that you are running an unmodified official OmenMon-Reborn build. If building from source, verify `Resources/LpcACPIEC.bin` against <https://github.com/namazso/PawnIO.Modules/releases> and rebuild the workspace.
+- **EC operations time out** -> Another utility holds the `Global\Access_EC` mutex. Close HP OMEN Gaming Hub or conflicting hardware monitors while running OmenMon-Reborn.

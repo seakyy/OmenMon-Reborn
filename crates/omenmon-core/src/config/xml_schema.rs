@@ -1,6 +1,7 @@
 use crate::config::{
     AppConfig, CustomPresetConfig, FanProgramConfig, FanProgramLevelConfig, KeyCustomActionConfig,
-    SensorSource, TEMPERATURE_SENSOR_MAX, TemperatureSensorConfig, default_temperature_sensors,
+    MAX_CONFIG_XML_BYTES, SensorSource, TEMPERATURE_SENSOR_MAX, TemperatureSensorConfig,
+    default_temperature_sensors,
 };
 use crate::error::{ConfigError, Result};
 use crate::hw::bios_types::{FanMode, GpuPowerLevel};
@@ -10,6 +11,26 @@ use quick_xml::events::{BytesDecl, BytesEnd, BytesRef, BytesStart, BytesText, Ev
 use quick_xml::{Reader, Writer, XmlVersion};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Cursor;
+
+/// Maximum permitted XML byte length accepted by `parse_omenmon_xml`, `parse_models_quick_xml`,
+/// and `parse_fan_profile_xml` (4 MiB).
+pub const MAX_XML_BYTES: usize = MAX_CONFIG_XML_BYTES;
+
+/// Maximum permitted XML element nesting depth to guard against deeply nested DoS payloads.
+pub const MAX_XML_DEPTH: usize = 64;
+
+fn check_xml_size(xml: &str, label: &str) -> Result<()> {
+    if xml.len() > MAX_XML_BYTES {
+        return Err(ConfigError::Parse(format!(
+            "{} exceeds maximum allowed size of {} bytes ({} bytes)",
+            label,
+            MAX_XML_BYTES,
+            xml.len()
+        ))
+        .into());
+    }
+    Ok(())
+}
 
 pub fn parse_bool_conv(s: &str) -> Option<bool> {
     match s.trim().to_ascii_lowercase().as_str() {
@@ -280,6 +301,7 @@ enum ParseContext {
 }
 
 pub fn parse_omenmon_xml(xml: &str) -> Result<AppConfig> {
+    check_xml_size(xml, "OmenMon XML")?;
     let mut reader = Reader::from_str(xml);
 
     let mut cfg = AppConfig::code_defaults();
@@ -315,6 +337,13 @@ pub fn parse_omenmon_xml(xml: &str) -> Result<AppConfig> {
                 .into());
             }
             Ok(Event::Start(e)) => {
+                if stack.len() >= MAX_XML_DEPTH {
+                    return Err(ConfigError::Parse(format!(
+                        "XML nesting depth exceeds safety limit ({})",
+                        MAX_XML_DEPTH
+                    ))
+                    .into());
+                }
                 let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
                 text_buf.clear();
                 let parent = stack.last().cloned().unwrap_or(ParseContext::Root);
@@ -348,9 +377,19 @@ pub fn parse_omenmon_xml(xml: &str) -> Result<AppConfig> {
                         ParseContext::FanProgram
                     }
                     (ParseContext::FanProgram, "Level") => {
-                        let temp = read_attr(&e, "Temperature")?
-                            .and_then(|s| parse_u8_conv(&s))
-                            .unwrap_or(0);
+                        let temp = match read_attr(&e, "Temperature")? {
+                            Some(raw) => match parse_u8_conv(&raw) {
+                                Some(v) => v,
+                                None => {
+                                    tracing::warn!(
+                                        "Invalid <Level Temperature=\"{}\"> in OmenMon.xml; defaulting to 0",
+                                        raw
+                                    );
+                                    0
+                                }
+                            },
+                            None => 0,
+                        };
                         cur_level = Some(FanProgramLevelConfig {
                             temperature: temp,
                             cpu_level: 0,
@@ -652,48 +691,72 @@ fn parse_sensor_attrs(tag: &BytesStart<'_>) -> Result<Option<TemperatureSensorCo
     }
 }
 
+fn warn_invalid_xml_value(tag: &str, val: &str) {
+    tracing::warn!("Ignoring invalid XML value '{}' for <{}>", val, tag);
+}
+
 fn apply_config_scalar(cfg: &mut AppConfig, tag: &str, val: &str) {
+    macro_rules! parse_bool {
+        ($field:expr) => {
+            if let Some(b) = parse_bool_conv(val) {
+                $field = b;
+            } else {
+                warn_invalid_xml_value(tag, val);
+            }
+        };
+    }
+    macro_rules! parse_u8 {
+        ($field:expr) => {
+            if let Some(v) = parse_u8_conv(val) {
+                $field = v;
+            } else {
+                warn_invalid_xml_value(tag, val);
+            }
+        };
+    }
+    macro_rules! parse_u16 {
+        ($field:expr) => {
+            if let Some(v) = parse_u16_conv(val) {
+                $field = v;
+            } else {
+                warn_invalid_xml_value(tag, val);
+            }
+        };
+    }
+    macro_rules! parse_u32 {
+        ($field:expr) => {
+            if let Some(v) = parse_u32_conv(val) {
+                $field = v;
+            } else {
+                warn_invalid_xml_value(tag, val);
+            }
+        };
+    }
+    macro_rules! parse_u64 {
+        ($field:expr) => {
+            if let Some(v) = parse_u64_conv(val) {
+                $field = v;
+            } else {
+                warn_invalid_xml_value(tag, val);
+            }
+        };
+    }
+
     match tag {
-        "AutoConfig" => {
-            if let Some(b) = parse_bool_conv(val) {
-                cfg.auto_config = b;
-            }
-        }
-        "AutoStartup" => {
-            if let Some(b) = parse_bool_conv(val) {
-                cfg.auto_startup = b;
-            }
-        }
-        "BiosErrorReporting" => {
-            if let Some(b) = parse_bool_conv(val) {
-                cfg.bios_error_reporting = b;
-            }
-        }
-        "BiosHeartbeatIntervalMs" => {
-            if let Some(v) = parse_u32_conv(val) {
-                cfg.bios_heartbeat_interval_ms = v;
-            }
-        }
-        "BiosHeartbeatPauseOnBattery" => {
-            if let Some(b) = parse_bool_conv(val) {
-                cfg.bios_heartbeat_pause_on_battery = b;
-            }
-        }
-        "AcFlickerGuard" => {
-            if let Some(b) = parse_bool_conv(val) {
-                cfg.ac_flicker_guard = b;
-            }
-        }
-        "AcFlickerHoldMs" => {
-            if let Some(v) = parse_u32_conv(val) {
-                cfg.ac_flicker_hold_ms = v;
-            }
-        }
+        "AutoConfig" => parse_bool!(cfg.auto_config),
+        "AutoStartup" => parse_bool!(cfg.auto_startup),
+        "BiosErrorReporting" => parse_bool!(cfg.bios_error_reporting),
+        "BiosHeartbeatIntervalMs" => parse_u32!(cfg.bios_heartbeat_interval_ms),
+        "BiosHeartbeatPauseOnBattery" => parse_bool!(cfg.bios_heartbeat_pause_on_battery),
+        "AcFlickerGuard" => parse_bool!(cfg.ac_flicker_guard),
+        "AcFlickerHoldMs" => parse_u32!(cfg.ac_flicker_hold_ms),
         "AcFlickerConfirmSamples" => {
             if let Some(v) = parse_u16_conv(val)
                 && (1..=20).contains(&v)
             {
                 cfg.ac_flicker_confirm_samples = v;
+            } else {
+                warn_invalid_xml_value(tag, val);
             }
         }
         "AcFlickerConfirmIntervalMs" => {
@@ -701,311 +764,91 @@ fn apply_config_scalar(cfg: &mut AppConfig, tag: &str, val: &str) {
                 && (10..=2000).contains(&v)
             {
                 cfg.ac_flicker_confirm_interval_ms = v;
+            } else {
+                warn_invalid_xml_value(tag, val);
             }
         }
-        "AcFlickerMaxDeferralMs" => {
-            if let Some(v) = parse_u32_conv(val) {
-                cfg.ac_flicker_max_deferral_ms = v;
-            }
-        }
-        "AcFlickerPassivePoll" => {
-            if let Some(b) = parse_bool_conv(val) {
-                cfg.ac_flicker_passive_poll = b;
-            }
-        }
-        "BatteryGlitchGuard" => {
-            if let Some(b) = parse_bool_conv(val) {
-                cfg.battery_glitch_guard = b;
-            }
-        }
+        "AcFlickerMaxDeferralMs" => parse_u32!(cfg.ac_flicker_max_deferral_ms),
+        "AcFlickerPassivePoll" => parse_bool!(cfg.ac_flicker_passive_poll),
+        "BatteryGlitchGuard" => parse_bool!(cfg.battery_glitch_guard),
         "BatteryGlitchDropPercent" => {
             if let Some(v) = parse_u8_conv(val)
                 && (1..=100).contains(&v)
             {
                 cfg.battery_glitch_drop_percent = v;
+            } else {
+                warn_invalid_xml_value(tag, val);
             }
         }
-        "BatteryGlitchWindowMs" => {
-            if let Some(v) = parse_u32_conv(val) {
-                cfg.battery_glitch_window_ms = v;
-            }
-        }
-        "BatteryGlitchHoldMs" => {
-            if let Some(v) = parse_u32_conv(val) {
-                cfg.battery_glitch_hold_ms = v;
-            }
-        }
-        "BatteryGlitchGuardOnBattery" => {
-            if let Some(b) = parse_bool_conv(val) {
-                cfg.battery_glitch_guard_on_battery = b;
-            }
-        }
+        "BatteryGlitchWindowMs" => parse_u32!(cfg.battery_glitch_window_ms),
+        "BatteryGlitchHoldMs" => parse_u32!(cfg.battery_glitch_hold_ms),
+        "BatteryGlitchGuardOnBattery" => parse_bool!(cfg.battery_glitch_guard_on_battery),
         "BatteryGlitchGuardDisableTimeout" => {
-            if let Some(b) = parse_bool_conv(val) {
-                cfg.battery_glitch_guard_disable_timeout = b;
-            }
+            parse_bool!(cfg.battery_glitch_guard_disable_timeout)
         }
-        "BatteryGlitchGuardHoldAlways" => {
-            if let Some(b) = parse_bool_conv(val) {
-                cfg.battery_glitch_guard_hold_always = b;
-            }
-        }
-        "DisplayOffKeepAwake" => {
-            if let Some(b) = parse_bool_conv(val) {
-                cfg.display_off_keep_awake = b;
-            }
-        }
-        "FanDataPipeServer" => {
-            if let Some(b) = parse_bool_conv(val) {
-                cfg.fan_data_pipe_server = b;
-            }
-        }
-        "TemperatureUseFahrenheit" => {
-            if let Some(b) = parse_bool_conv(val) {
-                cfg.temperature_use_fahrenheit = b;
-            }
-        }
-        "ThermalPanicEnabled" => {
-            if let Some(b) = parse_bool_conv(val) {
-                cfg.thermal_panic_enabled = b;
-            }
-        }
-        "ThermalPanicTemperature" => {
-            if let Some(v) = parse_u8_conv(val) {
-                cfg.thermal_panic_temperature = v;
-            }
-        }
-        "ThermalPanicHysteresis" => {
-            if let Some(v) = parse_u8_conv(val) {
-                cfg.thermal_panic_hysteresis = v;
-            }
-        }
-        "EcFailLimit" => {
-            if let Some(v) = parse_u16_conv(val) {
-                cfg.ec_fail_limit = v;
-            }
-        }
-        "EcMonInterval" => {
-            if let Some(v) = parse_u16_conv(val) {
-                cfg.ec_mon_interval = v;
-            }
-        }
-        "EcMutexTimeout" => {
-            if let Some(v) = parse_u16_conv(val) {
-                cfg.ec_mutex_timeout = v;
-            }
-        }
-        "EcRetryLimit" => {
-            if let Some(v) = parse_u16_conv(val) {
-                cfg.ec_retry_limit = v;
-            }
-        }
-        "EcWaitLimit" => {
-            if let Some(v) = parse_u16_conv(val) {
-                cfg.ec_wait_limit = v;
-            }
-        }
-        "EcWaitSpinCount" => {
-            if let Some(v) = parse_u16_conv(val) {
-                cfg.ec_wait_spin_count = v;
-            }
-        }
-        "EcWaitYieldCount" => {
-            if let Some(v) = parse_u16_conv(val) {
-                cfg.ec_wait_yield_count = v;
-            }
-        }
-        "FanCountdownExtendAlways" => {
-            if let Some(b) = parse_bool_conv(val) {
-                cfg.fan_countdown_extend_always = b;
-            }
-        }
-        "FanCountdownExtendInterval" => {
-            if let Some(v) = parse_u16_conv(val) {
-                cfg.fan_countdown_extend_interval = v;
-            }
-        }
-        "FanCountdownExtendThreshold" => {
-            if let Some(v) = parse_u16_conv(val) {
-                cfg.fan_countdown_extend_threshold = v;
-            }
-        }
-        "FanLevelMax" => {
-            if let Some(v) = parse_u16_conv(val) {
-                cfg.fan_level_max = v;
-            }
-        }
-        "FanLevelMin" => {
-            if let Some(v) = parse_u16_conv(val) {
-                cfg.fan_level_min = v;
-            }
-        }
-        "FanLevelNeedManual" => {
-            if let Some(b) = parse_bool_conv(val) {
-                cfg.fan_level_need_manual = b;
-            }
-        }
-        "FanLevelUseEc" => {
-            if let Some(b) = parse_bool_conv(val) {
-                cfg.fan_level_use_ec = b;
-            }
-        }
+        "BatteryGlitchGuardHoldAlways" => parse_bool!(cfg.battery_glitch_guard_hold_always),
+        "DisplayOffKeepAwake" => parse_bool!(cfg.display_off_keep_awake),
+        "FanDataPipeServer" => parse_bool!(cfg.fan_data_pipe_server),
+        "TemperatureUseFahrenheit" => parse_bool!(cfg.temperature_use_fahrenheit),
+        "ThermalPanicEnabled" => parse_bool!(cfg.thermal_panic_enabled),
+        "ThermalPanicTemperature" => parse_u8!(cfg.thermal_panic_temperature),
+        "ThermalPanicHysteresis" => parse_u8!(cfg.thermal_panic_hysteresis),
+        "EcFailLimit" => parse_u16!(cfg.ec_fail_limit),
+        "EcMonInterval" => parse_u16!(cfg.ec_mon_interval),
+        "EcMutexTimeout" => parse_u16!(cfg.ec_mutex_timeout),
+        "EcRetryLimit" => parse_u16!(cfg.ec_retry_limit),
+        "EcWaitLimit" => parse_u16!(cfg.ec_wait_limit),
+        "EcWaitSpinCount" => parse_u16!(cfg.ec_wait_spin_count),
+        "EcWaitYieldCount" => parse_u16!(cfg.ec_wait_yield_count),
+        "FanCountdownExtendAlways" => parse_bool!(cfg.fan_countdown_extend_always),
+        "FanCountdownExtendInterval" => parse_u16!(cfg.fan_countdown_extend_interval),
+        "FanCountdownExtendThreshold" => parse_u16!(cfg.fan_countdown_extend_threshold),
+        "FanLevelMax" => parse_u16!(cfg.fan_level_max),
+        "FanLevelMin" => parse_u16!(cfg.fan_level_min),
+        "FanLevelNeedManual" => parse_bool!(cfg.fan_level_need_manual),
+        "FanLevelUseEc" => parse_bool!(cfg.fan_level_use_ec),
         "FanProgramDefault" => {
             cfg.fan_program_default = val.to_string();
         }
         "FanProgramDefaultAlt" => {
             cfg.fan_program_default_alt = val.to_string();
         }
-        "FanProgramModeCheckFirst" => {
-            if let Some(b) = parse_bool_conv(val) {
-                cfg.fan_program_mode_check_first = b;
-            }
-        }
-        "FanProgramSharedTemperature" => {
-            if let Some(b) = parse_bool_conv(val) {
-                cfg.fan_program_shared_temperature = b;
-            }
-        }
-        "FanProgramSuspend" => {
-            if let Some(b) = parse_bool_conv(val) {
-                cfg.fan_program_suspend = b;
-            }
-        }
+        "FanProgramModeCheckFirst" => parse_bool!(cfg.fan_program_mode_check_first),
+        "FanProgramSharedTemperature" => parse_bool!(cfg.fan_program_shared_temperature),
+        "FanProgramSuspend" => parse_bool!(cfg.fan_program_suspend),
         "GpuPowerDefault" => {
             if GpuPowerLevel::parse_str(val).is_some() {
                 cfg.gpu_power_default = val.to_string();
+            } else {
+                warn_invalid_xml_value(tag, val);
             }
         }
-        "GpuPowerSetInterval" => {
-            if let Some(v) = parse_u16_conv(val) {
-                cfg.gpu_power_set_interval = v;
-            }
-        }
-        "GuiCloseWindowExit" => {
-            if let Some(b) = parse_bool_conv(val) {
-                cfg.gui_close_window_exit = b;
-            }
-        }
-        "GuiDpiChangeResize" => {
-            if let Some(b) = parse_bool_conv(val) {
-                cfg.gui_dpi_change_resize = b;
-            }
-        }
-        "GuiDynamicIcon" => {
-            if let Some(b) = parse_bool_conv(val) {
-                cfg.gui_dynamic_icon = b;
-            }
-        }
-        "GuiDynamicIconHasBackground" => {
-            if let Some(b) = parse_bool_conv(val) {
-                cfg.gui_dynamic_icon_has_background = b;
-            }
-        }
-        "GuiStayOnTop" => {
-            if let Some(b) = parse_bool_conv(val) {
-                cfg.gui_stay_on_top = b;
-            }
-        }
-        "GuiSysInfoFontSize" => {
-            if let Some(v) = parse_u16_conv(val) {
-                cfg.gui_sys_info_font_size = v;
-            }
-        }
-        "GuiTipDuration" => {
-            if let Some(v) = parse_u16_conv(val) {
-                cfg.gui_tip_duration = v;
-            }
-        }
-        "KeyToggleColorPreset" => {
-            if let Some(b) = parse_bool_conv(val) {
-                cfg.key_toggle_color_preset = b;
-            }
-        }
-        "KeyToggleColorPresetSilent" => {
-            if let Some(b) = parse_bool_conv(val) {
-                cfg.key_toggle_color_preset_silent = b;
-            }
-        }
-        "KeyToggleFanProgram" => {
-            if let Some(b) = parse_bool_conv(val) {
-                cfg.key_toggle_fan_program = b;
-            }
-        }
-        "KeyToggleFanProgramCycleAll" => {
-            if let Some(b) = parse_bool_conv(val) {
-                cfg.key_toggle_fan_program_cycle_all = b;
-            }
-        }
-        "KeyToggleFanProgramShowGuiFirst" => {
-            if let Some(b) = parse_bool_conv(val) {
-                cfg.key_toggle_fan_program_show_gui_first = b;
-            }
-        }
-        "KeyToggleFanProgramSilent" => {
-            if let Some(b) = parse_bool_conv(val) {
-                cfg.key_toggle_fan_program_silent = b;
-            }
-        }
-        "PresetRefreshRateHigh" => {
-            if let Some(v) = parse_u16_conv(val) {
-                cfg.preset_refresh_rate_high = v;
-            }
-        }
-        "PresetRefreshRateLow" => {
-            if let Some(v) = parse_u16_conv(val) {
-                cfg.preset_refresh_rate_low = v;
-            }
-        }
-        "UpdateIconInterval" => {
-            if let Some(v) = parse_u16_conv(val) {
-                cfg.update_icon_interval = v;
-            }
-        }
-        "UpdateMonitorInterval" => {
-            if let Some(v) = parse_u16_conv(val) {
-                cfg.update_monitor_interval = v;
-            }
-        }
-        "UpdateMonitorIntervalMs" => {
-            if let Some(v) = parse_u32_conv(val) {
-                cfg.update_monitor_interval_ms = v;
-            }
-        }
-        "UpdateProgramInterval" => {
-            if let Some(v) = parse_u16_conv(val) {
-                cfg.update_program_interval = v;
-            }
-        }
-        "AdvancedMode" => {
-            if let Some(b) = parse_bool_conv(val) {
-                cfg.advanced_mode = b;
-            }
-        }
-        "NetworkOfflineMode" => {
-            if let Some(b) = parse_bool_conv(val) {
-                cfg.network_offline_mode = b;
-            }
-        }
-        "AutoUpdateEnabled" => {
-            if let Some(b) = parse_bool_conv(val) {
-                cfg.auto_update_enabled = b;
-            }
-        }
-        "AutoUpdateIntervalHours" => {
-            if let Some(v) = parse_u32_conv(val) {
-                cfg.auto_update_interval_hours = v;
-            }
-        }
-        "AutoUpdateIncludePrerelease" => {
-            if let Some(b) = parse_bool_conv(val) {
-                cfg.auto_update_include_prerelease = b;
-            }
-        }
-        "AutoUpdateLastCheckUnix" => {
-            if let Some(v) = parse_u64_conv(val) {
-                cfg.auto_update_last_check_unix = v;
-            }
-        }
+        "GpuPowerSetInterval" => parse_u16!(cfg.gpu_power_set_interval),
+        "GuiCloseWindowExit" => parse_bool!(cfg.gui_close_window_exit),
+        "GuiDpiChangeResize" => parse_bool!(cfg.gui_dpi_change_resize),
+        "GuiDynamicIcon" => parse_bool!(cfg.gui_dynamic_icon),
+        "GuiDynamicIconHasBackground" => parse_bool!(cfg.gui_dynamic_icon_has_background),
+        "GuiStayOnTop" => parse_bool!(cfg.gui_stay_on_top),
+        "GuiSysInfoFontSize" => parse_u16!(cfg.gui_sys_info_font_size),
+        "GuiTipDuration" => parse_u16!(cfg.gui_tip_duration),
+        "KeyToggleColorPreset" => parse_bool!(cfg.key_toggle_color_preset),
+        "KeyToggleColorPresetSilent" => parse_bool!(cfg.key_toggle_color_preset_silent),
+        "KeyToggleFanProgram" => parse_bool!(cfg.key_toggle_fan_program),
+        "KeyToggleFanProgramCycleAll" => parse_bool!(cfg.key_toggle_fan_program_cycle_all),
+        "KeyToggleFanProgramShowGuiFirst" => parse_bool!(cfg.key_toggle_fan_program_show_gui_first),
+        "KeyToggleFanProgramSilent" => parse_bool!(cfg.key_toggle_fan_program_silent),
+        "PresetRefreshRateHigh" => parse_u16!(cfg.preset_refresh_rate_high),
+        "PresetRefreshRateLow" => parse_u16!(cfg.preset_refresh_rate_low),
+        "UpdateIconInterval" => parse_u16!(cfg.update_icon_interval),
+        "UpdateMonitorInterval" => parse_u16!(cfg.update_monitor_interval),
+        "UpdateMonitorIntervalMs" => parse_u32!(cfg.update_monitor_interval_ms),
+        "UpdateProgramInterval" => parse_u16!(cfg.update_program_interval),
+        "AdvancedMode" => parse_bool!(cfg.advanced_mode),
+        "NetworkOfflineMode" => parse_bool!(cfg.network_offline_mode),
+        "AutoUpdateEnabled" => parse_bool!(cfg.auto_update_enabled),
+        "AutoUpdateIntervalHours" => parse_u32!(cfg.auto_update_interval_hours),
+        "AutoUpdateIncludePrerelease" => parse_bool!(cfg.auto_update_include_prerelease),
+        "AutoUpdateLastCheckUnix" => parse_u64!(cfg.auto_update_last_check_unix),
         "AutoUpdateSkippedTag" => {
             cfg.auto_update_skipped_tag = val.trim().to_string();
         }
@@ -1018,6 +861,8 @@ fn apply_key_action_field(act: &mut KeyCustomActionConfig, tag: &str, val: &str)
         "Enabled" => {
             if let Some(b) = parse_bool_conv(val) {
                 act.enabled = b;
+            } else {
+                warn_invalid_xml_value("KeyCustomAction.Enabled", val);
             }
         }
         "ExecCmd" => act.exec_cmd = val.to_string(),
@@ -1025,6 +870,8 @@ fn apply_key_action_field(act: &mut KeyCustomActionConfig, tag: &str, val: &str)
         "Minimized" => {
             if let Some(b) = parse_bool_conv(val) {
                 act.minimized = b;
+            } else {
+                warn_invalid_xml_value("KeyCustomAction.Minimized", val);
             }
         }
         _ => {}
@@ -1036,11 +883,15 @@ fn apply_fan_program_field(prog: &mut FanProgramConfig, tag: &str, val: &str) {
         "FanMode" => {
             if let Some(m) = FanMode::parse_str(val) {
                 prog.fan_mode = m;
+            } else {
+                warn_invalid_xml_value("FanProgram.FanMode", val);
             }
         }
         "GpuPower" => {
             if let Some(g) = GpuPowerLevel::parse_str(val) {
                 prog.gpu_power = g;
+            } else {
+                warn_invalid_xml_value("FanProgram.GpuPower", val);
             }
         }
         _ => {}
@@ -1052,11 +903,15 @@ fn apply_fan_level_field(lvl: &mut FanProgramLevelConfig, tag: &str, val: &str) 
         "Cpu" => {
             if let Some(v) = parse_u8_conv(val) {
                 lvl.cpu_level = v;
+            } else {
+                warn_invalid_xml_value("Level.Cpu", val);
             }
         }
         "Gpu" => {
             if let Some(v) = parse_u8_conv(val) {
                 lvl.gpu_level = v;
+            } else {
+                warn_invalid_xml_value("Level.Gpu", val);
             }
         }
         _ => {}
@@ -1068,26 +923,36 @@ fn apply_custom_preset_field(cp: &mut CustomPresetConfig, tag: &str, val: &str) 
         "Mode" => {
             if let Some(m) = FanMode::parse_str(val) {
                 cp.mode = m;
+            } else {
+                warn_invalid_xml_value("CustomPreset.Mode", val);
             }
         }
         "GpuPower" => {
             if let Some(g) = GpuPowerLevel::parse_str(val) {
                 cp.gpu_power = g;
+            } else {
+                warn_invalid_xml_value("CustomPreset.GpuPower", val);
             }
         }
         "MaxRpm" => {
             if let Some(b) = parse_bool_conv(val) {
                 cp.max_rpm = b;
+            } else {
+                warn_invalid_xml_value("CustomPreset.MaxRpm", val);
             }
         }
         "Fan0Level" => {
             if let Some(v) = parse_u8_conv(val) {
                 cp.fan0_level = v;
+            } else {
+                warn_invalid_xml_value("CustomPreset.Fan0Level", val);
             }
         }
         "Fan1Level" => {
             if let Some(v) = parse_u8_conv(val) {
                 cp.fan1_level = v;
+            } else {
+                warn_invalid_xml_value("CustomPreset.Fan1Level", val);
             }
         }
         _ => {}
@@ -1095,6 +960,7 @@ fn apply_custom_preset_field(cp: &mut CustomPresetConfig, tag: &str, val: &str) 
 }
 
 pub fn parse_models_quick_xml(xml: &str) -> Result<HashMap<String, PlatformPreset>> {
+    check_xml_size(xml, "Models XML")?;
     let mut reader = Reader::from_str(xml);
 
     let mut models = HashMap::new();
@@ -1114,6 +980,13 @@ pub fn parse_models_quick_xml(xml: &str) -> Result<HashMap<String, PlatformPrese
                 .into());
             }
             Ok(Event::Start(e)) => {
+                if open_tags.len() >= MAX_XML_DEPTH {
+                    return Err(ConfigError::Parse(format!(
+                        "Models XML nesting depth exceeds safety limit ({})",
+                        MAX_XML_DEPTH
+                    ))
+                    .into());
+                }
                 let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
                 saw_any_element = true;
                 text_buf.clear();
@@ -1768,6 +1641,7 @@ pub fn serialize_fan_profile_xml(prog: &FanProgramConfig) -> Result<String> {
 }
 
 pub fn parse_fan_profile_xml(xml: &str) -> Result<FanProgramConfig> {
+    check_xml_size(xml, "Fan profile XML")?;
     let mut reader = Reader::from_str(xml);
 
     let mut open_tags: Vec<String> = Vec::new();
@@ -1787,6 +1661,13 @@ pub fn parse_fan_profile_xml(xml: &str) -> Result<FanProgramConfig> {
                 .into());
             }
             Ok(Event::Start(e)) => {
+                if open_tags.len() >= MAX_XML_DEPTH {
+                    return Err(ConfigError::Parse(format!(
+                        "Fan profile XML nesting depth exceeds safety limit ({})",
+                        MAX_XML_DEPTH
+                    ))
+                    .into());
+                }
                 let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
                 text_buf.clear();
                 let parent = open_tags.last().map(|s| s.as_str());
@@ -2097,5 +1978,24 @@ mod tests {
         assert!(!crate::os::task_scheduler::parse_task_enabled_from_xml(
             "<Task><Settings><Enabled>&#102;alse</Enabled></Settings></Task>"
         ));
+    }
+
+    #[test]
+    fn test_xml_size_and_depth_caps_rejected() {
+        // 1. Oversized XML (> MAX_XML_BYTES) rejected immediately across all parsers.
+        let oversized = " ".repeat(MAX_XML_BYTES + 1);
+        assert!(parse_omenmon_xml(&oversized).is_err());
+        assert!(parse_models_quick_xml(&oversized).is_err());
+        assert!(parse_fan_profile_xml(&oversized).is_err());
+
+        // 2. Excessively nested XML (> MAX_XML_DEPTH) rejected across all parsers.
+        let open: String = (0..=MAX_XML_DEPTH).map(|_| "<a>").collect();
+        let close: String = (0..=MAX_XML_DEPTH).map(|_| "</a>").collect();
+        let deep_omenmon = format!("<OmenMon>{}{}</OmenMon>", open, close);
+        let deep_profile = format!("<OmenMonFanProfile>{}{}</OmenMonFanProfile>", open, close);
+
+        assert!(parse_omenmon_xml(&deep_omenmon).is_err());
+        assert!(parse_models_quick_xml(&deep_omenmon).is_err());
+        assert!(parse_fan_profile_xml(&deep_profile).is_err());
     }
 }

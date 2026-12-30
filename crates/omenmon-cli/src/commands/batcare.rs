@@ -1,7 +1,7 @@
 use crate::args::BatcareArgs;
 use crate::commands::CliContext;
 use crate::error::{CliError, CliResult};
-use crate::format::create_styled_table;
+use crate::format::create_styled_table_with_color;
 use comfy_table::Cell;
 use omenmon_core::hw::battery_care::{
     BatteryCareLimit, legacy_get_battery_care, legacy_set_battery_care,
@@ -90,7 +90,10 @@ pub fn execute_batcare_command(ctx: &mut CliContext, args: &BatcareArgs) -> CliR
                 .unwrap_or_else(|| "Not supported / not reported".into())
         )?;
         if args.list || !settings.is_empty() {
-            let mut table = create_styled_table(&["BIOS Setting", "Active Value", "Raw Value"]);
+            let mut table = create_styled_table_with_color(
+                &["BIOS Setting", "Active Value", "Raw Value"],
+                ctx.color,
+            );
             for s in &settings {
                 table.add_row(vec![
                     Cell::new(&s.name),

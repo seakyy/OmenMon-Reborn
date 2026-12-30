@@ -3,8 +3,155 @@ use omenmon_core::hw::battery_care::BatteryCareLimit;
 use omenmon_core::hw::bios_types::{AdapterStatus, ColorTable, FanMode, RgbColor, Throttling};
 use omenmon_core::hw::ec_trace::EcTraceEntry;
 use omenmon_core::hw::fan_curve::LEVEL_MAX_DEFAULT;
+use omenmon_core::hw::pawnio::{PawnIoDllSource, PawnIoLoadState};
 use std::path::PathBuf;
 use std::sync::Arc;
+
+/// Looks up a localized message override from `<Messages><String Key="...">` in `OmenMon.xml`,
+/// falling back to `omenmon_core`'s built-in English string when known, or `fallback` otherwise.
+pub fn localized_msg<'a>(cfg: &'a AppConfig, key: &str, fallback: &'a str) -> &'a str {
+    if let Some(val) = cfg.messages.get(key)
+        && !val.trim().is_empty()
+    {
+        return val.as_str();
+    }
+    if let Some(builtin) = omenmon_core::config::default_message(key)
+        && !builtin.trim().is_empty()
+    {
+        return builtin;
+    }
+    fallback
+}
+
+/// Structured PawnIO driver onboarding state surfaced to the GUI banner & setup modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PawnIoDriverStatus {
+    pub state_code: String,
+    pub summary: String,
+    pub detail: String,
+    pub dll_path: String,
+    pub version_str: String,
+    pub can_download: bool,
+}
+
+impl Default for PawnIoDriverStatus {
+    fn default() -> Self {
+        Self {
+            state_code: "unknown".into(),
+            summary: "Checking PawnIO EC driver...".into(),
+            detail: "Inspecting signed PawnIO kernel driver status.".into(),
+            dll_path: String::new(),
+            version_str: String::new(),
+            can_download: true,
+        }
+    }
+}
+
+impl PawnIoDriverStatus {
+    pub fn from_load_state(state: &PawnIoLoadState) -> Self {
+        let source_label = |src: PawnIoDllSource| match src {
+            PawnIoDllSource::Registry => "Installed (HKLM Registry)",
+            PawnIoDllSource::ProgramFiles => "Installed (Program Files)",
+            PawnIoDllSource::Sidecar => "Sidecar (Signed)",
+        };
+        match state {
+            PawnIoLoadState::Ready {
+                dll_path,
+                source,
+                version,
+            } => {
+                let ver = version
+                    .map(|v| format!("0x{:08X}", v))
+                    .unwrap_or_else(|| "Detected".into());
+                Self {
+                    state_code: "ready".into(),
+                    summary: format!("PawnIO Ready ({})", source_label(*source)),
+                    detail: "Microsoft-signed PawnIO kernel driver is active and communicating with the HP Embedded Controller.".into(),
+                    dll_path: dll_path.display().to_string(),
+                    version_str: ver,
+                    can_download: false,
+                }
+            }
+            PawnIoLoadState::NotInstalled => Self {
+                state_code: "not_installed".into(),
+                summary: "PawnIO Driver Not Installed".into(),
+                detail: "PawnIOLib.dll was not found in Program Files or the Windows Registry. Install the official Microsoft-signed PawnIO driver from pawnio.eu to unlock live EC fan & sensor telemetry.".into(),
+                dll_path: String::new(),
+                version_str: "Missing".into(),
+                can_download: true,
+            },
+            PawnIoLoadState::UnsignedSidecarBlocked { dll_path } => Self {
+                state_code: "sidecar_blocked".into(),
+                summary: "Unsigned Sidecar PawnIOLib.dll Blocked".into(),
+                detail: "Security guard refused to load an unsigned sidecar PawnIOLib.dll in an elevated process. Remove the sidecar DLL and install the official signed PawnIO driver from pawnio.eu.".into(),
+                dll_path: dll_path.display().to_string(),
+                version_str: "Blocked".into(),
+                can_download: true,
+            },
+            PawnIoLoadState::AccessDeniedOrUnprivileged { dll_path, source } => Self {
+                state_code: "access_denied".into(),
+                summary: "Administrator Privileges Required".into(),
+                detail: format!(
+                    "PawnIO was found ({}), but opening the kernel driver was denied. Run OmenMon Reborn as Administrator.",
+                    source_label(*source)
+                ),
+                dll_path: dll_path.display().to_string(),
+                version_str: "Elevation Required".into(),
+                can_download: false,
+            },
+            PawnIoLoadState::LoadFailed {
+                dll_path,
+                source,
+                reason,
+            } => {
+                let src_note = source
+                    .map(|s| format!(" ({})", source_label(s)))
+                    .unwrap_or_default();
+                Self {
+                    state_code: "load_failed".into(),
+                    summary: format!("PawnIO Load Failed{}", src_note),
+                    detail: format!(
+                        "Could not open the PawnIO kernel driver ({}). Reinstall the latest signed PawnIO release from pawnio.eu and click Re-check Driver.",
+                        reason
+                    ),
+                    dll_path: dll_path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default(),
+                    version_str: "Error".into(),
+                    can_download: true,
+                }
+            }
+        }
+    }
+
+    pub fn from_ec_availability(ec_available: bool, ec_init_error: Option<&str>) -> Self {
+        if ec_available {
+            Self {
+                state_code: "ready".into(),
+                summary: "PawnIO Ready".into(),
+                detail: "Embedded Controller interface is connected.".into(),
+                dll_path: String::new(),
+                version_str: "Active".into(),
+                can_download: false,
+            }
+        } else {
+            Self {
+                state_code: "not_installed".into(),
+                summary: "PawnIO Driver Unavailable".into(),
+                detail: ec_init_error
+                    .map(|e| format!("EC driver unavailable: {}. Install PawnIO from pawnio.eu.", e))
+                    .unwrap_or_else(|| {
+                        "EC driver unavailable. Install PawnIO from pawnio.eu and run as Administrator."
+                            .into()
+                    }),
+                dll_path: String::new(),
+                version_str: "Missing".into(),
+                can_download: true,
+            }
+        }
+    }
+}
 
 /// Canonical HP 4-zone RGB keyboard ordering matching `INSTRUCTION.md` / HP WMI `KbdZone`.
 /// Zone 0 = Right, Zone 1 = Mid, Zone 2 = Left, Zone 3 = WASD.
@@ -334,6 +481,8 @@ pub struct MonitorSnapshot {
     pub bios_available: bool,
     pub ec_init_error: Option<String>,
     pub bios_init_error: Option<String>,
+    pub pawnio_status: PawnIoDriverStatus,
+    pub config_path_display: String,
     pub has_max_fan_freeze: bool,
     pub is_transcend_14: bool,
     pub fan_writable_ceiling: u8,
@@ -373,6 +522,7 @@ pub struct MonitorSnapshot {
     pub gpu_power: String,
     pub pl1_limit: u8,
     pub pl4_limit: u8,
+    pub plgpu_limit: u8,
     pub memory_xmp_enabled: bool,
     pub memory_xmp_supported: bool,
     pub idle_enabled: bool,
@@ -450,6 +600,8 @@ impl Default for MonitorSnapshot {
             bios_available: false,
             ec_init_error: None,
             bios_init_error: None,
+            pawnio_status: PawnIoDriverStatus::default(),
+            config_path_display: String::new(),
             has_max_fan_freeze: false,
             is_transcend_14: false,
             fan_writable_ceiling: LEVEL_MAX_DEFAULT,
@@ -486,6 +638,7 @@ impl Default for MonitorSnapshot {
             gpu_power: "Maximum".into(),
             pl1_limit: 65,
             pl4_limit: 115,
+            plgpu_limit: 45,
             memory_xmp_enabled: false,
             memory_xmp_supported: false,
             idle_enabled: false,

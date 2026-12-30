@@ -1,7 +1,7 @@
 use crate::args::EcmonArgs;
 use crate::commands::CliContext;
 use crate::error::{CliError, CliResult};
-use crate::format::format_ec_grid;
+use crate::format::format_ec_grid_with_color;
 use omenmon_core::hw::traits::Clock;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -10,6 +10,30 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+/// Enables `ENABLE_VIRTUAL_TERMINAL_PROCESSING` on the Windows stdout console handle
+/// so ANSI cursor/clear sequences (`\x1B[2J\x1B[1;1H`) render cleanly on legacy conhost.
+fn enable_stdout_vt_processing() {
+    use windows::Win32::System::Console::{
+        CONSOLE_MODE, ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetStdHandle,
+        STD_OUTPUT_HANDLE, SetConsoleMode,
+    };
+    unsafe {
+        if let Ok(handle) = GetStdHandle(STD_OUTPUT_HANDLE)
+            && !handle.is_invalid()
+        {
+            let mut mode = CONSOLE_MODE(0);
+            if GetConsoleMode(handle, &mut mode).is_ok()
+                && (mode.0 & ENABLE_VIRTUAL_TERMINAL_PROCESSING.0) == 0
+            {
+                let _ = SetConsoleMode(
+                    handle,
+                    CONSOLE_MODE(mode.0 | ENABLE_VIRTUAL_TERMINAL_PROCESSING.0),
+                );
+            }
+        }
+    }
+}
 
 /// Upper bound on in-memory EC snapshots retained for `--save` and `--json` output
 /// so long-running monitoring sessions cannot exhaust memory.
@@ -130,6 +154,7 @@ fn execute_ecmon_with_cap(
     };
 
     if !ctx.json {
+        enable_stdout_vt_processing();
         writeln!(
             ctx.out,
             "Starting live Embedded Controller monitor (interval: {} ms). Press Ctrl+C to exit.\n",
@@ -215,7 +240,7 @@ fn execute_ecmon_with_cap(
                     writeln!(
                         ctx.out,
                         "{}",
-                        format_ec_grid(&current_dump, previous_dump.as_ref())
+                        format_ec_grid_with_color(&current_dump, previous_dump.as_ref(), ctx.color)
                     )?;
                     let _ = ctx.out.flush();
                 }

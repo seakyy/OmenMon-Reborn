@@ -13,7 +13,8 @@ use windows::Win32::Foundation::{
     WAIT_OBJECT_0,
 };
 use windows::Win32::Storage::FileSystem::{
-    FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES, PIPE_ACCESS_OUTBOUND, WriteFile,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES,
+    PIPE_ACCESS_OUTBOUND, WriteFile,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{
@@ -232,7 +233,7 @@ impl FanDataPipeServer {
             return Ok(());
         }
 
-        let first_pipe = create_outbound_overlapped_pipe(&self.pipe_name)?;
+        let first_pipe = create_outbound_overlapped_pipe(&self.pipe_name, true)?;
         let stop_event = create_manual_reset_event()?;
         let connect_event = create_manual_reset_event()?;
 
@@ -394,7 +395,7 @@ fn accept_loop(
 
         let pipe = match pending_pipe.take() {
             Some(p) => p,
-            None => match create_outbound_overlapped_pipe(pipe_name) {
+            None => match create_outbound_overlapped_pipe(pipe_name, false) {
                 Ok(p) => {
                     backoff_ms = INITIAL_RETRY_BACKOFF_MS;
                     p
@@ -532,9 +533,14 @@ fn create_manual_reset_event() -> Result<OwnedHandle> {
     Ok(OwnedHandle(handle))
 }
 
-fn create_outbound_overlapped_pipe(pipe_name: &str) -> Result<OwnedHandle> {
+fn create_outbound_overlapped_pipe(pipe_name: &str, first_instance: bool) -> Result<OwnedHandle> {
     let wide = to_wide_null(pipe_name);
-    let open_mode = FILE_FLAGS_AND_ATTRIBUTES(PIPE_ACCESS_OUTBOUND.0 | FILE_FLAG_OVERLAPPED.0);
+    let mut flags = PIPE_ACCESS_OUTBOUND.0 | FILE_FLAG_OVERLAPPED.0;
+    if first_instance {
+        // Prevent local pipe-squatting by requiring the initial bind to be the first instance.
+        flags |= FILE_FLAG_FIRST_PIPE_INSTANCE.0;
+    }
+    let open_mode = FILE_FLAGS_AND_ATTRIBUTES(flags);
     let sec_attrs = OwnedSecurityAttributes::from_sddl_for_current_owner(SDDL_FAN_DATA_PIPE)?;
     let handle = unsafe {
         CreateNamedPipeW(

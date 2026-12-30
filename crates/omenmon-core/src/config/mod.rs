@@ -28,8 +28,144 @@ pub const DEFAULT_AUTO_UPDATE_INTERVAL_HOURS: u32 = 24;
 /// Maximum configurable automatic update check cadence in hours (720h = 30 days).
 pub const MAX_AUTO_UPDATE_INTERVAL_HOURS: u32 = 720;
 
+/// Maximum allowed XML configuration or fan profile file size (4 MiB).
+pub const MAX_CONFIG_XML_BYTES: usize = 4 * 1024 * 1024;
+
+/// Indicates which tier resolved the default `OmenMon.xml` configuration path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConfigPathSource {
+    /// Explicitly overridden via `OMENMON_CONFIG` environment variable.
+    EnvVar,
+    /// Portable deployment: `<exe_dir>\OmenMon.xml` (directory is writable).
+    PortableExeDir,
+    /// Machine-wide enterprise path `%PROGRAMDATA%\OmenMon\OmenMon.xml` (when `<exe_dir>` is read-only).
+    ProgramData,
+    /// Per-user fallback `%APPDATA%\OmenMon\OmenMon.xml`.
+    AppData,
+}
+
+/// Resolved default configuration path along with the tier that selected it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedConfigPath {
+    pub path: PathBuf,
+    pub source: ConfigPathSource,
+}
+
+fn is_transient_windows_rename_error(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    matches!(err.raw_os_error(), Some(5) | Some(32))
+}
+
+fn is_directory_writable(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let probe = dir.join(format!(
+        ".omenmon-writable.{}.{}.tmp",
+        std::process::id(),
+        seq
+    ));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(file) => {
+            drop(file);
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Resolves the default `OmenMon.xml` path using the enterprise priority order:
+/// 1. `OMENMON_CONFIG` environment variable (if set and non-empty).
+/// 2. Portable `<exe_dir>\OmenMon.xml` if `<exe_dir>` is writable.
+/// 3. `%PROGRAMDATA%\OmenMon\OmenMon.xml` (for read-only installs such as `Program Files`).
+/// 4. `%APPDATA%\OmenMon\OmenMon.xml` fallback.
+pub fn resolve_default_config_path() -> Option<ResolvedConfigPath> {
+    let env_override = std::env::var("OMENMON_CONFIG").ok();
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let program_data = std::env::var("PROGRAMDATA").ok();
+    let app_data = std::env::var("APPDATA").ok();
+
+    resolve_config_path_with(
+        env_override.as_deref(),
+        exe_dir.as_deref(),
+        program_data.as_deref(),
+        app_data.as_deref(),
+        is_directory_writable,
+    )
+}
+
+/// Deterministic, dependency-injected implementation of [`resolve_default_config_path`].
+pub fn resolve_config_path_with<F>(
+    env_override: Option<&str>,
+    exe_dir: Option<&Path>,
+    program_data: Option<&str>,
+    app_data: Option<&str>,
+    dir_writable: F,
+) -> Option<ResolvedConfigPath>
+where
+    F: Fn(&Path) -> bool,
+{
+    if let Some(raw) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(ResolvedConfigPath {
+            path: PathBuf::from(raw),
+            source: ConfigPathSource::EnvVar,
+        });
+    }
+
+    if let Some(dir) = exe_dir
+        && !dir.as_os_str().is_empty()
+        && dir_writable(dir)
+    {
+        return Some(ResolvedConfigPath {
+            path: dir.join("OmenMon.xml"),
+            source: ConfigPathSource::PortableExeDir,
+        });
+    }
+
+    if let Some(pd) = program_data.map(str::trim).filter(|s| !s.is_empty()) {
+        let pd_dir = PathBuf::from(pd).join("OmenMon");
+        let pd_parent = PathBuf::from(pd);
+        let pd_writable = if pd_dir.exists() {
+            dir_writable(&pd_dir)
+        } else {
+            dir_writable(&pd_parent)
+        };
+        if pd_writable || app_data.map(str::trim).unwrap_or("").is_empty() {
+            return Some(ResolvedConfigPath {
+                path: pd_dir.join("OmenMon.xml"),
+                source: ConfigPathSource::ProgramData,
+            });
+        }
+    }
+
+    if let Some(ad) = app_data.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(ResolvedConfigPath {
+            path: PathBuf::from(ad).join("OmenMon").join("OmenMon.xml"),
+            source: ConfigPathSource::AppData,
+        });
+    }
+
+    exe_dir
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(|d| ResolvedConfigPath {
+            path: d.join("OmenMon.xml"),
+            source: ConfigPathSource::PortableExeDir,
+        })
+}
+
 /// Atomically writes `content` to `path` by writing to a unique sibling temporary file
-/// (`create_new(true)`), syncing to disk, and replacing `path` via `std::fs::rename`.
+/// (`create_new(true)`), syncing to disk, and replacing `path` via `std::fs::rename`
+/// (with brief exponential retry backoff on transient Windows AV/sharing `ERROR_ACCESS_DENIED`).
 ///
 /// Suitable for config files, calibration sidecars, CLI `--save` reports, and GUI exports.
 pub fn atomic_write_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
@@ -84,12 +220,34 @@ pub fn atomic_write_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
         )
     })?;
 
-    if let Err(err) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
+    // Retry briefly on transient Windows Defender / concurrent reader sharing locks.
+    const RENAME_BACKOFF_MS: [u64; 4] = [15, 30, 60, 120];
+    let mut last_err = None;
+    for delay_ms in RENAME_BACKOFF_MS
+        .iter()
+        .copied()
+        .map(Some)
+        .chain(std::iter::once(None))
+    {
+        match std::fs::rename(&tmp_path, path) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if let Some(ms) = delay_ms
+                    && is_transient_windows_rename_error(&err)
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                    last_err = Some(err);
+                    continue;
+                }
+                last_err = Some(err);
+                break;
+            }
+        }
     }
 
-    Ok(())
+    let _ = std::fs::remove_file(&tmp_path);
+    Err(last_err
+        .unwrap_or_else(|| std::io::Error::other("Atomic rename failed without an OS error")))
 }
 
 /// Internal `Result<()>` adapter around [`atomic_write_file`].
@@ -778,6 +936,16 @@ impl AppConfig {
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self> {
+        let meta = std::fs::metadata(path)?;
+        if meta.len() > MAX_CONFIG_XML_BYTES as u64 {
+            return Err(ConfigError::Parse(format!(
+                "Configuration XML '{}' exceeds maximum size of {} bytes ({} bytes)",
+                path.display(),
+                MAX_CONFIG_XML_BYTES,
+                meta.len()
+            ))
+            .into());
+        }
         let xml = std::fs::read_to_string(path)?;
         Self::from_xml_str(&xml)
     }
@@ -823,6 +991,16 @@ impl AppConfig {
     }
 
     pub fn import_fan_program(&mut self, path: &Path) -> Result<String> {
+        let meta = std::fs::metadata(path)?;
+        if meta.len() > MAX_CONFIG_XML_BYTES as u64 {
+            return Err(ConfigError::Parse(format!(
+                "Fan profile XML '{}' exceeds maximum size of {} bytes ({} bytes)",
+                path.display(),
+                MAX_CONFIG_XML_BYTES,
+                meta.len()
+            ))
+            .into());
+        }
         let xml = std::fs::read_to_string(path)?;
         self.import_fan_program_from_str(&xml)
     }
@@ -871,9 +1049,7 @@ impl AppConfig {
     }
 
     pub fn default_xml_path() -> Option<PathBuf> {
-        let exe_path = std::env::current_exe().ok()?;
-        let parent = exe_path.parent()?;
-        Some(parent.join("OmenMon.xml"))
+        resolve_default_config_path().map(|resolved| resolved.path)
     }
 
     pub fn legacy_toml_path() -> Option<PathBuf> {
@@ -1084,14 +1260,22 @@ mod tests {
         let p = AppConfig::default_xml_path().expect("exe dir");
         assert_eq!(p.file_name().and_then(|s| s.to_str()), Some("OmenMon.xml"));
 
-        let cfg = AppConfig::default();
+        // Shipped OmenMon.xml defaults KeyCustomAction to disabled with empty command/args
+        // (no embedded PowerShell / DllImport payload).
+        let mut cfg = AppConfig::default();
         assert!(!cfg.key_custom_action.enabled);
-        assert_eq!(cfg.key_custom_action.exec_cmd, "cmd.exe");
-        assert!(cfg.key_custom_action.exec_args.contains("SendMessage"));
+        assert!(cfg.key_custom_action.exec_cmd.is_empty());
+        assert!(cfg.key_custom_action.exec_args.is_empty());
         assert!(cfg.key_custom_action.minimized);
+
+        // User-configured custom action values still round-trip cleanly through XML.
+        cfg.key_custom_action.exec_cmd = "notepad.exe".into();
+        cfg.key_custom_action.exec_args = "--demo".into();
 
         let xml = cfg.to_xml_string().unwrap();
         let rt = AppConfig::from_xml_str(&xml).unwrap();
+        assert_eq!(rt.key_custom_action.exec_cmd, "notepad.exe");
+        assert_eq!(rt.key_custom_action.exec_args, "--demo");
         assert_eq!(rt.find_model("8BA9").map(|m| m.temp_cpu_reg), Some(178));
         assert_eq!(
             rt.find_model("8BCA")
@@ -1506,5 +1690,57 @@ mod tests {
         };
         zero_interval.sanitize_bounds();
         assert_eq!(zero_interval.auto_update_interval_hours, 0);
+    }
+
+    #[test]
+    fn test_resolve_config_path_enterprise_fallback_order() {
+        let exe_dir = Path::new(r"C:\Program Files\OmenMon");
+        let pd = r"C:\ProgramData";
+        let ad = r"C:\Users\Alice\AppData\Roaming";
+
+        // 1. OMENMON_CONFIG env override takes highest precedence.
+        let r_env = resolve_config_path_with(
+            Some(r"  D:\Enterprise\CustomOmenMon.xml  "),
+            Some(exe_dir),
+            Some(pd),
+            Some(ad),
+            |_| true,
+        )
+        .unwrap();
+        assert_eq!(r_env.source, ConfigPathSource::EnvVar);
+        assert_eq!(
+            r_env.path,
+            PathBuf::from(r"D:\Enterprise\CustomOmenMon.xml")
+        );
+
+        // 2. Portable <exe_dir>\OmenMon.xml when exe_dir is writable.
+        let portable_dir = Path::new(r"D:\Portable\OmenMon");
+        let r_portable =
+            resolve_config_path_with(Some("   "), Some(portable_dir), Some(pd), Some(ad), |p| {
+                p == portable_dir
+            })
+            .unwrap();
+        assert_eq!(r_portable.source, ConfigPathSource::PortableExeDir);
+        assert_eq!(r_portable.path, portable_dir.join("OmenMon.xml"));
+
+        // 3. Read-only Program Files install -> %PROGRAMDATA%\OmenMon\OmenMon.xml when writable.
+        let r_pd = resolve_config_path_with(None, Some(exe_dir), Some(pd), Some(ad), |p| {
+            p == Path::new(pd) || p == Path::new(pd).join("OmenMon")
+        })
+        .unwrap();
+        assert_eq!(r_pd.source, ConfigPathSource::ProgramData);
+        assert_eq!(
+            r_pd.path,
+            PathBuf::from(pd).join("OmenMon").join("OmenMon.xml")
+        );
+
+        // 4. Both exe_dir and ProgramData read-only -> %APPDATA%\OmenMon\OmenMon.xml fallback.
+        let r_ad =
+            resolve_config_path_with(None, Some(exe_dir), Some(pd), Some(ad), |_| false).unwrap();
+        assert_eq!(r_ad.source, ConfigPathSource::AppData);
+        assert_eq!(
+            r_ad.path,
+            PathBuf::from(ad).join("OmenMon").join("OmenMon.xml")
+        );
     }
 }

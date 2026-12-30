@@ -4,6 +4,7 @@ use omenmon_core::config::{AppConfig, FanProgramConfig, FanProgramLevelConfig};
 use omenmon_core::hw::battery_care::{ADAPTIVE_BATTERY_EXTENDER_SETTING_NAME, BatteryCareLimit};
 use omenmon_core::hw::bios_types::{AdapterStatus, FanMode, GpuPowerLevel, RgbColor, Throttling};
 use omenmon_core::hw::ec_trace::EcTraceOp;
+use omenmon_core::hw::pawnio::PAWNIO_DOWNLOAD_URL;
 use omenmon_core::hw::traits::TaskKind;
 use omenmon_core::os::display::is_process_elevated;
 use omenmon_core::os::single_instance::SingleInstanceLock;
@@ -15,16 +16,17 @@ use omenmon_gui::ipc::{IPC_PIPE_NAME, IpcCommand, IpcServer, send_ipc_command_wi
 use omenmon_gui::slint_ui::{CurvePointItem, EcByteCell, EcTraceRow, MainWindow, SensorItem};
 use omenmon_gui::state::{
     MonitorSnapshot, PowerEvent, SettingsUpdate, UiAction, format_color_table_hex,
-    friendly_sensor_label, parse_color_preset,
+    friendly_sensor_label, localized_msg, parse_color_preset,
 };
 use omenmon_gui::tray::{SystemTray, TrayAction, TraySettingToggle};
 use omenmon_gui::tray_icon_gen::celsius_to_fahrenheit;
 #[cfg(not(debug_assertions))]
 use omenmon_gui::win32_ui::{RotatingLogWriter, default_gui_log_path};
 use omenmon_gui::win32_ui::{
-    TrayBalloonNotifier, apply_dark_titlebar, find_current_thread_main_hwnd, get_window_rect,
-    is_valid_hwnd, is_window_minimized, open_https_url_in_browser, pick_open_file, pick_save_file,
-    restore_window_rect, trim_working_set,
+    TrayBalloonNotifier, apply_dark_titlebar, attach_parent_console_if_needed,
+    find_current_thread_main_hwnd, get_window_rect, is_valid_hwnd, is_window_minimized,
+    open_https_url_in_browser, pick_open_file, pick_save_file, restore_window_rect,
+    trim_working_set,
 };
 use slint::{CloseRequestResponse, Color, ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
@@ -175,6 +177,54 @@ fn spawn_startup_update_cleanup() {
                 }
             });
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuiCliAction {
+    Version,
+    Help,
+    Run {
+        start_minimized: bool,
+        toggle_flag: bool,
+    },
+}
+
+fn parse_cli_action(args: &[String]) -> GuiCliAction {
+    for arg in args.iter().skip(1) {
+        let lower = arg.to_ascii_lowercase();
+        if matches!(lower.as_str(), "--version" | "-v" | "-version") || arg == "-V" {
+            return GuiCliAction::Version;
+        }
+        if matches!(lower.as_str(), "--help" | "-h" | "-?" | "/?" | "-help") {
+            return GuiCliAction::Help;
+        }
+    }
+    let (start_minimized, toggle_flag) = parse_start_flags(args);
+    GuiCliAction::Run {
+        start_minimized,
+        toggle_flag,
+    }
+}
+
+fn format_gui_version_text() -> String {
+    format!("omenmon-gui {}", env!("CARGO_PKG_VERSION"))
+}
+
+fn format_gui_help_text() -> String {
+    format!(
+        "OmenMon Reborn GUI v{} (GPL-3.0-only)\n\
+         \n\
+         USAGE:\n\
+           omenmon-gui.exe [OPTIONS]\n\
+         \n\
+         OPTIONS:\n\
+           -m, --minimize, --hide   Start minimized to the Windows system tray\n\
+           -t, --toggle             Toggle visibility of an already-running GUI instance\n\
+           -V, --version            Print version information and exit\n\
+           -h, --help               Print this help message and exit\n\
+           -Run Gui                 Legacy scheduled-task startup alias (starts minimized)\n",
+        env!("CARGO_PKG_VERSION")
+    )
 }
 
 fn parse_start_flags(args: &[String]) -> (bool, bool) {
@@ -1099,6 +1149,24 @@ fn prepopulate_window_from_config(
     curve_state: &RefCell<CurveEditorState>,
 ) {
     let use_f = cfg.temperature_use_fahrenheit;
+    w.set_app_version(env!("CARGO_PKG_VERSION").into());
+    w.set_pawnio_download_url(PAWNIO_DOWNLOAD_URL.into());
+    w.set_gui_translated_by(
+        cfg.messages
+            .get("GuiTranslated")
+            .cloned()
+            .unwrap_or_default()
+            .into(),
+    );
+    w.set_msg_thermal_panic_banner(
+        localized_msg(
+            cfg,
+            "ThermalPanicEngaged",
+            "THERMAL PANIC ACTIVE — Emergency maximum safe cooling engaged.",
+        )
+        .into(),
+    );
+    w.set_msg_driver_setup_btn(localized_msg(cfg, "GuiDriverSetup", "Driver Setup...").into());
     w.set_is_admin(is_admin);
     w.set_status_message("Connecting hardware...".into());
     w.set_active_guards_summary(build_active_guards_summary(cfg).into());
@@ -1266,6 +1334,14 @@ fn apply_snapshot_to_ui(
     }
     if prev.is_none_or(|p| p.bios_init_error != snap.bios_init_error) {
         w.set_bios_init_error(snap.bios_init_error.clone().unwrap_or_default().into());
+    }
+    if prev.is_none_or(|p| p.pawnio_status != snap.pawnio_status) {
+        w.set_pawnio_state_code(snap.pawnio_status.state_code.clone().into());
+        w.set_pawnio_summary(snap.pawnio_status.summary.clone().into());
+        w.set_pawnio_detail(snap.pawnio_status.detail.clone().into());
+        w.set_pawnio_dll_path(snap.pawnio_status.dll_path.clone().into());
+        w.set_pawnio_version_str(snap.pawnio_status.version_str.clone().into());
+        w.set_pawnio_can_download(snap.pawnio_status.can_download);
     }
     if prev.is_none_or(|p| p.has_max_fan_freeze != snap.has_max_fan_freeze) {
         w.set_has_max_fan_freeze(snap.has_max_fan_freeze);
@@ -1702,6 +1778,7 @@ fn apply_snapshot_to_ui(
         if !w.get_pl_slider_dragging() {
             w.set_pl1_limit(i32::from(snap.pl1_limit));
             w.set_pl4_limit(i32::from(snap.pl4_limit));
+            w.set_plgpu_limit(i32::from(snap.plgpu_limit));
         }
         w.set_ui_update_interval_ms(snap.config.update_monitor_interval_ms as i32);
         w.set_ui_update_interval_text(format!("{}", snap.config.update_monitor_interval_ms).into());
@@ -2060,10 +2137,21 @@ fn collect_settings_from_ui(w: &MainWindow, base: &AppConfig) -> Result<Settings
     if !(24..=500).contains(&refresh_low) {
         return Err("Refresh Low (Hz) must be between 24 and 500 Hz.".to_string());
     }
+    if refresh_high < refresh_low {
+        return Err(format!(
+            "Refresh High ({} Hz) must be greater than or equal to Refresh Low ({} Hz).",
+            refresh_high, refresh_low
+        ));
+    }
     patch.preset_refresh_rate_low = refresh_low;
 
     patch.key_custom_action_exec_cmd = w.get_key_custom_action_exec_cmd().to_string();
     patch.key_custom_action_exec_args = w.get_key_custom_action_exec_args().to_string();
+    if patch.key_custom_action_enabled && patch.key_custom_action_exec_cmd.trim().is_empty() {
+        return Err(
+            "OMEN Key Custom App requires a non-empty executable path when enabled.".to_string(),
+        );
+    }
     patch.update_monitor_interval_ms =
         parse_ui_update_interval_raw(w.get_ui_update_interval_text().as_str())?;
 
@@ -2128,6 +2216,24 @@ fn trigger_browse_export_profile(name: &str, tx: &Sender<ActorCommand>) {
 }
 
 fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let (start_minimized, toggle_flag) = match parse_cli_action(&args) {
+        GuiCliAction::Version => {
+            attach_parent_console_if_needed();
+            println!("{}", format_gui_version_text());
+            return Ok(());
+        }
+        GuiCliAction::Help => {
+            attach_parent_console_if_needed();
+            print!("{}", format_gui_help_text());
+            return Ok(());
+        }
+        GuiCliAction::Run {
+            start_minimized,
+            toggle_flag,
+        } => (start_minimized, toggle_flag),
+    };
+
     install_panic_hook();
     init_logging();
     spawn_startup_update_cleanup();
@@ -2140,9 +2246,6 @@ fn main() -> anyhow::Result<()> {
             std::env::set_var("SLINT_DESTROY_WINDOW_ON_HIDE", "1");
         }
     }
-
-    let args: Vec<String> = std::env::args().collect();
-    let (start_minimized, toggle_flag) = parse_start_flags(&args);
 
     // Single-instance check using omenmon-core RAII Win32 mutex
     let mut instance_lock = Some(match SingleInstanceLock::try_acquire_gui()? {
@@ -2373,7 +2476,9 @@ fn main() -> anyhow::Result<()> {
                             TraySettingToggle::AcFlickerGuard => {
                                 patch.ac_flicker_guard = !patch.ac_flicker_guard;
                             }
-                            TraySettingToggle::OfflineMode => unreachable!(),
+                            TraySettingToggle::OfflineMode => {
+                                return;
+                            }
                         }
                         let _ = tx_inner.send(ActorCommand::UpdateSettings(patch));
                     });
@@ -2936,10 +3041,11 @@ fn main() -> anyhow::Result<()> {
     }
     {
         let tx = actor_tx.clone();
-        main_window.on_apply_power_limits(move |pl1, pl4| {
+        main_window.on_apply_power_limits(move |pl1, pl4, plgpu| {
             let _ = tx.send(ActorCommand::SetCpuPowerLimits {
                 pl1: pl1.clamp(0, 255) as u8,
                 pl4: pl4.clamp(0, 255) as u8,
+                plgpu: plgpu.clamp(0, 255) as u8,
             });
         });
     }
@@ -3378,6 +3484,34 @@ fn main() -> anyhow::Result<()> {
         let tx = actor_tx.clone();
         main_window.on_run_autodetect(move || {
             let _ = tx.send(ActorCommand::RunAutoDetectUnknownModel);
+        });
+    }
+    {
+        let tx = actor_tx.clone();
+        main_window.on_recheck_pawnio(move || {
+            let _ = tx.send(ActorCommand::RecheckPawnIo);
+        });
+    }
+    {
+        let weak = main_window.as_weak();
+        main_window.on_open_pawnio_download(move || {
+            if let Some(w) = weak.upgrade() {
+                let offline = w.get_network_offline_mode()
+                    || LAST_SNAPSHOT.with(|s| s.borrow().config.network_offline_mode);
+                if offline {
+                    show_toast_and_balloon(
+                        &w,
+                        "Offline Mode Active",
+                        "Opening external links is blocked while Offline Mode is enabled.",
+                        true,
+                        0,
+                    );
+                    return;
+                }
+                if let Err(err) = open_https_url_in_browser(PAWNIO_DOWNLOAD_URL) {
+                    show_toast_and_balloon(&w, "Could Not Open Link", &err, true, 0);
+                }
+            }
         });
     }
     {
@@ -4092,5 +4226,95 @@ mod tests {
 
         let relaunch = PENDING_UPDATE_RELAUNCH.with(|c| c.borrow_mut().take());
         assert_eq!(relaunch, Some(PathBuf::from(r"C:\Temp\omenmon-gui.exe")));
+    }
+
+    #[test]
+    fn test_parse_cli_action_version_help_and_run_flags() {
+        let to_args =
+            |slice: &[&str]| -> Vec<String> { slice.iter().map(|s| (*s).to_string()).collect() };
+        assert_eq!(
+            parse_cli_action(&to_args(&["omenmon-gui.exe", "--version"])),
+            GuiCliAction::Version
+        );
+        assert_eq!(
+            parse_cli_action(&to_args(&["omenmon-gui.exe", "-V"])),
+            GuiCliAction::Version
+        );
+        assert_eq!(
+            parse_cli_action(&to_args(&["omenmon-gui.exe", "--help"])),
+            GuiCliAction::Help
+        );
+        assert_eq!(
+            parse_cli_action(&to_args(&["omenmon-gui.exe", "-h"])),
+            GuiCliAction::Help
+        );
+        assert_eq!(
+            parse_cli_action(&to_args(&["omenmon-gui.exe", "/?"])),
+            GuiCliAction::Help
+        );
+        assert_eq!(
+            parse_cli_action(&to_args(&["omenmon-gui.exe", "--minimize", "--toggle"])),
+            GuiCliAction::Run {
+                start_minimized: true,
+                toggle_flag: true,
+            }
+        );
+        assert_eq!(
+            parse_cli_action(&to_args(&["omenmon-gui.exe", "-Run", "Gui"])),
+            GuiCliAction::Run {
+                start_minimized: true,
+                toggle_flag: false,
+            }
+        );
+        let ver = format_gui_version_text();
+        assert!(
+            ver.contains(env!("CARGO_PKG_VERSION")),
+            "version text must contain CARGO_PKG_VERSION: {}",
+            ver
+        );
+        let help = format_gui_help_text();
+        assert!(help.contains("--version"));
+        assert!(help.contains("--minimize"));
+        assert!(help.contains("GPL-3.0-only"));
+    }
+
+    #[test]
+    fn test_settings_validation_rejects_inverted_refresh_rates_and_empty_custom_cmd() {
+        let w = create_test_window();
+        let base = AppConfig::code_defaults();
+        let cs = RefCell::new(CurveEditorState::default());
+        prepopulate_window_from_config(&w, true, &base, &cs);
+
+        // Inverted refresh rate presets (High < Low) must be rejected
+        w.set_preset_refresh_high(60);
+        w.set_preset_refresh_low(144);
+        let err = collect_settings_from_ui(&w, &base)
+            .expect_err("High Hz < Low Hz must fail settings validation");
+        assert!(
+            err.contains("High"),
+            "error should describe refresh rate ordering: {}",
+            err
+        );
+
+        // Restoring valid ordering succeeds
+        w.set_preset_refresh_high(144);
+        w.set_preset_refresh_low(60);
+        assert!(collect_settings_from_ui(&w, &base).is_ok());
+
+        // Custom OMEN Key App enabled with blank command must be rejected
+        w.set_key_custom_action_enabled(true);
+        w.set_key_custom_action_exec_cmd("   ".into());
+        let cmd_err = collect_settings_from_ui(&w, &base)
+            .expect_err("Custom App enabled with empty command must fail validation");
+        assert!(
+            cmd_err.contains("Command"),
+            "error should describe missing custom command: {}",
+            cmd_err
+        );
+
+        // Providing a non-empty command succeeds
+        w.set_key_custom_action_exec_cmd("notepad.exe".into());
+        let ok = collect_settings_from_ui(&w, &base).expect("valid custom app command");
+        assert_eq!(ok.key_custom_action_exec_cmd, "notepad.exe");
     }
 }

@@ -1,5 +1,5 @@
 use crate::config::{AppConfig, FanProgramConfig, SensorSource};
-use crate::error::Result;
+use crate::error::{BiosError, OmenError, Result};
 use crate::hw::bios_types::{FanMode, GpuPowerData};
 use crate::hw::fan_curve::{
     FanCurve, FanCurveEvaluator, LEVEL_MAX_DEFAULT, resolve_writable_ceiling,
@@ -19,11 +19,16 @@ pub enum ProgramSeverity {
     Important,
 }
 
-/// Human-readable status update emitted by `FanProgramRunner`.
+/// Human-readable status update emitted by `FanProgramRunner`, accompanied by
+/// structured telemetry fields so CLI/GUI consumers never need to parse `message`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProgramStatusEvent {
     pub severity: ProgramSeverity,
     pub message: String,
+    pub cpu_temp: Option<i32>,
+    pub gpu_temp: Option<i32>,
+    pub fan1_level: Option<u8>,
+    pub fan2_level: Option<u8>,
 }
 
 /// Summary of a single `update()` or `tick()` pass.
@@ -62,10 +67,12 @@ pub struct FanProgramRunner {
     last_gpu_power: GpuPowerData,
     last_ac_online: Option<bool>,
     gpu_temp_observed: bool,
+    gpu_power_supported: Option<bool>,
 
     last_program_tick: Option<Instant>,
     last_heartbeat: Instant,
     last_status: Option<ProgramStatusEvent>,
+    last_outcome: Option<TickOutcome>,
 }
 
 impl FanProgramRunner {
@@ -86,9 +93,11 @@ impl FanProgramRunner {
             last_gpu_power: GpuPowerData::default(),
             last_ac_online: None,
             gpu_temp_observed: false,
+            gpu_power_supported: None,
             last_program_tick: None,
             last_heartbeat: now,
             last_status: None,
+            last_outcome: None,
         }
     }
 
@@ -128,6 +137,17 @@ impl FanProgramRunner {
 
     pub fn last_status(&self) -> Option<&ProgramStatusEvent> {
         self.last_status.as_ref()
+    }
+
+    /// Returns the most recent structured [`TickOutcome`] emitted by `update()`.
+    pub fn last_outcome(&self) -> Option<&TickOutcome> {
+        self.last_outcome.as_ref()
+    }
+
+    /// Returns whether BIOS `SetGpuPower` (`0x22`) has been observed as supported (`Some(true)`),
+    /// latched as unsupported (`Some(false)`), or not yet probed (`None`).
+    pub const fn gpu_power_supported(&self) -> Option<bool> {
+        self.gpu_power_supported
     }
 
     /// Starts (or switches to) the named fan program from `AppConfig::fan_programs`.
@@ -288,8 +308,9 @@ impl FanProgramRunner {
         self.last_fan_mode = FanMode::Default;
         self.last_gpu_power = GpuPowerData::default();
         self.last_program_tick = None;
+        self.last_outcome = None;
 
-        self.record_status(ProgramSeverity::Notice, "Fan program ended");
+        self.record_status(ProgramSeverity::Notice, "Fan program ended", None);
         restore_res?;
         Ok(true)
     }
@@ -408,7 +429,16 @@ impl FanProgramRunner {
             "CPU {:02} C GPU {:02} C Fans {:02}, {:02}",
             cpu_temp, gpu_temp, cpu_level, gpu_level
         );
-        let status = self.record_status(ProgramSeverity::Notice, status_msg);
+        let status = self.record_status(
+            ProgramSeverity::Notice,
+            status_msg,
+            Some((
+                i32::from(cpu_temp),
+                i32::from(gpu_temp),
+                cpu_level,
+                gpu_level,
+            )),
+        );
 
         self.set_fan_level(platform, cpu_level, gpu_level)?;
 
@@ -426,7 +456,7 @@ impl FanProgramRunner {
 
         self.last_program_tick = Some(self.clock.now());
 
-        Ok(TickOutcome {
+        let outcome = TickOutcome {
             applied: true,
             deferred_resume_grace: false,
             cpu_temp,
@@ -438,7 +468,10 @@ impl FanProgramRunner {
             countdown_extended,
             heartbeat_sent: false,
             status: Some(status),
-        })
+        };
+        self.last_outcome = Some(outcome.clone());
+
+        Ok(outcome)
     }
 
     /// Updates the EC manual-mode countdown register (`XFCD`) when below
@@ -656,7 +689,11 @@ impl FanProgramRunner {
         platform.set_fan_levels(fan0, fan1)
     }
 
-    fn restore_hardware_baseline(&self, platform: &Platform, restore_fan_mode: bool) -> Result<()> {
+    fn restore_hardware_baseline(
+        &mut self,
+        platform: &Platform,
+        restore_fan_mode: bool,
+    ) -> Result<()> {
         // Execute every restoration step best-effort so a single transient BIOS/EC error
         // never leaves fans stuck in manual mode or wrong power state.
         let mut first_err = None;
@@ -700,27 +737,66 @@ impl FanProgramRunner {
         Ok(())
     }
 
+    fn is_unsupported_gpu_power_error(err: &BiosError) -> bool {
+        matches!(
+            err,
+            BiosError::CommandUnavailable
+                | BiosError::ErrorCode(1 | 3 | 4 | 6 | 46)
+                | BiosError::FirmwareSafetySkip(_, _)
+        )
+    }
+
+    fn latch_gpu_power_unsupported(&mut self, platform: &Platform, err: &BiosError) {
+        if self.gpu_power_supported != Some(false) {
+            warn!(
+                "FanProgramRunner: BIOS SetGpuPower (0x22) is unsupported on board '{}' ({}); \
+                 latching GPU power control off for this session so fan curve, XFCD countdown, \
+                 and BIOS heartbeat continue cleanly.",
+                platform.product_id, err
+            );
+            self.gpu_power_supported = Some(false);
+        }
+    }
+
     fn update_gpu_power(
-        &self,
+        &mut self,
         platform: &Platform,
         force_update: bool,
         power: Option<GpuPowerData>,
     ) -> Result<()> {
+        if self.gpu_power_supported == Some(false) {
+            return Ok(());
+        }
         let Some(ref bios) = platform.bios else {
             return Ok(());
         };
         let target = power.unwrap_or(self.active_gpu_power);
         let interval = Duration::from_millis(u64::from(self.config.gpu_power_set_interval));
-        if force_update {
-            bios.set_gpu_power_with_interval(&target, interval)?;
-            return Ok(());
-        }
-        let current = bios.get_gpu_power().ok();
-        let needs_update = current
-            .map(|c| c.custom_tgp != target.custom_tgp || c.ppab != target.ppab)
-            .unwrap_or(true);
+
+        let needs_update = if force_update {
+            true
+        } else {
+            match bios.get_gpu_power() {
+                Ok(c) => c.custom_tgp != target.custom_tgp || c.ppab != target.ppab,
+                Err(err) if Self::is_unsupported_gpu_power_error(&err) => {
+                    self.latch_gpu_power_unsupported(platform, &err);
+                    return Ok(());
+                }
+                Err(_) => true,
+            }
+        };
+
         if needs_update {
-            bios.set_gpu_power_with_interval(&target, interval)?;
+            match bios.set_gpu_power_with_interval(&target, interval) {
+                Ok(()) => {
+                    self.gpu_power_supported = Some(true);
+                }
+                Err(err) if Self::is_unsupported_gpu_power_error(&err) => {
+                    self.latch_gpu_power_unsupported(platform, &err);
+                    return Ok(());
+                }
+                Err(err) => return Err(OmenError::Bios(err)),
+            }
         }
         Ok(())
     }
@@ -729,10 +805,19 @@ impl FanProgramRunner {
         &mut self,
         severity: ProgramSeverity,
         message: impl Into<String>,
+        metrics: Option<(i32, i32, u8, u8)>,
     ) -> ProgramStatusEvent {
+        let (cpu_temp, gpu_temp, fan1_level, fan2_level) = match metrics {
+            Some((ct, gt, f1, f2)) => (Some(ct), Some(gt), Some(f1), Some(f2)),
+            None => (None, None, None, None),
+        };
         let evt = ProgramStatusEvent {
             severity,
             message: message.into(),
+            cpu_temp,
+            gpu_temp,
+            fan1_level,
+            fan2_level,
         };
         self.last_status = Some(evt.clone());
         evt
@@ -1564,5 +1649,226 @@ mod tests {
         );
         assert_eq!(ec.regs.lock().unwrap()[0x62], 0x00);
         assert_eq!(ec.regs.lock().unwrap()[0x63], 0x00);
+    }
+
+    #[test]
+    fn test_unsupported_set_gpu_power_latches_once_no_storm_and_structured_status() {
+        struct UnsupportedGpuPowerBios {
+            inner: Arc<MockBios>,
+            err_kind: fn() -> BiosError,
+            fail_get: bool,
+            get_gpu_attempts: AtomicU32,
+            set_gpu_attempts: AtomicU32,
+        }
+
+        impl BiosClient for UnsupportedGpuPowerBios {
+            fn board_id(&self) -> &str {
+                self.inner.board_id()
+            }
+            fn send_raw(
+                &self,
+                cmd: u32,
+                cmd_type: u32,
+                input: &[u8],
+                out_size: usize,
+            ) -> BiosResult<Vec<u8>> {
+                self.inner.send_raw(cmd, cmd_type, input, out_size)
+            }
+            fn get_temperature(&self) -> BiosResult<u8> {
+                self.inner.get_temperature()
+            }
+            fn get_fan_count(&self) -> BiosResult<u8> {
+                self.inner.get_fan_count()
+            }
+            fn get_fan_level(&self) -> BiosResult<(u8, u8)> {
+                self.inner.get_fan_level()
+            }
+            fn set_fan_level(&self, fan1: u8, fan2: u8) -> BiosResult<()> {
+                self.inner.set_fan_level(fan1, fan2)
+            }
+            fn set_fan_mode(&self, mode: FanMode) -> BiosResult<()> {
+                self.inner.set_fan_mode(mode)
+            }
+            fn get_max_fan(&self) -> BiosResult<bool> {
+                self.inner.get_max_fan()
+            }
+            fn set_max_fan(&self, enable: bool) -> BiosResult<()> {
+                self.inner.set_max_fan(enable)
+            }
+            fn get_fan_table(&self) -> BiosResult<FanTable> {
+                self.inner.get_fan_table()
+            }
+            fn set_fan_table(&self, table: &FanTable) -> BiosResult<()> {
+                self.inner.set_fan_table(table)
+            }
+            fn get_fan_type(&self) -> BiosResult<u8> {
+                self.inner.get_fan_type()
+            }
+            fn get_gpu_power(&self) -> BiosResult<GpuPowerData> {
+                self.get_gpu_attempts.fetch_add(1, Ordering::SeqCst);
+                if self.fail_get {
+                    Err((self.err_kind)())
+                } else {
+                    self.inner.get_gpu_power()
+                }
+            }
+            fn set_gpu_power(&self, _power: &GpuPowerData) -> BiosResult<()> {
+                self.set_gpu_attempts.fetch_add(1, Ordering::SeqCst);
+                Err((self.err_kind)())
+            }
+            fn set_gpu_power_with_interval(
+                &self,
+                _power: &GpuPowerData,
+                _interval: Duration,
+            ) -> BiosResult<()> {
+                self.set_gpu_attempts.fetch_add(1, Ordering::SeqCst);
+                Err((self.err_kind)())
+            }
+            fn get_gpu_mode(&self) -> BiosResult<GpuMode> {
+                self.inner.get_gpu_mode()
+            }
+            fn set_gpu_mode(&self, mode: GpuMode) -> BiosResult<()> {
+                self.inner.set_gpu_mode(mode)
+            }
+            fn get_system_data(&self) -> BiosResult<SystemData> {
+                self.inner.get_system_data()
+            }
+            fn get_adapter(&self) -> BiosResult<AdapterStatus> {
+                self.inner.get_adapter()
+            }
+            fn get_born_date(&self) -> BiosResult<String> {
+                self.inner.get_born_date()
+            }
+            fn get_kbd_type(&self) -> BiosResult<KbdType> {
+                self.inner.get_kbd_type()
+            }
+            fn has_backlight(&self) -> BiosResult<bool> {
+                self.inner.has_backlight()
+            }
+            fn get_backlight(&self) -> BiosResult<Backlight> {
+                self.inner.get_backlight()
+            }
+            fn set_backlight(&self, val: Backlight) -> BiosResult<()> {
+                self.inner.set_backlight(val)
+            }
+            fn has_kbd_color_support(&self) -> BiosResult<bool> {
+                self.inner.has_kbd_color_support()
+            }
+            fn get_color_table(&self) -> BiosResult<ColorTable> {
+                self.inner.get_color_table()
+            }
+            fn set_color_table(&self, table: &ColorTable) -> BiosResult<()> {
+                self.inner.set_color_table(table)
+            }
+            fn get_anim_table(&self) -> BiosResult<AnimTable> {
+                self.inner.get_anim_table()
+            }
+            fn set_anim_table(&self, table: &AnimTable) -> BiosResult<()> {
+                self.inner.set_anim_table(table)
+            }
+            fn set_cpu_power(&self, power: &CpuPowerData) -> BiosResult<()> {
+                self.inner.set_cpu_power(power)
+            }
+            fn has_overclock(&self) -> BiosResult<u8> {
+                self.inner.has_overclock()
+            }
+            fn has_memory_overclock(&self) -> BiosResult<u8> {
+                self.inner.has_memory_overclock()
+            }
+            fn set_memory_xmp(&self, enable: bool) -> BiosResult<()> {
+                self.inner.set_memory_xmp(enable)
+            }
+            fn has_undervolt_bios(&self) -> BiosResult<u8> {
+                self.inner.has_undervolt_bios()
+            }
+            fn get_throttling(&self) -> BiosResult<Throttling> {
+                self.inner.get_throttling()
+            }
+            fn set_idle(&self, on: bool) -> BiosResult<()> {
+                self.inner.set_idle(on)
+            }
+        }
+
+        for (err_fn, fail_get, expected_set_attempts) in [
+            (
+                (|| BiosError::CommandUnavailable) as fn() -> BiosError,
+                false,
+                1,
+            ),
+            (|| BiosError::ErrorCode(4), false, 1),
+            (|| BiosError::CommandUnavailable, true, 0),
+        ] {
+            let mut regs = [0u8; 256];
+            regs[0x57] = 72; // CPUT = 72 -> level 40
+            regs[0xB7] = 55; // GPTM = 55 -> level 28
+            regs[0x63] = 10; // XFCD < 20 -> should extend to 120
+            let ec = MockEc::new(regs);
+            let inner_bios = MockBios::new("8BCD", 72);
+            let bios = Arc::new(UnsupportedGpuPowerBios {
+                inner: inner_bios.clone(),
+                err_kind: err_fn,
+                fail_get,
+                get_gpu_attempts: AtomicU32::new(0),
+                set_gpu_attempts: AtomicU32::new(0),
+            });
+            let mut cfg = make_test_config();
+            cfg.fan_program_mode_check_first = true;
+            let plat = Platform::from_config_and_interfaces(
+                "8BCD",
+                &cfg,
+                Some(bios.clone()),
+                Some(ec.clone()),
+                None,
+            );
+
+            let clock = FakeClock::new();
+            let mut runner = FanProgramRunner::new(cfg, clock.clone());
+            assert!(runner.run(&plat, "Power", false).unwrap());
+            assert_eq!(runner.gpu_power_supported(), Some(false));
+            assert_eq!(
+                bios.set_gpu_attempts.load(Ordering::SeqCst),
+                expected_set_attempts
+            );
+            let get_after_run = bios.get_gpu_attempts.load(Ordering::SeqCst);
+            assert!(
+                get_after_run <= 2,
+                "Expected at most 2 GetGpuPower calls during run(), got {}",
+                get_after_run
+            );
+            // Countdown extension still ran on the initial update!
+            assert_eq!(ec.read_byte(0x63).unwrap(), 120);
+
+            // Structured telemetry on ProgramStatusEvent & last_outcome
+            let status = runner.last_status().expect("status populated");
+            assert_eq!(status.cpu_temp, Some(72));
+            assert_eq!(status.gpu_temp, Some(55));
+            assert_eq!(status.fan1_level, Some(40));
+            assert_eq!(status.fan2_level, Some(28));
+            let outcome = runner.last_outcome().expect("outcome populated");
+            assert_eq!((outcome.cpu_level, outcome.gpu_level), (40, 28));
+
+            // Subsequent ticks advance timers & heartbeat without retrying SetGpuPower (no retry storm)
+            let fan_count_before = inner_bios.fan_count_calls.load(Ordering::SeqCst);
+            for _ in 0..3 {
+                clock.advance(Duration::from_secs(31));
+                let tick_out = runner.tick(&plat, true).unwrap();
+                assert!(tick_out.applied);
+                assert!(tick_out.heartbeat_sent);
+            }
+            assert_eq!(
+                bios.set_gpu_attempts.load(Ordering::SeqCst),
+                expected_set_attempts,
+                "Unsupported SetGpuPower must latch once and never retry-storm"
+            );
+            assert_eq!(
+                bios.get_gpu_attempts.load(Ordering::SeqCst),
+                get_after_run,
+                "Unsupported GetGpuPower must latch once and never retry-storm"
+            );
+            assert!(
+                inner_bios.fan_count_calls.load(Ordering::SeqCst) >= fan_count_before + 3,
+                "BIOS heartbeat must continue running even when SetGpuPower is unsupported"
+            );
+        }
     }
 }

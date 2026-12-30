@@ -1,7 +1,7 @@
 use crate::args::FanArgs;
 use crate::commands::CliContext;
 use crate::error::{CliError, CliResult};
-use crate::format::create_styled_table;
+use crate::format::create_styled_table_with_color;
 use comfy_table::Cell;
 use omenmon_core::hw::bios_types::FanMode;
 use omenmon_core::hw::fan_curve::{LEVEL_MAX_DEFAULT, resolve_writable_ceiling};
@@ -49,26 +49,57 @@ pub fn execute_fan_command(ctx: &mut CliContext, args: &FanArgs) -> CliResult<Va
 
     let configured_max = ctx.config.fan_level_max.min(LEVEL_MAX_DEFAULT as u16) as u8;
     let ceiling = resolve_writable_ceiling(&platform.preset, configured_max);
+    let max_allowed_level = if args.force && platform.has_max_fan_freeze() {
+        configured_max
+    } else {
+        ceiling
+    };
 
-    // Strict --level bounds validation against resolved board/config ceiling (0..=55, or 0..=54 on freeze boards)
+    // Enforce/warn HasMaxFanFreeze safety guard before issuing max fan or forced high levels
+    let mut freeze_warning: Option<String> = None;
+
+    // Strict --level bounds validation against resolved board/config ceiling (0..=55, or 0..=54 on freeze boards unless --force)
     let parsed_level = if let Some((l0, l1)) = parsed_level_raw {
-        if l0 > u16::from(ceiling) || l1 > u16::from(ceiling) {
+        if l0 > u16::from(max_allowed_level) || l1 > u16::from(max_allowed_level) {
+            let hint = if !args.force
+                && platform.has_max_fan_freeze()
+                && l0 <= u16::from(configured_max)
+                && l1 <= u16::from(configured_max)
+            {
+                " Pass --force to override the HasMaxFanFreeze ceiling."
+            } else {
+                ""
+            };
             return Err(CliError::Usage(format!(
-                "Fan level ({}, {}) out of bounds: valid range for board '{}' is 0..={} (0.0..={:.1} krpm)",
+                "Fan level ({}, {}) out of bounds: valid range for board '{}' is 0..={} (0.0..={:.1} krpm).{}",
                 l0,
                 l1,
                 platform.product_id,
-                ceiling,
-                f64::from(ceiling) / 10.0
+                max_allowed_level,
+                f64::from(max_allowed_level) / 10.0,
+                hint
             )));
+        }
+        if args.force
+            && platform.has_max_fan_freeze()
+            && (l0 > u16::from(ceiling) || l1 > u16::from(ceiling))
+        {
+            let msg = format!(
+                "Board '{}' is on the HasMaxFanFreeze list: forcing fan level ({}, {}) above safe ceiling {} can lock the EC fan controller until reboot.",
+                platform.product_id, l0, l1, ceiling
+            );
+            writeln!(
+                ctx.err,
+                "WARNING: {} Proceeding because --force was set.",
+                msg
+            )?;
+            freeze_warning = Some(msg);
         }
         Some((l0 as u8, l1 as u8))
     } else {
         None
     };
 
-    // Enforce/warn HasMaxFanFreeze safety guard before issuing set_max_fan(true)
-    let mut freeze_warning: Option<String> = None;
     if args.max == Some(true) && platform.has_max_fan_freeze() {
         let msg = format!(
             "Board '{}' is on the HasMaxFanFreeze list: enabling 100% max fan can lock the EC fan controller until reboot (safe manual ceiling is {}).",
@@ -99,7 +130,11 @@ pub fn execute_fan_command(ctx: &mut CliContext, args: &FanArgs) -> CliResult<Va
     }
 
     if let Some(enable_max) = args.max {
-        platform.set_max_fan(enable_max)?;
+        if enable_max && args.force {
+            platform.set_max_fan_forced(true)?;
+        } else {
+            platform.set_max_fan(enable_max)?;
+        }
         applied.insert("max_fan".into(), json!(enable_max));
         if !ctx.json {
             writeln!(ctx.out, "Max fan mode set to {}.", enable_max)?;
@@ -131,7 +166,11 @@ pub fn execute_fan_command(ctx: &mut CliContext, args: &FanArgs) -> CliResult<Va
     }
 
     if let Some((f1, f2)) = parsed_level {
-        platform.set_fan_levels(f1, f2)?;
+        if args.force {
+            platform.set_fan_levels_forced(f1, f2)?;
+        } else {
+            platform.set_fan_levels(f1, f2)?;
+        }
         applied.insert("fan_levels".into(), json!([f1, f2]));
         if !ctx.json {
             writeln!(
@@ -182,7 +221,10 @@ pub fn execute_fan_command(ctx: &mut CliContext, args: &FanArgs) -> CliResult<Va
             )?;
         }
 
-        let mut table = create_styled_table(&["Component", "RPM", "Speed Level", "Temperature"]);
+        let mut table = create_styled_table_with_color(
+            &["Component", "RPM", "Speed Level", "Temperature"],
+            ctx.color,
+        );
 
         table.add_row(vec![
             Cell::new("Fan 1 (CPU)"),
@@ -521,5 +563,49 @@ mod tests {
         assert_eq!(val["applied"]["manual_mode"], true);
         assert_eq!(val["applied"]["countdown_secs"], 120);
         assert_eq!(ec.regs.lock().unwrap()[0x63], 120);
+    }
+
+    #[test]
+    fn test_fan_force_level_overrides_freeze_board_ceiling_via_forced_api() {
+        let ec = MockEc::new([0u8; 256]);
+        let bios = MockBios::new("8D3F"); // HasMaxFanFreeze board (safe ceiling = 54)
+        let wmi = MockWmi::new("8D3F", "SER");
+        let err_buf = SharedBuffer::new();
+        let mut ctx = CliContext::mock(
+            MockTaskBackend::new(),
+            Box::new(SharedBuffer::new()),
+            Box::new(err_buf.clone()),
+        )
+        .with_bios(Some(bios.clone()))
+        .with_ec(Some(ec))
+        .with_wmi(Some(wmi))
+        .with_json(true);
+
+        // Without --force, 55,55 is rejected on 8D3F
+        let err = execute_fan_command(
+            &mut ctx,
+            &FanArgs {
+                level: Some("55,55".into()),
+                force: false,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("--force"), "err={}", err);
+
+        // With --force, 55,55 is applied via set_fan_levels_forced without clamping to 54
+        let val = execute_fan_command(
+            &mut ctx,
+            &FanArgs {
+                level: Some("55,55".into()),
+                force: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(val["applied"]["fan_levels"], json!([55, 55]));
+        assert!(val["freeze_warning"].as_str().unwrap().contains("8D3F"));
+        assert!(err_buf.as_string().contains("WARNING:"));
+        assert_eq!(*bios.fan_levels.lock().unwrap(), (55, 55));
     }
 }

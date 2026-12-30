@@ -1,11 +1,13 @@
 #
 #  //\\   OmenMon: Hardware Monitoring & Control Utility
 # //  \\  Copyright © 2023-2026 Piotr Szczepański & seakyy * License: GPL3
-#     //  https://omenmon.github.io/
+#     //  https://github.com/seakyy/OmenMon-Reborn
 #
 # OmenMon Automated Release Workflow (Rust v2.0.0+)
-# Stage 1 (windows-2022): Tag/SemVer/Manifest Gate, Format/Clippy/Test/Build,
-#                         PE Manifest Verification, Optional Authenticode Sign, Package
+# Stage 0 (ubuntu-latest): RustSec cargo-audit & cargo-deny Security/License Gate
+# Stage 1 (windows-2022):  Tag/SemVer/Manifest/Version Gate, Format/Clippy/Test/Build,
+#                          PE Manifest Gate, Optional Authenticode Sign (EXEs + MSI),
+#                          WiX v4 MSI, Portable ZIP, CycloneDX SBOM, Smoke Tests & Checksums
 # Stage 2 (ubuntu-latest): SHA-256 Integrity Check, CHANGELOG Extraction,
 #                          SLSA Build Provenance Attestation & GitHub Release Publish
 
@@ -48,8 +50,39 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  security-gate:
+    name: "Stage 0: RustSec & cargo-deny Security Gate (Linux)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+
+    steps:
+      - name: "Checkout release tag"
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag_name || github.ref }}
+          fetch-depth: 1
+
+      - name: "Install cargo-audit & cargo-deny"
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit, cargo-deny
+
+      - name: "Audit Cargo.lock against RustSec Advisory DB (Windows x64)"
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo audit --target-os windows --target-arch x86_64
+
+      - name: "Enforce cargo-deny Policy (Licenses, Advisories, Bans & Sources)"
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo deny check --hide-inclusion-graph
+
   validate-and-build:
-    name: "Stage 1: Validate, Test, Build, Sign & Package (Windows x64)"
+    name: "Stage 1: Validate, Test, Build, Sign, MSI, ZIP & SBOM (Windows x64)"
     runs-on: windows-2022
     timeout-minutes: 45
     permissions:
@@ -63,7 +96,7 @@ jobs:
       version: ${{ steps.gate.outputs.version }}
       is_prerelease: ${{ steps.gate.outputs.is_prerelease }}
       is_draft: ${{ steps.gate.outputs.is_draft }}
-      signed: ${{ steps.sign.outputs.signed }}
+      signed: ${{ steps.sign-exes.outputs.signed }}
 
     steps:
       - name: "Configure Git LF Checkout (Windows)"
@@ -75,7 +108,7 @@ jobs:
           ref: ${{ inputs.tag_name || github.ref }}
           fetch-depth: 1
 
-      - name: "Strict Tag, SemVer, Asset & Manifest Gate"
+      - name: "Strict Tag, SemVer, Asset, Manifest & Hardcoded-Version Gate"
         id: gate
         env:
           INPUT_TAG: ${{ inputs.tag_name }}
@@ -104,7 +137,16 @@ jobs:
             "Resources\Logo128.png",
             "OmenMon.xml",
             "OmenMon.manifest",
-            "Cargo.toml"
+            "Cargo.toml",
+            "LICENSE.md",
+            "THIRD_PARTY_NOTICES.md",
+            "SECURITY.md",
+            "deny.toml",
+            "rust-toolchain.toml",
+            "packaging\wix\OmenMon.wxs",
+            "packaging\wix\cleanup-uninstall.ps1",
+            "packaging\wix\build-msi.ps1",
+            "packaging\sbom\generate-sbom.py"
           )) {
             if (-not (Test-Path $asset) -or (Get-Item $asset).Length -eq 0) {
               throw "Required release asset missing or empty: $asset"
@@ -120,17 +162,53 @@ jobs:
             throw "Version mismatch: tag '$tag' base version is '$baseVersion', but Cargo.toml [workspace.package] version is '$cargoVersion'."
           }
 
-          [xml]$manifestXml = Get-Content -Raw -Path "OmenMon.manifest"
-          $nsMgr = [System.Xml.XmlNamespaceManager]::new($manifestXml.NameTable)
-          $nsMgr.AddNamespace("a1", "urn:schemas-microsoft-com:asm.v1")
-          $identity = $manifestXml.SelectSingleNode("//a1:assemblyIdentity", $nsMgr)
-          if (-not $identity) {
-            throw "Could not locate <a1:assemblyIdentity> in OmenMon.manifest"
-          }
-          $manifestVersion = $identity.GetAttribute("version")
           $expectedManifestVersion = "$baseVersion.0"
-          if ($manifestVersion -ne $expectedManifestVersion) {
-            throw "Manifest mismatch: expected version='$expectedManifestVersion' in OmenMon.manifest, found '$manifestVersion'."
+          $manifestChecks = @(
+            @{ Path = "OmenMon.manifest"; Level = "requireAdministrator" }
+          )
+          if (Test-Path "OmenMon-cli.manifest") {
+            $manifestChecks += @{ Path = "OmenMon-cli.manifest"; Level = "asInvoker" }
+          }
+
+          foreach ($mc in $manifestChecks) {
+            [xml]$manifestXml = Get-Content -Raw -Path $mc.Path
+            $nsMgr = [System.Xml.XmlNamespaceManager]::new($manifestXml.NameTable)
+            $nsMgr.AddNamespace("a1", "urn:schemas-microsoft-com:asm.v1")
+            $nsMgr.AddNamespace("a3", "urn:schemas-microsoft-com:asm.v3")
+            $identity = $manifestXml.SelectSingleNode("//a1:assemblyIdentity", $nsMgr)
+            if (-not $identity) {
+              throw "Could not locate <a1:assemblyIdentity> in $($mc.Path)"
+            }
+            $manifestVersion = $identity.GetAttribute("version")
+            if ($manifestVersion -ne $expectedManifestVersion) {
+              throw "Manifest mismatch in $($mc.Path): expected version='$expectedManifestVersion', found '$manifestVersion'."
+            }
+            $execLvl = $manifestXml.SelectSingleNode("//a3:requestedExecutionLevel", $nsMgr)
+            if (-not $execLvl -or $execLvl.GetAttribute("level") -ne $mc.Level) {
+              throw "Manifest privilege mismatch in $($mc.Path): expected level='$($mc.Level)'."
+            }
+          }
+
+          # Verify zero hardcoded version literals in GUI .slint / tray.rs
+          $verRegex = '\bv?' + [regex]::Escape($baseVersion) + '\b'
+          $uiScanFiles = @(Get-ChildItem -Path "crates\omenmon-gui\ui" -Filter "*.slint" -File)
+          if (Test-Path "crates\omenmon-gui\src\tray.rs") {
+            $uiScanFiles += (Get-Item "crates\omenmon-gui\src\tray.rs")
+          }
+          $hardcoded = @()
+          foreach ($file in $uiScanFiles) {
+            $lineNum = 0
+            foreach ($line in (Get-Content -Path $file.FullName)) {
+              $lineNum++
+              $code = ($line -split '//', 2)[0]
+              if ($code -match 'e\.g\.') { continue }
+              if ($code -match $verRegex) {
+                $hardcoded += "$($file.Name):${lineNum}: $($code.Trim())"
+              }
+            }
+          }
+          if ($hardcoded.Count -gt 0) {
+            throw ("Hardcoded version literal(s) found in GUI UI/tray:`n  " + ($hardcoded -join "`n  "))
           }
 
           $prereleaseChoice = if ([string]::IsNullOrWhiteSpace($env:INPUT_PRERELEASE)) {
@@ -146,7 +224,7 @@ jobs:
           }
           $isDraft = if ($env:INPUT_DRAFT -eq "true") { "true" } else { "false" }
 
-          Write-Host "[OK] Gate passed: tag=$tag, version=$fullVersion, base=$baseVersion, manifest=$manifestVersion, prerelease=$isPrerelease, draft=$isDraft"
+          Write-Host "[OK] Gate passed: tag=$tag, version=$fullVersion, base=$baseVersion, manifest=$expectedManifestVersion, prerelease=$isPrerelease, draft=$isDraft"
 
           $gateOutputs = @(
             "tag=$tag"
@@ -203,6 +281,8 @@ jobs:
           }
 
           $expectedManifestVersion = "$($env:BASE_VERSION).0"
+          $cliExpectedLevel = if (Test-Path "OmenMon-cli.manifest") { "asInvoker" } else { "requireAdministrator" }
+
           $mt = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\mt.exe" -ErrorAction SilentlyContinue |
             Sort-Object FullName -Descending |
             Select-Object -First 1 -ExpandProperty FullName
@@ -211,7 +291,14 @@ jobs:
           }
           Write-Host "Using Windows Kits mt.exe: $mt"
 
-          foreach ($exe in @($cliExe, $guiExe)) {
+          $targets = @(
+            @{ Path = $guiExe; Level = "requireAdministrator" },
+            @{ Path = $cliExe; Level = $cliExpectedLevel }
+          )
+
+          foreach ($target in $targets) {
+            $exe = $target.Path
+            $expectedLevel = $target.Level
             $name = Split-Path -Leaf $exe
             $extracted = Join-Path $env:RUNNER_TEMP "release-manifest-$name.xml"
             if (Test-Path $extracted) { Remove-Item $extracted -Force }
@@ -222,8 +309,8 @@ jobs:
             }
 
             $manifestRaw = Get-Content -Raw -Path $extracted
-            if ($manifestRaw -notmatch 'level="requireAdministrator"') {
-              throw "$name embedded manifest missing requireAdministrator"
+            if ($manifestRaw -notmatch ('level="' + [regex]::Escape($expectedLevel) + '"')) {
+              throw "$name embedded manifest missing level=`"$expectedLevel`""
             }
             if ($manifestRaw -notmatch '<[^>]*dpiAwareness>PerMonitorV2</[^>]*dpiAwareness>') {
               throw "$name embedded manifest missing PerMonitorV2"
@@ -236,12 +323,12 @@ jobs:
               throw "$name embedded manifest version mismatch (expected $expectedManifestVersion)"
             }
 
-            Write-Host "[OK] Verified embedded PE manifest for $name (v$expectedManifestVersion, requireAdministrator, PerMonitorV2, UTF-8)"
+            Write-Host "[OK] Verified embedded PE manifest for $name (v$expectedManifestVersion, $expectedLevel, PerMonitorV2, UTF-8)"
             Remove-Item $extracted -Force -ErrorAction SilentlyContinue
           }
 
       - name: "Sign & Verify Release Executables (Optional Authenticode)"
-        id: sign
+        id: sign-exes
         env:
           CODE_SIGN_CERT: ${{ secrets.CODE_SIGN_CERT }}
           CODE_SIGN_PASSWORD: ${{ secrets.CODE_SIGN_PASSWORD }}
@@ -249,7 +336,7 @@ jobs:
           $ErrorActionPreference = "Stop"
 
           if ([string]::IsNullOrWhiteSpace($env:CODE_SIGN_CERT)) {
-            Write-Host "CODE_SIGN_CERT secret is not configured; shipping unsigned release binaries."
+            Write-Host "CODE_SIGN_CERT secret is not configured; shipping unsigned release binaries and MSI."
             [System.IO.File]::AppendAllText(
               $env:GITHUB_OUTPUT,
               "signed=false`n",
@@ -273,8 +360,8 @@ jobs:
 
           $signArgs = @(
             "sign",
-            "/d", "OmenMon",
-            "/du", "https://omenmon.github.io/",
+            "/d", "OmenMon Reborn",
+            "/du", "https://github.com/seakyy/OmenMon-Reborn",
             "/f", $pfxPath,
             "/fd", "sha256",
             "/td", "sha256",
@@ -288,12 +375,12 @@ jobs:
 
           & $signtool @signArgs
           if ($LASTEXITCODE -ne 0) {
-            throw "signtool sign failed with exit code $LASTEXITCODE"
+            throw "signtool sign (EXEs) failed with exit code $LASTEXITCODE"
           }
 
           & $signtool verify /pa /v target\release\omenmon.exe target\release\omenmon-gui.exe
           if ($LASTEXITCODE -ne 0) {
-            throw "signtool verify failed with exit code $LASTEXITCODE"
+            throw "signtool verify (EXEs) failed with exit code $LASTEXITCODE"
           }
 
           Write-Host "[OK] Authenticode signature applied and verified on omenmon.exe & omenmon-gui.exe"
@@ -302,6 +389,72 @@ jobs:
             "signed=true`n",
             [System.Text.UTF8Encoding]::new($false)
           )
+
+      - name: "Build WiX v4 MSI Installer (x64)"
+        env:
+          TAG: ${{ steps.gate.outputs.tag }}
+          BASE_VERSION: ${{ steps.gate.outputs.base_version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
+          if (-not (Get-Command wix -ErrorAction SilentlyContinue)) {
+            dotnet tool install --global wix --version 4.0.5
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to install WiX v4 CLI via dotnet tool"
+            }
+          }
+
+          if (Test-Path "dist") { Remove-Item "dist" -Recurse -Force }
+          New-Item -ItemType Directory -Path "dist" -Force | Out-Null
+
+          .\packaging\wix\build-msi.ps1 -Version $env:BASE_VERSION -Tag $env:TAG -ReleaseDir "target\release" -OutDir "dist"
+          if ($LASTEXITCODE -ne 0) {
+            throw "MSI build script failed with exit code $LASTEXITCODE"
+          }
+
+      - name: "Sign & Verify MSI Installer (Optional Authenticode)"
+        if: steps.sign-exes.outputs.signed == 'true'
+        env:
+          TAG: ${{ steps.gate.outputs.tag }}
+          CODE_SIGN_PASSWORD: ${{ secrets.CODE_SIGN_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pfxPath = Join-Path $env:RUNNER_TEMP "omenmon-sign.pfx"
+          $msiPath = "dist\OmenMon-$($env:TAG)-x64.msi"
+
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) {
+            throw "signtool.exe not found in Windows Kits 10!"
+          }
+
+          $signArgs = @(
+            "sign",
+            "/d", "OmenMon Reborn",
+            "/du", "https://github.com/seakyy/OmenMon-Reborn",
+            "/f", $pfxPath,
+            "/fd", "sha256",
+            "/td", "sha256",
+            "/tr", "http://timestamp.digicert.com/",
+            "/v"
+          )
+          if (-not [string]::IsNullOrEmpty($env:CODE_SIGN_PASSWORD)) {
+            $signArgs += @("/p", $env:CODE_SIGN_PASSWORD)
+          }
+          $signArgs += @($msiPath)
+
+          & $signtool @signArgs
+          if ($LASTEXITCODE -ne 0) {
+            throw "signtool sign (MSI) failed with exit code $LASTEXITCODE"
+          }
+
+          & $signtool verify /pa /v $msiPath
+          if ($LASTEXITCODE -ne 0) {
+            throw "signtool verify (MSI) failed with exit code $LASTEXITCODE"
+          }
+          Write-Host "[OK] Authenticode signature applied and verified on $msiPath"
 
       - name: "Cleanup Temporary Signing Certificate"
         if: always()
@@ -312,18 +465,20 @@ jobs:
             Write-Host "Removed temporary signing certificate from RUNNER_TEMP."
           }
 
-      - name: "Package Release Bundle & Generate UTF-8 (No BOM) Checksums"
+      - name: "Package Portable ZIP, Generate CycloneDX SBOM & UTF-8 Checksums"
         env:
           TAG: ${{ steps.gate.outputs.tag }}
+          VERSION: ${{ steps.gate.outputs.version }}
         run: |
           $ErrorActionPreference = "Stop"
           $ProgressPreference = "SilentlyContinue"
 
           $tag = $env:TAG
           $zipName = "OmenMon-$tag-Release.zip"
+          $msiName = "OmenMon-$tag-x64.msi"
+          $sbomName = "OmenMon-$tag-sbom.cdx.json"
 
           if (Test-Path "stage") { Remove-Item "stage" -Recurse -Force }
-          if (Test-Path "dist") { Remove-Item "dist" -Recurse -Force }
           New-Item -ItemType Directory -Path "stage\docs" -Force | Out-Null
           New-Item -ItemType Directory -Path "dist" -Force | Out-Null
 
@@ -337,6 +492,7 @@ jobs:
             "CHANGELOG.md",
             "ARCHITECTURE.md",
             "LICENSE.md",
+            "THIRD_PARTY_NOTICES.md",
             "SECURITY.md"
           )
           foreach ($f in $rootFiles) {
@@ -353,6 +509,7 @@ jobs:
 
           $stageDir = Join-Path (Get-Location) "stage"
           $zipPath = Join-Path (Get-Location) "dist\$zipName"
+          if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           [System.IO.Compression.ZipFile]::CreateFromDirectory(
             $stageDir,
@@ -367,14 +524,29 @@ jobs:
           Copy-Item "target\release\omenmon.exe" -Destination "dist\omenmon.exe" -Force
           Copy-Item "target\release\omenmon-gui.exe" -Destination "dist\omenmon-gui.exe" -Force
 
+          $sbomPath = Join-Path (Get-Location) "dist\$sbomName"
+          python .\packaging\sbom\generate-sbom.py --version $env:VERSION --output $sbomPath
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $sbomPath)) {
+            throw "Failed to generate CycloneDX SBOM: $sbomPath"
+          }
+
+          $msiPath = Join-Path (Get-Location) "dist\$msiName"
+          if (-not (Test-Path $msiPath)) {
+            throw "Expected MSI artifact not found: $msiPath"
+          }
+
           $zipHash = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
+          $msiHash = (Get-FileHash -Algorithm SHA256 -Path $msiPath).Hash.ToLowerInvariant()
           $cliHash = (Get-FileHash -Algorithm SHA256 -Path "dist\omenmon.exe").Hash.ToLowerInvariant()
           $guiHash = (Get-FileHash -Algorithm SHA256 -Path "dist\omenmon-gui.exe").Hash.ToLowerInvariant()
+          $sbomHash = (Get-FileHash -Algorithm SHA256 -Path $sbomPath).Hash.ToLowerInvariant()
 
           $sumLines = @(
             "$zipHash  $zipName"
+            "$msiHash  $msiName"
             "$cliHash  omenmon.exe"
             "$guiHash  omenmon-gui.exe"
+            "$sbomHash  $sbomName"
           )
           $sumsPath = Join-Path (Get-Location) "dist\SHA256SUMS.txt"
           [System.IO.File]::WriteAllText(
@@ -388,6 +560,79 @@ jobs:
           Write-Host "--- SHA256SUMS.txt ---"
           Get-Content $sumsPath
 
+      - name: "Post-Build Release Binary, ZIP & Checksum Smoke Test"
+        env:
+          TAG: ${{ steps.gate.outputs.tag }}
+          BASE_VERSION: ${{ steps.gate.outputs.base_version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = $env:TAG
+          $baseVer = $env:BASE_VERSION
+
+          # 1. Verify every SHA256SUMS.txt entry matches dist/ files
+          foreach ($line in (Get-Content -Path "dist\SHA256SUMS.txt")) {
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            if ($line -notmatch '^([0-9a-f]{64})  (.+)$') {
+              throw "Malformed SHA256SUMS.txt line: $line"
+            }
+            $expected = $Matches[1]
+            $fname = $Matches[2]
+            $fpath = Join-Path "dist" $fname
+            if (-not (Test-Path $fpath)) { throw "SHA256SUMS.txt references missing file: $fname" }
+            $actual = (Get-FileHash -Algorithm SHA256 -Path $fpath).Hash.ToLowerInvariant()
+            if ($actual -ne $expected) {
+              throw "SHA-256 mismatch for $fname (expected $expected, got $actual)"
+            }
+          }
+          Write-Host "[OK] All SHA256SUMS.txt entries verified against dist/"
+
+          # 2. Extract portable ZIP and smoke-test binaries & bundled legal/config files
+          $smokeDir = Join-Path $env:RUNNER_TEMP "omenmon-release-smoke"
+          if (Test-Path $smokeDir) { Remove-Item $smokeDir -Recurse -Force }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::ExtractToDirectory(
+            (Join-Path (Get-Location) "dist\OmenMon-$tag-Release.zip"),
+            $smokeDir
+          )
+
+          foreach ($expectedFile in @(
+            "omenmon.exe",
+            "omenmon-gui.exe",
+            "OmenMon.xml",
+            "LICENSE.md",
+            "THIRD_PARTY_NOTICES.md",
+            "SECURITY.md",
+            "docs\MANUAL.md"
+          )) {
+            $p = Join-Path $smokeDir $expectedFile
+            if (-not (Test-Path $p) -or (Get-Item $p).Length -eq 0) {
+              throw "Extracted ZIP missing expected file: $expectedFile"
+            }
+          }
+
+          $cliSmoke = Join-Path $smokeDir "omenmon.exe"
+          $guiSmoke = Join-Path $smokeDir "omenmon-gui.exe"
+
+          $cliVer = (& $cliSmoke --version) -join "`n"
+          if ($LASTEXITCODE -ne 0 -or $cliVer -notmatch [regex]::Escape($baseVer)) {
+            throw "Extracted omenmon.exe --version failed (exit=$LASTEXITCODE, out='$cliVer')"
+          }
+          Write-Host "[OK] Extracted omenmon.exe --version -> $cliVer"
+
+          $manJson = (& $cliSmoke man --json) -join "`n"
+          if ($LASTEXITCODE -ne 0 -or -not ($manJson | ConvertFrom-Json)) {
+            throw "Extracted omenmon.exe man --json failed (exit=$LASTEXITCODE)"
+          }
+          Write-Host "[OK] Extracted omenmon.exe man --json"
+
+          $guiVer = (& $guiSmoke --version) -join "`n"
+          if ($LASTEXITCODE -ne 0 -or $guiVer -notmatch [regex]::Escape($baseVer)) {
+            throw "Extracted omenmon-gui.exe --version failed (exit=$LASTEXITCODE, out='$guiVer')"
+          }
+          Write-Host "[OK] Extracted omenmon-gui.exe --version -> $guiVer"
+
+          Remove-Item $smokeDir -Recurse -Force -ErrorAction SilentlyContinue
+
       - name: "Upload Release Bundle Artifact"
         uses: actions/upload-artifact@v7
         with:
@@ -398,7 +643,9 @@ jobs:
 
   publish-release:
     name: "Stage 2: Verify Checksums, Attest Provenance & Publish Release (Linux)"
-    needs: validate-and-build
+    needs:
+      - security-gate
+      - validate-and-build
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -472,17 +719,23 @@ jobs:
             echo ""
             echo "---"
             echo ""
+            echo "### Enterprise MSI & Portable Installation"
+            echo ""
+            echo "- **Windows Installer (MSI):** \`msiexec /i OmenMon-${TAG}-x64.msi /qn\` (installs to \`Program Files\\OmenMon\`, adds CLI to PATH, clean uninstaller removes Scheduled Tasks & WMI subscriptions)"
+            echo "- **Portable ZIP:** Extract \`OmenMon-${TAG}-Release.zip\` anywhere and run \`omenmon-gui.exe\` or \`omenmon.exe\`"
+            echo "- **CycloneDX 1.5 SBOM:** \`OmenMon-${TAG}-sbom.cdx.json\`"
+            echo ""
             echo "### SHA-256 Checksums & Verification"
             echo ""
             echo '```text'
             cat dist/SHA256SUMS.txt
             echo '```'
             echo ""
-            echo "- **Windows PowerShell:** \`Get-FileHash -Algorithm SHA256 .\\OmenMon-${TAG}-Release.zip, .\\omenmon.exe, .\\omenmon-gui.exe\`"
+            echo "- **Windows PowerShell:** \`Get-FileHash -Algorithm SHA256 .\\OmenMon-${TAG}-x64.msi, .\\OmenMon-${TAG}-Release.zip, .\\omenmon.exe, .\\omenmon-gui.exe, .\\OmenMon-${TAG}-sbom.cdx.json\`"
             echo "- **Linux / macOS / Git Bash:** \`sha256sum -c SHA256SUMS.txt\`"
-            echo "- **GitHub SLSA Build Provenance:** \`gh attestation verify OmenMon-${TAG}-Release.zip --repo ${REPO}\`"
+            echo "- **GitHub SLSA Build Provenance:** \`gh attestation verify OmenMon-${TAG}-x64.msi --repo ${REPO}\`"
             if [ "$SIGNED" = "true" ]; then
-              echo "- **Authenticode Code Signature:** Signed & verified (\`signtool verify /pa\`)"
+              echo "- **Authenticode Code Signature:** Signed & verified on EXEs & MSI (\`signtool verify /pa\`)"
             else
               echo "- **Authenticode Code Signature:** Unsigned (verify SHA-256 checksums and SLSA provenance attestation above)"
             fi
@@ -497,8 +750,10 @@ jobs:
         with:
           subject-path: |
             dist/OmenMon-*.zip
+            dist/OmenMon-*.msi
             dist/omenmon.exe
             dist/omenmon-gui.exe
+            dist/OmenMon-*-sbom.cdx.json
 
       - name: "Publish or Update GitHub Release"
         env:
@@ -513,10 +768,15 @@ jobs:
           set -euo pipefail
 
           ZIP_PATH="dist/OmenMon-${TAG}-Release.zip"
-          if [ ! -f "$ZIP_PATH" ]; then
-            echo "::error::Expected release archive not found: $ZIP_PATH"
-            exit 1
-          fi
+          MSI_PATH="dist/OmenMon-${TAG}-x64.msi"
+          SBOM_PATH="dist/OmenMon-${TAG}-sbom.cdx.json"
+
+          for f in "$ZIP_PATH" "$MSI_PATH" "$SBOM_PATH" dist/omenmon.exe dist/omenmon-gui.exe dist/SHA256SUMS.txt; do
+            if [ ! -f "$f" ]; then
+              echo "::error::Expected release artifact not found: $f"
+              exit 1
+            fi
+          done
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Release ${TAG} already exists; updating metadata and clobbering assets..."
@@ -527,8 +787,10 @@ jobs:
               --prerelease="${IS_PRERELEASE}"
             gh release upload "$TAG" \
               "$ZIP_PATH" \
+              "$MSI_PATH" \
               dist/omenmon.exe \
               dist/omenmon-gui.exe \
+              "$SBOM_PATH" \
               dist/SHA256SUMS.txt \
               --clobber
           else
@@ -536,8 +798,10 @@ jobs:
             CREATE_ARGS=(
               "$TAG"
               "$ZIP_PATH"
+              "$MSI_PATH"
               dist/omenmon.exe
               dist/omenmon-gui.exe
+              "$SBOM_PATH"
               dist/SHA256SUMS.txt
               --title "OmenMon ${TAG}"
               --notes-file release-notes.md

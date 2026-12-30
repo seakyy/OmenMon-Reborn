@@ -2,13 +2,16 @@ use crate::error::{BiosError, OmenError, Result};
 use crate::hw::traits::WmiSysInfo;
 use crate::os::com::{ensure_thread_com_mta, set_wmi_proxy_blanket};
 use serde::{Deserialize, Serialize};
+use std::sync::Mutex;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Variant::{VT_BSTR, VariantClear, VariantInit};
 use windows::Win32::System::Wmi::{
     IWbemClassObject, IWbemLocator, IWbemServices, WBEM_FLAG_FORWARD_ONLY,
-    WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_INFINITE, WbemLocator,
+    WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_S_TIMEDOUT, WbemLocator,
 };
 use windows::core::BSTR;
+
+const WMI_QUERY_TIMEOUT_MS: i32 = 5_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct BaseboardInfo {
@@ -33,7 +36,7 @@ pub struct SystemMetaInfo {
 }
 
 pub struct WmiInfo {
-    services: IWbemServices,
+    services: Mutex<IWbemServices>,
 }
 
 unsafe impl Send for WmiInfo {}
@@ -54,7 +57,9 @@ impl WmiInfo {
 
             let _ = set_wmi_proxy_blanket(&services);
 
-            Ok(Self { services })
+            Ok(Self {
+                services: Mutex::new(services),
+            })
         }
     }
 
@@ -126,12 +131,12 @@ impl WmiInfo {
 
     fn query_first(&self, wql: &str) -> Result<Option<IWbemClassObject>> {
         ensure_thread_com_mta();
+        let services = self.services.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             let query_lang = BSTR::from("WQL");
             let query = BSTR::from(wql);
 
-            let enumerator = self
-                .services
+            let enumerator = services
                 .ExecQuery(
                     &query_lang,
                     &query,
@@ -144,7 +149,13 @@ impl WmiInfo {
             let mut objects = [None; 1];
             let mut return_count = 0;
 
-            let hr = enumerator.Next(WBEM_INFINITE, &mut objects, &mut return_count);
+            let hr = enumerator.Next(WMI_QUERY_TIMEOUT_MS, &mut objects, &mut return_count);
+            if hr.0 == WBEM_S_TIMEDOUT.0 {
+                return Err(OmenError::Wmi(format!(
+                    "WMI query timed out after {} ms ({})",
+                    WMI_QUERY_TIMEOUT_MS, wql
+                )));
+            }
             if hr.is_err() {
                 return Err(OmenError::Wmi(format!(
                     "WMI enumerator Next failed ({}): {:?}",

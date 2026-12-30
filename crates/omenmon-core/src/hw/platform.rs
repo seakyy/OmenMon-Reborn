@@ -1,12 +1,13 @@
 use crate::config::{
     AppConfig, SensorSource, TemperatureSensorConfig, default_temperature_sensors,
 };
-use crate::error::{OmenError, Result};
+use crate::error::{BiosError, OmenError, Result};
 use crate::hw::autocal::AutoCalStore;
 use crate::hw::autodetector::AutoDetector;
 use crate::hw::bios::BiosSession;
 use crate::hw::bios_types::FanMode;
 use crate::hw::ec::{EcTimingConfig, EmbeddedController};
+use crate::hw::fan_curve::{LEVEL_MAX_DEFAULT, resolve_writable_ceiling};
 use crate::hw::preset::{
     FanRpmSource, PlatformPreset, RpmEncoding, TempPolicy, has_max_fan_freeze, is_transcend_14,
 };
@@ -220,10 +221,18 @@ impl Platform {
         self.preset = preset;
         for s in &mut self.sensors {
             if s.source == SensorSource::Ec {
-                if s.name.eq_ignore_ascii_case("CPUT") && self.preset.temp_cpu_reg != 0 {
-                    s.reg = self.preset.temp_cpu_reg;
-                } else if s.name.eq_ignore_ascii_case("GPTM") && self.preset.temp_gpu_reg != 0 {
-                    s.reg = self.preset.temp_gpu_reg;
+                if s.name.eq_ignore_ascii_case("CPUT") {
+                    s.reg = if self.preset.temp_cpu_reg != 0 {
+                        self.preset.temp_cpu_reg
+                    } else {
+                        0x57
+                    };
+                } else if s.name.eq_ignore_ascii_case("GPTM") {
+                    s.reg = if self.preset.temp_gpu_reg != 0 {
+                        self.preset.temp_gpu_reg
+                    } else {
+                        0xB7
+                    };
                 }
             }
         }
@@ -468,7 +477,36 @@ impl Platform {
         self.get_fan_levels_ec().unwrap_or((0, 0))
     }
 
+    /// Sets CPU and GPU fan levels while enforcing the board's `HasMaxFanFreeze` writable
+    /// ceiling (`54` on all 23 freeze-prone boards, `55` otherwise).
+    ///
+    /// Preserves the BIOS auto-control release sentinel `(u8::MAX, u8::MAX)` when using BIOS
+    /// fan level control (`!fan_level_use_ec`).
+    /// Use [`Platform::set_fan_levels_forced`] only for explicit user `--force` overrides.
     pub fn set_fan_levels(&self, fan0: u8, fan1: u8) -> Result<()> {
+        if !self.fan_level_use_ec && fan0 == u8::MAX && fan1 == u8::MAX {
+            return self.set_fan_levels_forced(u8::MAX, u8::MAX);
+        }
+        let ceiling = resolve_writable_ceiling(&self.preset, LEVEL_MAX_DEFAULT);
+        let safe_fan0 = fan0.min(ceiling);
+        let safe_fan1 = fan1.min(ceiling);
+        if safe_fan0 != fan0 || safe_fan1 != fan1 {
+            tracing::warn!(
+                "Platform::set_fan_levels clamped ({}, {}) -> ({}, {}) to respect safe writable ceiling {} on board '{}'",
+                fan0,
+                fan1,
+                safe_fan0,
+                safe_fan1,
+                ceiling,
+                self.product_id
+            );
+        }
+        self.set_fan_levels_forced(safe_fan0, safe_fan1)
+    }
+
+    /// Sets CPU and GPU fan levels without clamping against `HasMaxFanFreeze` / `LEVEL_MAX_DEFAULT`.
+    /// Intended strictly for explicit `--force` CLI overrides or internal BIOS sentinel calls.
+    pub fn set_fan_levels_forced(&self, fan0: u8, fan1: u8) -> Result<()> {
         if self.fan_level_need_manual {
             self.set_manual(true)?;
         }
@@ -618,7 +656,27 @@ impl Platform {
         }
     }
 
+    /// Toggles BIOS max-fan override while refusing `enable == true` on all 23
+    /// `HasMaxFanFreeze` boards to prevent EC fan-controller lockups until reboot.
+    ///
+    /// Disabling (`enable == false`) is always allowed. Use [`Platform::set_max_fan_forced`]
+    /// only for explicit user `--force` overrides.
     pub fn set_max_fan(&self, enable: bool) -> Result<()> {
+        if enable && self.has_max_fan_freeze() {
+            let err = BiosError::FirmwareSafetySkip("SetMaxFan", self.product_id.clone());
+            tracing::warn!(
+                "Platform::set_max_fan(true) blocked on HasMaxFanFreeze board '{}' ({}); use safe level 54 or set_max_fan_forced(true)",
+                self.product_id,
+                err
+            );
+            return Err(err.into());
+        }
+        self.set_max_fan_forced(enable)
+    }
+
+    /// Toggles BIOS max-fan override unconditionally (bypasses `HasMaxFanFreeze` guard).
+    /// Intended strictly for explicit `--force` overrides.
+    pub fn set_max_fan_forced(&self, enable: bool) -> Result<()> {
         if let Some(ref bios) = self.bios {
             bios.set_max_fan(enable)?;
             Ok(())
@@ -1434,5 +1492,49 @@ mod tests {
         let gptm = plat.sensors.iter().find(|s| s.name == "GPTM").unwrap();
         assert_eq!(cput.reg, 0x5A);
         assert_eq!(gptm.reg, 0xBA);
+
+        // Switching back to a preset with default temp_cpu_reg=0 / temp_gpu_reg=0 resets to 0x57 / 0xB7.
+        let reset_preset = PlatformPreset::default_2022();
+        plat.apply_preset(reset_preset, &cfg.models, None);
+        let cput_reset = plat.sensors.iter().find(|s| s.name == "CPUT").unwrap();
+        let gptm_reset = plat.sensors.iter().find(|s| s.name == "GPTM").unwrap();
+        assert_eq!(cput_reset.reg, 0x57);
+        assert_eq!(gptm_reset.reg, 0xB7);
+    }
+
+    #[test]
+    fn test_has_max_fan_freeze_internal_clamp_and_forced_overrides() {
+        let cfg = AppConfig::default();
+        let bios = MockBios::new("8C30", 60, (20, 20));
+        let ec = MockEc::new([0u8; 256]);
+        let plat = Platform::from_config_and_interfaces(
+            "8C30",
+            &cfg,
+            Some(bios.clone()),
+            Some(ec.clone()),
+            None,
+        );
+        assert!(plat.has_max_fan_freeze());
+
+        // Safe-by-default set_fan_levels clamps 55 -> 54 internally on HasMaxFanFreeze boards.
+        plat.set_fan_levels(55, 60).unwrap();
+        assert_eq!(*bios.fan_levels.lock().unwrap(), (54, 54));
+
+        // Reset sentinel (255, 255) is preserved untouched to release manual control.
+        plat.set_fan_levels(u8::MAX, u8::MAX).unwrap();
+        assert_eq!(*bios.fan_levels.lock().unwrap(), (u8::MAX, u8::MAX));
+
+        // Safe-by-default set_max_fan(true) refuses on HasMaxFanFreeze boards; disabling succeeds.
+        let max_err = plat.set_max_fan(true).unwrap_err();
+        assert!(matches!(
+            max_err,
+            crate::error::OmenError::Bios(BiosError::FirmwareSafetySkip("SetMaxFan", _))
+        ));
+        plat.set_max_fan(false).unwrap();
+
+        // Explicit --force overrides bypass the clamp / refusal.
+        plat.set_fan_levels_forced(55, 55).unwrap();
+        assert_eq!(*bios.fan_levels.lock().unwrap(), (55, 55));
+        plat.set_max_fan_forced(true).unwrap();
     }
 }

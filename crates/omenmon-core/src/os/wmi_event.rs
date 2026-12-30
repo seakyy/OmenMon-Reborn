@@ -17,9 +17,11 @@ use windows::Win32::System::Variant::{VARIANT, VT_BSTR, VT_I4, VT_UI4, VariantCl
 use windows::Win32::System::Wmi::{
     IEnumWbemClassObject, IWbemClassObject, IWbemLocator, IWbemServices, WBEM_E_NOT_FOUND,
     WBEM_FLAG_CREATE_OR_UPDATE, WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY,
-    WBEM_GENERIC_FLAG_TYPE, WBEM_INFINITE, WBEM_S_TIMEDOUT, WbemLocator,
+    WBEM_GENERIC_FLAG_TYPE, WBEM_S_TIMEDOUT, WbemLocator,
 };
 use windows::core::{BSTR, PCWSTR};
+
+const WMI_SUBSCRIPTION_ENUM_TIMEOUT_MS: i32 = 5_000;
 
 /// Recommended WMI event `IEnumWbemClassObject::Next` / multiplexer poll interval (500 ms),
 /// reducing idle wakeups & cross-process WMI RPCs by >4x compared to 120 ms while keeping
@@ -252,8 +254,9 @@ impl Win32WmiSubscriptionBackend {
                 loop {
                     let mut objs = [None; 1];
                     let mut count = 0u32;
-                    let hr = enumerator.Next(WBEM_INFINITE, &mut objs, &mut count);
-                    if hr.is_err() || count == 0 {
+                    let hr =
+                        enumerator.Next(WMI_SUBSCRIPTION_ENUM_TIMEOUT_MS, &mut objs, &mut count);
+                    if hr.is_err() || hr.0 == WBEM_S_TIMEDOUT.0 || count == 0 {
                         break;
                     }
                     if let Some(obj) = objs[0].as_ref()
@@ -404,8 +407,8 @@ impl WmiSubscriptionBackend for Win32WmiSubscriptionBackend {
             loop {
                 let mut objs = [None; 1];
                 let mut count = 0u32;
-                let hr = enumerator.Next(WBEM_INFINITE, &mut objs, &mut count);
-                if hr.is_err() || count == 0 {
+                let hr = enumerator.Next(WMI_SUBSCRIPTION_ENUM_TIMEOUT_MS, &mut objs, &mut count);
+                if hr.is_err() || hr.0 == WBEM_S_TIMEDOUT.0 || count == 0 {
                     break;
                 }
                 if let Some(obj) = objs[0].as_ref()

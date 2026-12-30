@@ -1,5 +1,6 @@
-use crate::state::{MonitorSnapshot, format_color_table_hex, parse_color_preset};
-use crate::tray_icon_gen::{build_tray_icon, celsius_to_fahrenheit};
+use crate::state::{MonitorSnapshot, format_color_table_hex, localized_msg, parse_color_preset};
+use crate::tray_icon_gen::{build_tray_icon_with_options, celsius_to_fahrenheit};
+use crate::win32_ui::{is_windows_taskbar_light_theme, query_system_tray_icon_size};
 use muda::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use omenmon_core::config::AppConfig;
 use omenmon_core::hw::battery_care::{ADAPTIVE_BATTERY_EXTENDER_SETTING_NAME, BatteryCareLimit};
@@ -59,6 +60,8 @@ struct IconRenderKey {
     use_fahrenheit: bool,
     dynamic_enabled: bool,
     has_background: bool,
+    icon_size: u32,
+    light_taskbar: bool,
 }
 
 /// Event-driven Windows system tray controller with full C# parity menu, dynamic
@@ -122,6 +125,8 @@ pub struct SystemTray {
     last_update_menu_enabled: bool,
     last_icon_key: Option<IconRenderKey>,
     last_tooltip: String,
+    import_label: String,
+    export_label: String,
 }
 
 impl SystemTray {
@@ -135,14 +140,38 @@ impl SystemTray {
         let action_map = Arc::new(Mutex::new(HashMap::<MenuId, TrayAction>::new()));
         let mut map = action_map.lock().unwrap_or_else(|e| e.into_inner());
 
-        let item_toggle = MenuItem::new("Show / Hide OmenMon", true, None);
+        let item_toggle = MenuItem::new(
+            localized_msg(config, "GuiTrayShowHide", "Show / Hide OmenMon"),
+            true,
+            None,
+        );
         map.insert(item_toggle.id().clone(), TrayAction::ToggleWindow);
 
         // --- Fan Modes submenu ---
-        let chk_mode_default = CheckMenuItem::new("Default / Auto", true, true, None);
-        let chk_mode_perf = CheckMenuItem::new("Performance", true, false, None);
-        let chk_mode_cool = CheckMenuItem::new("Cool", true, false, None);
-        let chk_mode_quiet = CheckMenuItem::new("Quiet / Eco", true, false, None);
+        let chk_mode_default = CheckMenuItem::new(
+            localized_msg(config, "GuiFanModeDefault", "Default / Auto"),
+            true,
+            true,
+            None,
+        );
+        let chk_mode_perf = CheckMenuItem::new(
+            localized_msg(config, "GuiFanModePerformance", "Performance"),
+            true,
+            false,
+            None,
+        );
+        let chk_mode_cool = CheckMenuItem::new(
+            localized_msg(config, "GuiFanModeCool", "Cool"),
+            true,
+            false,
+            None,
+        );
+        let chk_mode_quiet = CheckMenuItem::new(
+            localized_msg(config, "GuiFanModeQuiet", "Quiet / Eco"),
+            true,
+            false,
+            None,
+        );
         map.insert(
             chk_mode_default.id().clone(),
             TrayAction::SetFanMode("Default".into()),
@@ -160,17 +189,28 @@ impl SystemTray {
             TrayAction::SetFanMode("Quiet".into()),
         );
 
-        let modes_submenu = Submenu::new("Fan Modes", true);
+        let modes_submenu =
+            Submenu::new(localized_msg(config, "GuiTrayFanModes", "Fan Modes"), true);
         modes_submenu.append(&chk_mode_default)?;
         modes_submenu.append(&chk_mode_perf)?;
         modes_submenu.append(&chk_mode_cool)?;
         modes_submenu.append(&chk_mode_quiet)?;
 
         // --- Fan Programs submenu (dynamically rebuilt when programs change) ---
-        let programs_submenu = Submenu::new("Fan Programs", true);
+        let programs_submenu = Submenu::new(
+            localized_msg(config, "GuiTrayFanPrograms", "Fan Programs"),
+            true,
+        );
+        let import_label = localized_msg(config, "FanImport", "Import Fan Profile...").to_string();
+        let export_label = localized_msg(config, "FanExport", "Export Fan Profile...").to_string();
         let initial_program_names: Vec<String> = config.fan_programs.keys().cloned().collect();
-        let chk_programs =
-            populate_programs_submenu(&programs_submenu, &initial_program_names, &mut map)?;
+        let chk_programs = populate_programs_submenu(
+            &programs_submenu,
+            &initial_program_names,
+            &import_label,
+            &export_label,
+            &mut map,
+        )?;
 
         let chk_fan_max = CheckMenuItem::new("Fan Max", true, false, None);
         map.insert(chk_fan_max.id().clone(), TrayAction::ToggleFanMax);
@@ -289,7 +329,7 @@ impl SystemTray {
             None,
         );
         let chk_set_fahrenheit = CheckMenuItem::new(
-            "Fahrenheit (°F)",
+            localized_msg(config, "TempUnit", "Fahrenheit (°F)"),
             true,
             config.temperature_use_fahrenheit,
             None,
@@ -380,7 +420,8 @@ impl SystemTray {
             TrayAction::ToggleTask(TaskKind::Mux),
         );
 
-        let settings_submenu = Submenu::new("Settings", true);
+        let settings_submenu =
+            Submenu::new(localized_msg(config, "GuiTraySettings", "Settings"), true);
         settings_submenu.append(&chk_set_dyn_icon)?;
         settings_submenu.append(&chk_set_dyn_bg)?;
         settings_submenu.append(&chk_set_fahrenheit)?;
@@ -409,8 +450,12 @@ impl SystemTray {
         };
         let initial_update_enabled = !config.network_offline_mode;
         let item_check_updates = MenuItem::new(&initial_update_text, initial_update_enabled, None);
-        let item_about = MenuItem::new("About OmenMon Reborn", true, None);
-        let item_exit = MenuItem::new("Exit", true, None);
+        let item_about = MenuItem::new(
+            localized_msg(config, "GuiTrayAbout", "About OmenMon Reborn"),
+            true,
+            None,
+        );
+        let item_exit = MenuItem::new(localized_msg(config, "GuiTrayExit", "Exit"), true, None);
 
         map.insert(item_autocal.id().clone(), TrayAction::OpenAutoCal);
         map.insert(item_copy_diag.id().clone(), TrayAction::CopyDiagnostics);
@@ -447,16 +492,21 @@ impl SystemTray {
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&item_exit)?;
 
-        let initial_icon = build_tray_icon(
+        let initial_icon_size = query_system_tray_icon_size();
+        let initial_light_taskbar = is_windows_taskbar_light_theme();
+        let initial_icon = build_tray_icon_with_options(
             0,
             config.temperature_use_fahrenheit,
             config.gui_dynamic_icon,
             config.gui_dynamic_icon_has_background,
+            initial_icon_size,
+            initial_light_taskbar,
         )?;
 
+        let initial_tooltip = format!("OmenMon Reborn v{}", env!("CARGO_PKG_VERSION"));
         let tray_icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu.clone()))
-            .with_tooltip("OmenMon Reborn v2.0.0")
+            .with_tooltip(&initial_tooltip)
             .with_icon(initial_icon)
             .build()?;
 
@@ -537,6 +587,8 @@ impl SystemTray {
             last_update_menu_enabled: initial_update_enabled,
             last_icon_key: None,
             last_tooltip: String::new(),
+            import_label,
+            export_label,
         })
     }
 
@@ -547,7 +599,13 @@ impl SystemTray {
             map.remove(item.id());
         }
         while self.programs_submenu.remove_at(0).is_some() {}
-        if let Ok(new_chk) = populate_programs_submenu(&self.programs_submenu, names, &mut map) {
+        if let Ok(new_chk) = populate_programs_submenu(
+            &self.programs_submenu,
+            names,
+            &self.import_label,
+            &self.export_label,
+            &mut map,
+        ) {
             self.chk_programs = new_chk;
             self.last_program_names = names.to_vec();
         }
@@ -713,8 +771,10 @@ impl SystemTray {
             self.last_tooltip = tooltip;
         }
 
-        // 3. Dynamic IoMon.ttf icon update (only re-rasterize when inputs change)
+        // 3. Dynamic IoMon.ttf icon update (DPI-aware size & Windows Light/Dark taskbar adaptive)
         let badge_temp = snap.max_temp_c.max(snap.cpu_temp_c);
+        let icon_size = query_system_tray_icon_size();
+        let light_taskbar = is_windows_taskbar_light_theme();
         let key = IconRenderKey {
             temp_c: if snap.config.gui_dynamic_icon {
                 badge_temp
@@ -724,13 +784,17 @@ impl SystemTray {
             use_fahrenheit: snap.config.temperature_use_fahrenheit,
             dynamic_enabled: snap.config.gui_dynamic_icon,
             has_background: snap.config.gui_dynamic_icon_has_background,
+            icon_size,
+            light_taskbar,
         };
         if self.last_icon_key != Some(key)
-            && let Ok(icon) = build_tray_icon(
+            && let Ok(icon) = build_tray_icon_with_options(
                 badge_temp,
                 key.use_fahrenheit,
                 key.dynamic_enabled,
                 key.has_background,
+                key.icon_size,
+                key.light_taskbar,
             )
         {
             let _ = self.tray_icon.set_icon(Some(icon));
@@ -848,6 +912,8 @@ pub fn format_tray_tooltip(snap: &MonitorSnapshot) -> String {
 fn populate_programs_submenu(
     submenu: &Submenu,
     names: &[String],
+    import_label: &str,
+    export_label: &str,
     map: &mut HashMap<MenuId, TrayAction>,
 ) -> anyhow::Result<Vec<(String, CheckMenuItem)>> {
     let mut chk_programs = Vec::with_capacity(names.len());
@@ -868,11 +934,11 @@ fn populate_programs_submenu(
     submenu.append(&item_stop_prog)?;
     submenu.append(&PredefinedMenuItem::separator())?;
 
-    let item_import = MenuItem::new("Import Fan Profile...", true, None);
+    let item_import = MenuItem::new(import_label, true, None);
     map.insert(item_import.id().clone(), TrayAction::ImportFanProfile);
     submenu.append(&item_import)?;
 
-    let item_export = MenuItem::new("Export Active/Selected Profile...", true, None);
+    let item_export = MenuItem::new(export_label, true, None);
     map.insert(item_export.id().clone(), TrayAction::ExportFanProfile);
     submenu.append(&item_export)?;
 

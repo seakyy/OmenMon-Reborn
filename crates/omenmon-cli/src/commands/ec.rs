@@ -1,7 +1,7 @@
 use crate::args::EcArgs;
 use crate::commands::CliContext;
 use crate::error::{CliError, CliResult};
-use crate::format::format_ec_grid;
+use crate::format::format_ec_grid_with_color;
 use serde_json::{Value, json};
 use std::io::Write;
 
@@ -46,42 +46,43 @@ const NAMED_EC_REGISTERS: &[(&str, u8)] = &[
     ("FFFF", 0xEC),
     ("SFAN", 0xF4),
     ("FTHM", 0xF9),
-    // DSDT SMBus / scratch registers
+    // DSDT SMBus / scratch registers (32-byte SMBus data buffer SMD0..SMEF = 0x04..=0x23)
     ("SMPR", 0x00),
     ("SMST", 0x01),
     ("SMAD", 0x02),
     ("SMCM", 0x03),
     ("SMD0", 0x04),
-    ("SMD1", 0x04),
-    ("SMD2", 0x05),
-    ("SMD3", 0x06),
-    ("SMD4", 0x07),
-    ("SMD5", 0x08),
-    ("SMD6", 0x09),
-    ("SMD7", 0x0A),
-    ("SMD8", 0x0B),
-    ("SMD9", 0x0C),
-    ("SMDA", 0x0D),
-    ("SMDB", 0x0E),
-    ("SMDC", 0x0F),
-    ("SMDD", 0x10),
-    ("SMDE", 0x11),
-    ("SMDF", 0x12),
-    ("SME0", 0x13),
-    ("SME1", 0x14),
-    ("SME2", 0x15),
-    ("SME3", 0x16),
-    ("SME4", 0x17),
-    ("SME5", 0x18),
-    ("SME6", 0x19),
-    ("SME7", 0x1A),
-    ("SME8", 0x1B),
-    ("SME9", 0x1C),
+    ("SMD1", 0x05),
+    ("SMD2", 0x06),
+    ("SMD3", 0x07),
+    ("SMD4", 0x08),
+    ("SMD5", 0x09),
+    ("SMD6", 0x0A),
+    ("SMD7", 0x0B),
+    ("SMD8", 0x0C),
+    ("SMD9", 0x0D),
+    ("SMDA", 0x0E),
+    ("SMDB", 0x0F),
+    ("SMDC", 0x10),
+    ("SMDD", 0x11),
+    ("SMDE", 0x12),
+    ("SMDF", 0x13),
+    ("SME0", 0x14),
+    ("SME1", 0x15),
+    ("SME2", 0x16),
+    ("SME3", 0x17),
+    ("SME4", 0x18),
+    ("SME5", 0x19),
+    ("SME6", 0x1A),
+    ("SME7", 0x1B),
+    ("SME8", 0x1C),
+    ("SME9", 0x1D),
     ("SMEA", 0x1E),
     ("SMEB", 0x1F),
     ("SMEC", 0x20),
     ("SMED", 0x21),
     ("SMEE", 0x22),
+    ("SMEF", 0x23),
 ];
 
 pub fn resolve_named_ec_register(name: &str) -> Option<u8> {
@@ -121,7 +122,11 @@ pub fn execute_ec_command(ctx: &mut CliContext, args: &EcArgs) -> CliResult<Valu
                 ctx.out,
                 "\n=== Embedded Controller Register Dump (256 Bytes) ===\n"
             )?;
-            writeln!(ctx.out, "{}", format_ec_grid(&dump, None))?;
+            writeln!(
+                ctx.out,
+                "{}",
+                format_ec_grid_with_color(&dump, None, ctx.color)
+            )?;
         }
         let hex: Vec<String> = dump.iter().map(|b| format!("{:02X}", b)).collect();
         return Ok(json!({
@@ -481,5 +486,38 @@ mod tests {
         assert!(text.contains("[RPM1]"));
         assert!(text.contains("(Little-Endian)"));
         assert!(text.contains("[OMCC]"));
+    }
+
+    #[test]
+    fn test_ec_named_registers_have_no_duplicates_and_smd0_smef_are_contiguous() {
+        use std::collections::HashSet;
+        let mut seen_names = HashSet::new();
+        let mut seen_offsets = HashSet::new();
+        for &(name, offset) in NAMED_EC_REGISTERS {
+            assert!(
+                seen_names.insert(name),
+                "duplicate EC register name '{}'",
+                name
+            );
+            assert!(
+                seen_offsets.insert(offset),
+                "duplicate EC register offset 0x{:02X} for '{}'",
+                offset,
+                name
+            );
+        }
+
+        // Verify full 32-byte SMBus buffer SMD0..SMEF maps uniquely to 0x04..=0x23
+        let hex_digits = "0123456789ABCDEF";
+        for (i, ch) in hex_digits.chars().enumerate() {
+            let smd = format!("SMD{}", ch);
+            assert_eq!(resolve_named_ec_register(&smd), Some(0x04 + i as u8));
+            let sme = format!("SME{}", ch);
+            assert_eq!(resolve_named_ec_register(&sme), Some(0x14 + i as u8));
+        }
+        assert_eq!(resolve_named_ec_register("SMD0"), Some(0x04));
+        assert_eq!(resolve_named_ec_register("SMD1"), Some(0x05));
+        assert_eq!(resolve_named_ec_register("SME9"), Some(0x1D));
+        assert_eq!(resolve_named_ec_register("SMEF"), Some(0x23));
     }
 }

@@ -1,7 +1,9 @@
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=ui");
     println!("cargo:rerun-if-changed=../../Resources/Icon.ico");
-    println!("cargo:rerun-if-changed=../../Resources/Logo.png");
+    println!("cargo:rerun-if-changed=../../Resources/IconTray.ico");
+    println!("cargo:rerun-if-changed=../../Resources/IconTrayOutline.ico");
     println!("cargo:rerun-if-changed=../../Resources/Logo128.png");
     println!("cargo:rerun-if-changed=../../Resources/IoMon.ttf");
     println!("cargo:rerun-if-changed=../../OmenMon.manifest");
@@ -24,7 +26,7 @@ fn main() {
         res.set("OriginalFilename", "omenmon-gui.exe");
         res.set(
             "LegalCopyright",
-            "Copyright (c) 2023-2024 Piotr Szczepanski; OmenMon-Reborn (c) 2026 OmenMon Contributors (GPL-3.0-or-later)",
+            "Copyright (c) 2023-2024 Piotr Szczepański; OmenMon-Reborn (c) 2026 OmenMon Contributors (GPL-3.0-only)",
         );
         let is_release = std::env::var("PROFILE").unwrap_or_default() == "release";
         if is_release {

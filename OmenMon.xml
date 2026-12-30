@@ -64,7 +64,7 @@
         <!-- Display temperatures in Fahrenheit instead of Celsius (default: false) -->
         <TemperatureUseFahrenheit>false</TemperatureUseFahrenheit>
         <!-- Thermal Panic Mode: force max fans + balloon alert when temperature threshold is reached -->
-        <!-- REQUIRES GuiDynamicIcon=true. Set to true only after verifying your sensors report realistic values. -->
+        <!-- Opt-in safety guard; enable only after verifying your sensors report realistic values. -->
         <ThermalPanicEnabled>false</ThermalPanicEnabled>
         <ThermalPanicTemperature>90</ThermalPanicTemperature>
         <ThermalPanicHysteresis>5</ThermalPanicHysteresis>
@@ -80,7 +80,7 @@
             <Preset Name="Red Green Blue">0000FF:00FF00:FF0000:FFFFFF</Preset>
         </ColorPresets>
         <!-- Embedded Controller -->
-        <!-- Maximum number of failed attempts waiting to read -->
+        <!-- Legacy XML compatibility setting (since issue #86, WaitRead no longer latches open on fail limit; failures are reported diagnostically via wait_read_fail_count) -->
         <EcFailLimit>15</EcFailLimit>
         <!-- Embedded Controller monitoring interval [ms]
              (applies to command-line mode -EcMon context) -->
@@ -266,8 +266,8 @@
         <!-- Omen Key -->
         <KeyCustomAction>
             <Enabled>false</Enabled>
-            <ExecCmd>cmd.exe</ExecCmd>
-            <ExecArgs>/c start /min "" powershell -WindowStyle Hidden (Add-Type '[DllImport(\"user32.dll\")] public static extern int SendMessage(int hWnd, int hMsg, int wParam, int lParam);' -Name User32 -PassThru)::SendMessage(-1, 0x0112, 0xF170, 2) ^| Out-Null</ExecArgs>
+            <ExecCmd></ExecCmd>
+            <ExecArgs></ExecArgs>
             <Minimized>true</Minimized>
         </KeyCustomAction>
         
@@ -850,18 +850,15 @@
                 <ModeReg>149</ModeReg>
                 <SwitchReg>244</SwitchReg>
             </Model>
-            <!-- 8D41: HP Omen Max 16 (2025) — issue #87 (@Keith1341), #90.                          -->
-            <!-- Graduated from the read-only AutoCal.KnownBoards RPM mapping (added v1.4.4) to a     -->
-            <!-- full native entry. Confirmed 16-bit LE tachometers at 0x5C (CPU) / 0x9F (GPU):       -->
-            <!-- the report's 100% step decodes EC[0x5C..0x5D]=80 16 → 5760 RPM and                   -->
-            <!-- EC[0x9F..0xA0]=85 19 → 6533 RPM, with the 0% step reading 0/0 — so FanSpeedReg0/1 =   -->
-            <!-- 92/159 (0x5C/0x9F). Without this entry the platform fell back to PlatformPreset.      -->
-            <!-- Default and read the wrong 0xB0/0xB2 tach (RPM was only correct via AutoCal.Prime).   -->
+            <!-- 8D41: HP Omen Max 16 (2025) — issues #87 (@Keith1341), #90, #109.                     -->
+            <!-- Confirmed 16-bit LE tachometers at 0x5C (CPU, 92 dec) / 0x70 (GPU, 112 dec):          -->
+            <!-- issue #109 field dumps corrected the GPU tachometer offset from 0x9F to 0x70          -->
+            <!-- (max ~6000 RPM), matching AutoCal KnownBoards.                                        -->
             <!-- Fan CONTROL registers are the standard legacy defaults (Manual 0x62, Mode 0x95,       -->
             <!-- Switch 0xF4, Countdown 0x63) — IDENTICAL to what the unknown-model fallback already   -->
             <!-- applied for this board, so naming the entry is non-regressive for control while       -->
-            <!-- fixing the RPM read. The control map is still UNVERIFIED on this 2025 "Max" layout;    -->
-            <!-- if a user reports the fan slider/manual mode has no effect, post a -Diag so the        -->
+            <!-- fixing the RPM read. The control map is still UNVERIFIED on this 2025 "Max" layout;   -->
+            <!-- if a user reports the fan slider/manual mode has no effect, post a -Diag so the       -->
             <!-- control registers can be confirmed before any control-specific override ships.        -->
             <Model ProductId="8D41" DisplayName="HP Omen Max 16 (2025)">
                 <FanLevelReg0>17</FanLevelReg0>
@@ -871,7 +868,7 @@
                 <FanRateWriteReg0>58</FanRateWriteReg0>
                 <FanRateWriteReg1>59</FanRateWriteReg1>
                 <FanSpeedReg0>92</FanSpeedReg0>
-                <FanSpeedReg1>159</FanSpeedReg1>
+                <FanSpeedReg1>112</FanSpeedReg1>
                 <CountdownReg>99</CountdownReg>
                 <ManualReg>98</ManualReg>
                 <ModeReg>149</ModeReg>
@@ -1445,7 +1442,7 @@
                 <SwitchReg>244</SwitchReg>
             </Model>
             <!-- 8C9D: HP OMEN 16 (2025) — issue #253.                                                       -->
-            <!-- DirectMultiplier8 tachometers at 0x11/0x14 (17/20 dec). Standard 2023+ layout registers.     -->
+            <!-- DirectMultiplier8 tachometers at 0x11/0x14 (17/20 dec); ModeReg 0x59 (89 dec), FanLevel 0x34/0x35. -->
             <Model ProductId="8C9D" DisplayName="HP Omen 16 (8C9D, 2025)">
                 <FanLevelReg0>52</FanLevelReg0>
                 <FanLevelReg1>53</FanLevelReg1>
@@ -1493,7 +1490,7 @@
                 <SwitchReg>244</SwitchReg>
             </Model>
             <!-- 8DD6: HP Victus / Omen (2025) — issue #247.                                                 -->
-            <!-- 16-bit LE tachometers at 0x58/0x70 (88/112 dec). Standard 2023+ layout.                      -->
+            <!-- 16-bit LE tachometers at 0x58/0x70 (88/112 dec); FanLevel 0x34/0x35, FanRateWrite 0x2C/0x2D. -->
             <Model ProductId="8DD6" DisplayName="HP Victus / Omen (8DD6, 2025)">
                 <FanLevelReg0>52</FanLevelReg0>
                 <FanLevelReg1>53</FanLevelReg1>
@@ -1573,7 +1570,7 @@
                 <SwitchReg>244</SwitchReg>
             </Model>
             <!-- 8C4D: HP Transcend 16 16-u1000 (2023) — issue #209.                                         -->
-            <!-- DirectMultiplier8 tachometers at 0x11/0x14 (17/20 dec). Standard 2023+ layout registers.     -->
+            <!-- DirectMultiplier8 tachometers at 0x11/0x14 (17/20 dec); ModeReg 0x59 (89 dec), FanLevel 0x34/0x35. -->
             <Model ProductId="8C4D" DisplayName="HP Transcend 16 (8C4D, 2023)">
                 <FanLevelReg0>52</FanLevelReg0>
                 <FanLevelReg1>53</FanLevelReg1>
@@ -1589,7 +1586,7 @@
                 <SwitchReg>244</SwitchReg>
             </Model>
             <!-- 8CC0: HP Omen 16 ae0073cl (2025) — issue #206.                                              -->
-            <!-- DirectMultiplier8 tachometers at 0x11/0x14 (17/20 dec). Standard 2023+ layout registers.     -->
+            <!-- DirectMultiplier8 tachometers at 0x11/0x14 (17/20 dec); ModeReg 0x59 (89 dec), FanLevel 0x34/0x35. -->
             <Model ProductId="8CC0" DisplayName="HP Omen 16 ae0073cl (8CC0, 2025)">
                 <FanLevelReg0>52</FanLevelReg0>
                 <FanLevelReg1>53</FanLevelReg1>

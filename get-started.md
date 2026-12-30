@@ -10,15 +10,16 @@ OmenMon Reborn provides fine-grained control over HP cooling profiles, custom fa
 1. [Key Features & Highlights](#key-features--highlights)
 2. [Installation & Requirements](#installation--requirements)
 3. [CLI Reference (`omenmon.exe`)](#cli-reference-omenmonexe)
-   - [Basic System Status](#1-basic-system-status)
+   - [Launching the GUI / Status (`omenmon`)](#1-launching-the-gui--basic-status)
    - [BIOS Configuration (`bios`)](#2-bios-configuration-bios)
    - [Fan Control (`fan`) & Fan Programs (`prog`)](#3-fan-control-fan--fan-programs-prog)
    - [Embedded Controller Registers (`ec`, `ecmon`, `cal`)](#4-embedded-controller-registers-ec-ecmon-cal)
-   - [Battery Care (`batcare`), Tasks (`task`) & Headless Triggers (`run`)](#5-battery-care-batcare-tasks-task--headless-triggers-run)
-   - [Hardware Probing & Diagnostics (`probe` & `diag`)](#6-hardware-probing--diagnostics-probe--diag)
-   - [Controlling the GUI from CLI (`gui`)](#7-controlling-the-gui-from-cli-gui)
-   - [Offline Reference Manual (`man`)](#8-offline-reference-manual-man)
-   - [JSON Scripting Mode (`--json`) & Exit Codes](#9-json-scripting-mode---json--exit-codes)
+   - [Battery Care (`batcare`), Display (`display`), Tasks (`task`) & Headless Triggers (`run`)](#5-battery-care-batcare-display-display-tasks-task--headless-triggers-run)
+   - [Configuration (`config`), Auto-Updater (`update`) & Shell Completions (`completions`)](#6-configuration-config-auto-updater-update--shell-completions-completions)
+   - [Hardware Probing & Diagnostics (`probe` & `diag`)](#7-hardware-probing--diagnostics-probe--diag)
+   - [Controlling the GUI from CLI (`gui`)](#8-controlling-the-gui-from-cli-gui)
+   - [Offline Reference Manual (`man`)](#9-offline-reference-manual-man)
+   - [JSON Scripting Mode (`--json`), `--no-color` & Exit Codes](#10-json-scripting-mode---json---no-color--exit-codes)
 4. [GUI & System Tray Reference (`omenmon-gui.exe`)](#gui--system-tray-reference-omenmon-guiexe)
    - [Dashboard View](#dashboard-view)
    - [Interactive 2D Fan Curve Editor](#interactive-2d-fan-curve-editor)
@@ -35,11 +36,11 @@ OmenMon Reborn provides fine-grained control over HP cooling profiles, custom fa
 
 ## Key Features & Highlights
 
-- **Pure Native Rust (Edition 2024)**: Compiled natively to Windows x64 (`omenmon.exe` ~2.34 MiB and `omenmon-gui.exe` ~18.11 MiB) with `[profile.release] overflow-checks = true`, thin LTO, zero `.NET Framework` runtime dependency, zero telemetry & zero silent network calls on fresh install, `quick-xml 0.41` / `serde_json 1.0.157` / `url 2.5.9` security upgrades, and **578 passing automated tests** (0 clippy warnings).
-- **Opt-In Auto-Updater & Hard Offline Mode Kill-Switch**: Strictly opt-in GitHub Releases updater (`<AutoUpdateEnabled>false</AutoUpdateEnabled>` by default — zero silent background requests on fresh install) with configurable frequency (`Every Startup` / `Daily (24h)` / `Weekly (7d)`), optional pre-releases, `Skip This Version`, and a hard **Disconnect from Internet (Offline Mode)** kill-switch (`<NetworkOfflineMode>`) in Settings and the System Tray (`Settings -> Disconnect from Internet (Offline Mode)`) that blocks all outbound WinHTTP calls before `WinHttpOpen` is ever called. Uses zero external network crates — only Windows native WinHTTP (TLS 1.2/1.3, strict GitHub HTTPS host/redirect allowlist, zero identifying headers), CNG `BCrypt` constant-time SHA-256 verification against `SHA256SUMS.txt`, and pure-Win32 `MoveFileExW` atomic binary swap (zero `.bat`/PowerShell scripts) preserving `OmenMon.xml`, `OmenMon-AutoCal.xml`, and custom fan profiles.
+- **Pure Native Rust (Edition 2024)**: Compiled natively to Windows x64 (`omenmon.exe` ~2.4 MiB and `omenmon-gui.exe` ~18.8 MiB) with `[profile.release] overflow-checks = true`, thin LTO, zero `.NET Framework` runtime dependency, zero telemetry & zero silent network calls on fresh install, `quick-xml 0.41` / `serde_json 1.0.157` / `url 2.5.9` security upgrades, WiX v4 MSI + Portable ZIP packaging, and CycloneDX SBOM / SLSA provenance.
+- **Opt-In Auto-Updater & Hard Offline Mode Kill-Switch**: Strictly opt-in GitHub Releases updater (`<AutoUpdateEnabled>false</AutoUpdateEnabled>` by default — zero silent background requests on fresh install) with configurable frequency (`Every Startup` / `Daily (24h)` / `Weekly (7d)`), optional pre-releases, `Skip This Version`, CLI support (`omenmon update check|install`), and a hard **Disconnect from Internet (Offline Mode)** kill-switch (`<NetworkOfflineMode>` / `omenmon config set offline-mode true`) in Settings and the System Tray that blocks all outbound WinHTTP calls before `WinHttpOpen` is ever called. Uses zero external network crates — only Windows native WinHTTP (TLS 1.2/1.3, strict GitHub HTTPS host/redirect allowlist, zero identifying headers), CNG `BCrypt` constant-time SHA-256 + `WinVerifyTrust` Authenticode downgrade protection, TOCTOU-safe unique owner+SYSTEM staging directory, and pure-Win32 `MoveFileExW` atomic binary swap (zero `.bat`/PowerShell scripts) preserving `OmenMon.xml`, `OmenMon-AutoCal.xml`, and custom fan profiles.
 - **Dual Interface, Slint 1.18 Software Renderer & Offline `man` Pages**:
-  - Full-featured **Command-Line Interface** (`omenmon.exe`) supporting both modern subcommands and legacy chainable `-Verb` syntax (`-Bios`, `-Ec`, `-EcMon`, `-Fan`, `-Prog`, `-Task`, `-Run`, `-Probe`, `-Diag`, `-Cal`, `-Gui`, `-BatCare`, `-Man`), plus `--json` output and C# v1.6.2 exit codes (`0`–`4`).
-  - Aurora dark **Graphical User Interface** (`omenmon-gui.exe`) built on **Slint 1.18 software-only rendering** (`renderer-software` + `backend-winit` — zero OpenGL/Direct3D context, so opening the GUI never wakes a sleeping discrete GPU), with centralized Aurora `Theme`, custom `AuroraSlider`, Lucide stroke vector icons, `IoMon.ttf` figures, 60-second 1-Hz sparklines, `XFCD` countdown & BIOS Adapter/Throttling strip, Linked/Independent CPU & GPU manual fan sliders, 6-row vector 4-zone keyboard grid, live `UpdateMonitorIntervalMs` (`100–5000 ms`, default `250 ms`), grouped `CONTROL`/`SYSTEM` sidebar (`Advanced Mode` gate for EC Inspector & collapsed Experimental `AnimTable 0x07`), `SLINT_DESTROY_WINDOW_ON_HIDE=1` + `EmptyWorkingSet` RAM trim on tray hide, Win32 DWM dark titlebar, dedicated COM-MTA `HardwareActor`, 3-digit `>= 100 °C` dynamic `IoMon.ttf` tray badge, and built-in **Help & Manual** (`F1`) tab backed by `docs/MANUAL.md`.
+  - Full-featured **Command-Line Interface** (`omenmon.exe`, `asInvoker` manifest) supporting both modern subcommands (`bios`, `fan`, `ec`, `ecmon`, `prog`, `probe`, `diag`, `cal`, `batcare`, `task`, `run`, `gui`, `man`, `update`, `config`, `display`, `completions`) and legacy chainable `-Verb` syntax, plus `--json`, `--no-color`/`NO_COLOR`, and C# v1.6.2 exit codes (`0`–`4`).
+  - Aurora dark **Graphical User Interface** (`omenmon-gui.exe`, `requireAdministrator` manifest) built on **Slint 1.18 software-only rendering** (`renderer-software` + `backend-winit` — zero OpenGL/Direct3D context, so opening the GUI never wakes a sleeping discrete GPU), with centralized Aurora `Theme`, custom `AuroraSlider`, Lucide stroke vector icons, `IoMon.ttf` figures, 60-second 1-Hz sparklines, `XFCD` countdown & BIOS Adapter/Throttling strip, Linked/Independent CPU & GPU manual fan sliders, 6-row vector 4-zone keyboard grid, live `UpdateMonitorIntervalMs` (`100–5000 ms`, default `250 ms`), grouped `CONTROL`/`SYSTEM` sidebar (`Advanced Mode` gate for EC Inspector & collapsed Experimental `AnimTable 0x07`), `SLINT_DESTROY_WINDOW_ON_HIDE=1` + `EmptyWorkingSet` RAM trim on tray hide, Win32 DWM dark titlebar, dedicated COM-MTA `HardwareActor`, 3-digit `>= 100 °C` dynamic `IoMon.ttf` tray badge, and built-in **Help & Manual** (`F1`) tab backed by `docs/MANUAL.md`.
 - **Win32 SDDL-Hardened Named-Pipe IPC & Telemetry**:
   - CLI commands communicate with the running GUI over `\\.\pipe\OmenMon_GUI_IPC` protected by `SDDL_ADMIN_ONLY_PIPE` (strictly Administrators & SYSTEM when elevated), `PIPE_REJECT_REMOTE_CLIENTS`, `SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS`, bounded overlapped I/O (zero `FlushFileBuffers` deadlock), and sanitized single-line `ERR:` replies.
   - External monitor tools (DeltaT, HWiNFO, scripts) can read live fan RPMs over `\\.\pipe\OmenMon_FanData` (`{"cpu":<rpm>,"gpu":<rpm>}\n`, `SDDL_FAN_DATA_PIPE` granting Authenticated Users read-only `GENERIC_READ`, capped at `MAX_PIPE_CLIENTS = 16` with lock-free overlapped broadcast) without contending on the `Global\Access_EC` mutex (`SDDL_EC_MUTEX`).
@@ -59,15 +60,20 @@ OmenMon Reborn provides fine-grained control over HP cooling profiles, custom fa
 - **Operating System**: Windows 10 (64-bit) or Windows 11 (build 1809+).
 - **Supported Hardware**: HP Omen & Victus gaming laptops.
 - **Kernel Driver (Required for EC Access)**: Install the Microsoft-signed **[PawnIO](https://pawnio.eu/)** MSI installer (`PawnIO.sys` + `PawnIOLib.dll`).
-- **Administrator Privileges & UAC Manifest**:
-  - **Release binaries (`omenmon.exe`, `omenmon-gui.exe`)** embed `OmenMon.manifest` with `requireAdministrator`, so Windows automatically prompts for UAC elevation at launch. Direct EC port I/O, WMI BIOS writes, PawnIO loading, and Task Scheduler / WMI subscription setup require Administrator privileges.
-  - **Development / debug builds** omit `requireAdministrator` so `cargo test` and read-only BIOS/probe inspection can run unprivileged in dev/CI environments (falling back gracefully with clear PawnIO / elevation hints when EC access is unavailable).
+- **Administrator Privileges & Split UAC Manifests**:
+  - **`omenmon-gui.exe` (release)** embeds `OmenMon.manifest` with `requireAdministrator`, so Windows automatically prompts for UAC elevation at launch.
+  - **`omenmon.exe` (release)** embeds `OmenMon-cli.manifest` with `asInvoker`, so non-hardware commands (`--help`, `--version`, `man`, `config`, `completions`, piping) execute without forcing UAC prompts. Hardware commands (`bios`, `fan`, `ec`, `ecmon`, `cal`, `batcare`, `task`) require an elevated Administrator terminal and return clean exit codes when unprivileged.
+  - **Development / debug builds** stay unprivileged so `cargo test` and read-only inspection can run in dev/CI environments.
+
+### Choosing MSI Installer vs Portable ZIP
+- **Windows MSI Installer (`OmenMon-v2.0.0-x64.msi`, recommended):** Installs cleanly to `C:\Program Files\OmenMon\`, adds `omenmon.exe` to Machine `PATH` (optional `CliPathFeature`), creates a Start Menu shortcut, stores writable runtime configuration in `%PROGRAMDATA%\OmenMon\OmenMon.xml`, and includes an elevated uninstaller that cleans up Task Scheduler tasks and WMI subscriptions. See [docs/ENTERPRISE_DEPLOYMENT.md](docs/ENTERPRISE_DEPLOYMENT.md) for silent `msiexec /qn`, Intune, GPO, and `winget` deployment.
+- **Portable ZIP (`OmenMon-v2.0.0-Release.zip`):** Extract to any writable folder and run directly; configuration saves side-by-side in `<exe_dir>\OmenMon.xml`.
 
 ### Binary & Configuration Layout
-- `omenmon.exe` (~2.34 MiB release) — Command-line interface (invoking with no args wakes or launches sibling `omenmon-gui.exe`, or prints `omenmon fan` status if `--json` is passed or the GUI binary is absent).
-- `omenmon-gui.exe` (~18.11 MiB release) — Slint 1.18 software-rendered desktop GUI and System Tray application (`--minimize` / `-m` starts hidden in tray; `--toggle` / `-t` toggles window visibility).
-- `OmenMon.xml` *(optional sidecar next to the binaries)* — Shared configuration, custom fan programs, color presets, locale overrides, and 69-model database. Both binaries embed the default `OmenMon.xml` as fallback and write edits atomically side-by-side.
-- `LpcACPIEC.bin` *(embedded in the binaries; optional sidecar override)* — Signed PawnIO ACPI EC module (`Resources/LpcACPIEC.bin` in source). You do **not** need to ship a separate `LpcACPIEC.bin` unless overriding the embedded module with a newer PawnIO.Modules release.
+- `omenmon.exe` (~2.4 MiB release, `asInvoker`) — Command-line interface. Invoking bare `omenmon` with no arguments wakes an already-running GUI window via named-pipe IPC or launches sibling `omenmon-gui.exe` (falling back to printing `omenmon fan` status if `--json` is passed or `omenmon-gui.exe` is absent).
+- `omenmon-gui.exe` (~18.8 MiB release, `requireAdministrator`) — Slint 1.18 software-rendered desktop GUI and System Tray application (`--minimize` / `-m` starts hidden in tray; `--toggle` / `-t` toggles window visibility).
+- `OmenMon.xml` — Resolved in deterministic order: `--config <path>` / `OMENMON_CONFIG` -> writable portable `<exe_dir>\OmenMon.xml` -> `%PROGRAMDATA%\OmenMon\OmenMon.xml` (for `Program Files` MSI installs) -> `%APPDATA%\OmenMon\OmenMon.xml`. Run `omenmon config path` to check the active path.
+- `LpcACPIEC.bin` *(embedded-only)* — Official namazso-signed PawnIO ACPI EC module compiled directly into both binaries via `include_bytes!`. No sidecar `LpcACPIEC.bin` file is loaded from disk at runtime; `PawnIOLib.dll` is resolved strictly in trust order (`HKLM -> Program Files -> Authenticode-verified sidecar`).
 - `OmenMon-AutoCal.xml` *(generated automatically if you run Auto-Calibration)* — Persisted tachometer offset sidecar with self-healing mismatch detection.
 
 ### Building from Source (Optional)
@@ -75,8 +81,8 @@ OmenMon Reborn provides fine-grained control over HP cooling profiles, custom fa
 ```powershell
 cargo build --locked -p omenmon-cli              # Fresh debug CLI required before E2E
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked --no-fail-fast   # 578 passed, 0 failed, 3 ignored
-cargo build --release --locked --workspace       # Release binaries with embedded UAC manifest
+cargo test --workspace --locked --no-fail-fast
+cargo build --release --locked --workspace       # Release binaries (GUI requireAdministrator, CLI asInvoker)
 ```
 
 ---
@@ -85,10 +91,15 @@ cargo build --release --locked --workspace       # Release binaries with embedde
 
 The CLI supports both modern subcommands and legacy single-dash chainable verbs (`-Bios`, `-Fan`, `-Ec`, etc.), plus legacy help flags (`-?`, `-Help`, `-Usage`, `--usage`).
 
-### 1. Basic System Status
-Running `omenmon` with no arguments automatically resolves your motherboard preset and prints live fan speeds and temperatures:
+### 1. Launching the GUI / Basic Status
+Running `omenmon` with no arguments wakes an already-running `omenmon-gui.exe` window via IPC or launches sibling `omenmon-gui.exe`. When `--json` is passed or `omenmon-gui.exe` is not present alongside `omenmon.exe`, it prints live fan speeds and temperatures (`omenmon fan`):
 ```powershell
+# Wake or launch the Aurora GUI
 omenmon
+
+# Print live fan speeds and temperatures directly in the terminal
+omenmon fan
+omenmon --json
 ```
 
 ### 2. BIOS Configuration (`bios`)
@@ -179,7 +190,7 @@ omenmon -EcMon ec_changes.txt
 omenmon cal
 ```
 
-### 5. Battery Care (`batcare`), Tasks (`task`) & Headless Triggers (`run`)
+### 5. Battery Care (`batcare`), Display (`display`), Tasks (`task`) & Headless Triggers (`run`)
 ```powershell
 # Query or set HP Battery Care Function (50% / 80% / 100%) or Adaptive Battery Extender (Enable / Disable)
 omenmon batcare
@@ -188,6 +199,11 @@ omenmon batcare 80%
 # Pass a BIOS setup password securely via stdin or OMENMON_BIOS_PASSWORD (avoids command-line exposure)
 Write-Output "YourBiosPassword" | omenmon batcare 100% --password-stdin
 $env:OMENMON_BIOS_PASSWORD = "YourBiosPassword"; omenmon batcare 80%
+
+# Display refresh rate, display sleep (with Modern Standby keep-awake), and WCS color profile reload
+omenmon display refresh 165
+omenmon display off
+omenmon display reload-color
 
 # Manage Windows Task Scheduler entries + permanent WMI event subscriptions (Gui, Key, Mux)
 omenmon task
@@ -199,7 +215,25 @@ omenmon -Run Key
 omenmon -Run Mux
 ```
 
-### 6. Hardware Probing & Diagnostics (`probe` & `diag`)
+### 6. Configuration (`config`), Auto-Updater (`update`) & Shell Completions (`completions`)
+```powershell
+# Inspect active config path, get/set configuration values, or reset to safe defaults (no UAC needed)
+omenmon config path
+omenmon config get offline-mode
+omenmon config set offline-mode true
+omenmon config reset
+
+# Check for or install verified GitHub Releases updates (respects Offline Mode & SHA-256 / Authenticode)
+omenmon update check
+omenmon update install
+
+# Generate tab-completion scripts for PowerShell, Bash, or Zsh (no UAC needed)
+omenmon completions powershell
+omenmon completions bash
+omenmon completions zsh
+```
+
+### 7. Hardware Probing & Diagnostics (`probe` & `diag`)
 Baseboard serial numbers are redacted (`[REDACTED]`) by default for safe sharing in GitHub issues; pass `--with-serial` / `-WithSerial` only if you intentionally need the raw serial:
 ```powershell
 omenmon probe
@@ -207,7 +241,7 @@ omenmon diag
 omenmon probe --with-serial
 ```
 
-### 7. Controlling the GUI from CLI (`gui`)
+### 8. Controlling the GUI from CLI (`gui`)
 ```powershell
 # Launch GUI or bring existing window to the front
 omenmon gui
@@ -219,7 +253,7 @@ omenmon gui --minimize
 omenmon gui --toggle
 ```
 
-### 8. Offline Reference Manual (`man`)
+### 9. Offline Reference Manual (`man`)
 Read the embedded Linux `man`-style documentation (`docs/MANUAL.md`) completely offline with zero Administrator privileges or hardware access:
 ```powershell
 # Show overview page + compact categorized 18-topic index
@@ -236,11 +270,11 @@ omenmon man --search pawnio
 omenmon man --all
 ```
 
-### 9. JSON Scripting Mode (`--json`) & Exit Codes
-Pass `-j` or `--json` on any command (including chained commands, which emit a JSON array) for machine-readable output:
+### 10. JSON Scripting Mode (`--json`), `--no-color` & Exit Codes
+Pass `-j` or `--json` on any command (including chained commands, which emit a JSON array) for machine-readable output, and `--no-color` (or set `NO_COLOR=1`) to disable ANSI styling in logs and CI pipelines:
 ```powershell
 omenmon -j probe
-omenmon bios --json
+omenmon bios --json --no-color
 omenmon fan --json
 omenmon ec 0x57 --json
 ```
