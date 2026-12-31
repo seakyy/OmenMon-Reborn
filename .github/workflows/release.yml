@@ -252,8 +252,8 @@ jobs:
       - name: "Check Rust Formatting (rustfmt)"
         run: cargo fmt --all -- --check
 
-      - name: "Build CLI Crate (Debug, Locked)"
-        run: cargo build --locked -p omenmon-cli
+      - name: "Build CLI & GUI Crates (Debug, Locked)"
+        run: cargo build --locked -p omenmon-cli -p omenmon-gui
 
       - name: "Run Clippy Lints (Workspace, All Targets)"
         run: cargo clippy --workspace --all-targets --locked -- -D warnings

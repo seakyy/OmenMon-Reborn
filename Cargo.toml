@@ -28,7 +28,7 @@ clap = { version = "4.5", features = ["derive", "cargo"] }
 comfy-table = "8.0"
 anyhow = "1.0"
 windows = "0.62.2"
-slint = { version = "1.18", default-features = false, features = ["compat-1-2", "std", "backend-winit", "renderer-software"] }
+slint = { version = "1.18", default-features = false, features = ["compat-1-2", "std", "backend-winit", "renderer-software", "accessibility"] }
 slint-build = "1.18"
 tray-icon = "0.26"
 muda = "0.21"

@@ -5797,14 +5797,16 @@ mod tests {
         );
         assert_eq!(init.adaptive_battery_extender, Some(true));
 
-        // Wait for WMI events to trigger notification & reload_color_settings
+        // Wait for both WMI events (OMEN Key notification + InternalMuxStateChanged color reload)
         let mut saw_notification = false;
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
-            if let Ok(s) = snap_rx.recv_timeout(Duration::from_millis(150))
+            if let Ok(s) = snap_rx.recv_timeout(Duration::from_millis(100))
                 && s.notification_seq > 0
             {
                 saw_notification = true;
+            }
+            if saw_notification && display.reload_calls.load(Ordering::SeqCst) >= 1 {
                 break;
             }
         }

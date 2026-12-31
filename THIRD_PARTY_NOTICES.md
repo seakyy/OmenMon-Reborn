@@ -13,8 +13,8 @@
 | `omenmon-gui` (`omenmon-gui.exe`) | `GPL-3.0-only` | Links Slint 1.18.1 under `GPL-3.0-only`; aligned accordingly. |
 | Combined Release Distribution (MSI & ZIP) | `GPL-3.0-only` | Because the combined release ships `omenmon-gui.exe`, the combined distribution is conveyed under GNU GPL v3.0 only. |
 
-- **OmenMon** Copyright © 2023–2024 Piotr Szczepański
-- **OmenMon-Reborn** modifications Copyright © 2026 seakyy and contributors
+- **OmenMon** Copyright Â© 2023â€“2024 Piotr SzczepaÅ„ski
+- **OmenMon-Reborn** modifications Copyright Â© 2026 seakyy and contributors
 
 The full text of the GNU General Public License Version 3 is included in [`LICENSE.md`](LICENSE.md). This software is provided **WITHOUT ANY WARRANTY**, without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
 
@@ -26,12 +26,12 @@ The full text of the GNU General Public License Version 3 is included in [`LICEN
 - **Upstream:** <https://github.com/slint-ui/slint>
 - **Copyright:** SixtyFPS GmbH and contributors
 - **SPDX License:** `GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0`
-- **OmenMon-Reborn Selection:** Used under **`GPL-3.0-only`** in `omenmon-gui` (`default-features = false`, `renderer-software` + `backend-winit`).
+- **OmenMon-Reborn Selection:** Used under **`GPL-3.0-only`** in `omenmon-gui` (`default-features = false`, `renderer-software` + `backend-winit` + `accessibility` / AccessKit UIA).
 - **Resolved Crates (12):** `slint`, `slint-build`, `slint-macros`, `i-slint-backend-selector`, `i-slint-backend-testing`, `i-slint-backend-winit`, `i-slint-common`, `i-slint-compiler`, `i-slint-core`, `i-slint-core-macros`, `i-slint-renderer-skia`, `i-slint-renderer-software` (all `1.18.1`).
 
 ### 2.2 Lucide Icons
 - **Upstream:** <https://lucide.dev/> / <https://github.com/lucide-icons/lucide>
-- **Copyright:** Copyright (c) for portions of Lucide are held by Cole Bemis 2013–2022 as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2022–present.
+- **Copyright:** Copyright (c) for portions of Lucide are held by Cole Bemis 2013â€“2022 as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2022â€“present.
 - **SPDX License:** `ISC`
 - **Usage in OmenMon-Reborn:** Stroke vector SVG path definitions rendered in the Slint Aurora sidebar navigation and controls (`crates/omenmon-gui/ui/main.slint` and `crates/omenmon-gui/ui/common.slint`).
 
@@ -42,8 +42,8 @@ The full text of the GNU General Public License Version 3 is included in [`LICEN
   - **Family / Subfamily:** `IoMon` Regular
   - **Version:** `Iosevka Version 27.0.1, IoMon Version 1`
   - **Designer / Manufacturer:** Renzhi Li (aka Belleve Invis)
-  - **Copyright Notice:** *Based on Iosevka: Copyright 2015–2023 by Renzhi Li (aka Belleve Invis) `<belleve@typeof.net>`. Derived work for specific use only. Do not contact the author about any issues with this version.*
-  - **License:** SIL Open Font License, Version 1.1 (`OFL-1.1`) — <https://scripts.sil.org/OFL>
+  - **Copyright Notice:** *Based on Iosevka: Copyright 2015â€“2023 by Renzhi Li (aka Belleve Invis) `<belleve@typeof.net>`. Derived work for specific use only. Do not contact the author about any issues with this version.*
+  - **License:** SIL Open Font License, Version 1.1 (`OFL-1.1`) â€” <https://scripts.sil.org/OFL>
 - **Provenance Note:** `IoMon.ttf` is a subsetted/customized derivative of Iosevka 27.0.1 originally produced for the OmenMon project (see `Resources/README.md`) to render compact tabular telemetry figures in the GUI and dynamic system-tray temperature badge. Per SIL OFL 1.1, the derived font does not use the Reserved Font Name "Iosevka" and is distributed under OFL 1.1 alongside this notice.
 
 ### 2.4 `Resources/LpcACPIEC.bin` (`namazso/PawnIO.Modules`)
@@ -51,17 +51,17 @@ The full text of the GNU General Public License Version 3 is included in [`LICEN
 - **SHA-256:** `C38FD116E7AFF4D1FDB0A494E296BE0A6708E5A22FC72F14587442FB7F8F7906`
 - **Upstream Project & Author:** `PawnIO.Modules` by namazso (<https://github.com/namazso/PawnIO.Modules>)
 - **License:** GNU General Public License Version 2 or later (`GPL-2.0-or-later`, compatible with GPL-3.0)
-- **GPL-3.0 §6 Corresponding Source:** The complete source code for `LpcACPIEC.bin` is `LpcACPIEC.p`, publicly available at <https://github.com/namazso/PawnIO.Modules/blob/main/LpcACPIEC.p>, and official signed release archives are published at <https://github.com/namazso/PawnIO.Modules/releases>.
+- **GPL-3.0 Â§6 Corresponding Source:** The complete source code for `LpcACPIEC.bin` is `LpcACPIEC.p`, publicly available at <https://github.com/namazso/PawnIO.Modules/blob/main/LpcACPIEC.p>, and official signed release archives are published at <https://github.com/namazso/PawnIO.Modules/releases>.
 - **Runtime Driver Dependency (Installed Separately by User):** The Microsoft-signed PawnIO kernel driver (`PawnIO.sys` / `PawnIOLib.dll`) is **not** bundled inside OmenMon-Reborn. Users install PawnIO separately from <https://pawnio.eu/> (source: <https://github.com/namazso/PawnIO>).
 
 ### 2.5 Icons & Brand Graphics (`Resources/`)
-- `Resources/Icon.ico`, `Resources/IconTray.ico`, `Resources/IconTrayOutline.ico`, `Resources/Logo.png`, `Resources/Logo128.png`, `Resources/Keyboard.png`, and `Resources/KeyboardOff.png` originate from the OmenMon project (Copyright © 2023–2024 Piotr Szczepański; `Logo128.png` downscaled derivative for OmenMon-Reborn v2.0.0) and are redistributed with the project under compatible terms.
+- `Resources/Icon.ico`, `Resources/IconTray.ico`, `Resources/IconTrayOutline.ico`, `Resources/Logo.png`, `Resources/Logo128.png`, `Resources/Keyboard.png`, and `Resources/KeyboardOff.png` originate from the OmenMon project (Copyright Â© 2023â€“2024 Piotr SzczepaÅ„ski; `Logo128.png` downscaled derivative for OmenMon-Reborn v2.0.0) and are redistributed with the project under compatible terms.
 
 ---
 
 ## 3. Complete Resolved Windows x64 Rust Crate Inventory
 
-The table below lists all **353** resolved third-party crates for target `x86_64-pc-windows-msvc` (excluding the 4 workspace crates `omenmon-core`, `omenmon-cli`, `omenmon-gui`, and `omenmon-e2e`), generated from `Cargo.lock` with `cargo metadata --locked --filter-platform x86_64-pc-windows-msvc`.
+The table below lists all **361** resolved third-party crates for target `x86_64-pc-windows-msvc` (excluding the 4 workspace crates `omenmon-core`, `omenmon-cli`, `omenmon-gui`, and `omenmon-e2e`), generated from `Cargo.lock` with `cargo metadata --locked --filter-platform x86_64-pc-windows-msvc`.
 
 ### License Distribution Summary (`x86_64-pc-windows-msvc`)
 
@@ -77,12 +77,16 @@ The table below lists all **353** resolved third-party crates for target `x86_64
 - `ISC`: **1** crate (`libloading`)
 - `CC0-1.0 OR Apache-2.0`: **1** crate (`imgref`)
 
-### Resolved Crates (353)
+### Resolved Crates (361)
 
 | Crate | Version | License (SPDX) | Repository / Authors |
 | :--- | :--- | :--- | :--- |
 | `ab_glyph` | `0.2.32` | `Apache-2.0` | https://github.com/alexheretic/ab-glyph (Alex Butler) |
 | `ab_glyph_rasterizer` | `0.1.10` | `Apache-2.0` | https://github.com/alexheretic/ab-glyph (Alex Butler) |
+| `accesskit` | `0.24.1` | `MIT OR Apache-2.0` | https://github.com/AccessKit/accesskit (The AccessKit contributors) |
+| `accesskit_consumer` | `0.38.0` | `MIT OR Apache-2.0` | https://github.com/AccessKit/accesskit (The AccessKit contributors) |
+| `accesskit_windows` | `0.34.0` | `MIT OR Apache-2.0` | https://github.com/AccessKit/accesskit (The AccessKit contributors) |
+| `accesskit_winit` | `0.33.2` | `Apache-2.0` | https://github.com/AccessKit/accesskit (The AccessKit contributors) |
 | `adler2` | `2.0.1` | `0BSD OR MIT OR Apache-2.0` | https://github.com/oyvindln/adler2 (Jonas Schievink, oyvindln) |
 | `aho-corasick` | `1.1.5` | `Unlicense OR MIT` | https://github.com/BurntSushi/aho-corasick (Andrew Gallant) |
 | `allocator-api2` | `0.2.21` | `MIT OR Apache-2.0` | https://github.com/zakarumych/allocator-api2 (Zakarum) |
@@ -162,6 +166,7 @@ The table below lists all **353** resolved third-party crates for target `x86_64
 | `fontique` | `0.11.1` | `Apache-2.0 OR MIT` | https://github.com/linebender/parley |
 | `font-types` | `0.12.7` | `MIT OR Apache-2.0` | https://github.com/googlefonts/fontations |
 | `form_urlencoded` | `1.2.3` | `MIT OR Apache-2.0` | https://github.com/servo/rust-url (The rust-url developers) |
+| `getrandom` | `0.3.4` | `MIT OR Apache-2.0` | https://github.com/rust-random/getrandom (The Rand Project Developers) |
 | `getrandom` | `0.4.3` | `MIT OR Apache-2.0` | https://github.com/rust-random/getrandom (The Rand Project Developers) |
 | `gif` | `0.14.2` | `MIT OR Apache-2.0` | https://github.com/image-rs/image-gif (The image-rs Developers) |
 | `gl_generator` | `0.14.0` | `Apache-2.0` | https://github.com/brendanzab/gl-rs/ (Brendan Zabarauskas, Corey Richardson et al.) |
@@ -275,7 +280,7 @@ The table below lists all **353** resolved third-party crates for target `x86_64
 | `presser` | `0.3.1` | `MIT OR Apache-2.0` | https://github.com/EmbarkStudios/presser (Embark, Gray Olson <gray@grayolson.com) |
 | `prettyplease` | `0.2.37` | `MIT OR Apache-2.0` | https://github.com/dtolnay/prettyplease (David Tolnay) |
 | `proc-macro2` | `1.0.107` | `MIT OR Apache-2.0` | https://github.com/dtolnay/proc-macro2 (David Tolnay, Alex Crichton) |
-| `proc-macro-crate` | `3.5.0` | `MIT OR Apache-2.0` | https://github.com/bkchr/proc-macro-crate (Bastian Köcher) |
+| `proc-macro-crate` | `1.3.1` | `MIT OR Apache-2.0` | https://github.com/bkchr/proc-macro-crate (Bastian Köcher) |
 | `profiling` | `1.0.18` | `MIT OR Apache-2.0` | https://github.com/aclysma/profiling (Philip Degarmo) |
 | `pulldown-cmark` | `0.13.6` | `MIT` | https://github.com/raphlinus/pulldown-cmark (Raph Levien, Marcus Klaas de Vries) |
 | `pxfm` | `0.1.30` | `BSD-3-Clause OR Apache-2.0` | https://github.com/awxkee/pxfm (Radzivon Bartoshyk) |
@@ -329,7 +334,7 @@ The table below lists all **353** resolved third-party crates for target `x86_64
 | `snafu` | `0.8.9` | `MIT OR Apache-2.0` | https://github.com/shepmaster/snafu (Jake Goulding) |
 | `snafu-derive` | `0.8.9` | `MIT OR Apache-2.0` | https://github.com/shepmaster/snafu (Jake Goulding) |
 | `softbuffer` | `0.4.8` | `MIT OR Apache-2.0` | https://github.com/rust-windowing/softbuffer |
-| `spin_on` | `0.1.1` | `Apache-2.0 OR MIT` | paulkernfeld |
+| `spin_on` | `0.1.1` | `Apache-2.0 OR MIT` | https://crates.io/crates/spin_on (paulkernfeld) |
 | `spirv` | `0.4.0+sdk-1.4.341.0` | `Apache-2.0` | https://github.com/gfx-rs/rspirv (Lei Zhang) |
 | `stable_deref_trait` | `1.2.1` | `MIT OR Apache-2.0` | https://github.com/storyyeller/stable_deref_trait (Robert Grosse) |
 | `static_assertions` | `1.1.0` | `MIT OR Apache-2.0` | https://github.com/nvzqz/static-assertions-rs (Nikolai Vazquez) |
@@ -358,6 +363,7 @@ The table below lists all **353** resolved third-party crates for target `x86_64
 | `toml` | `1.2.1+spec-1.1.0` | `MIT OR Apache-2.0` | https://github.com/toml-rs/toml |
 | `toml_datetime` | `0.6.3` | `MIT OR Apache-2.0` | https://github.com/toml-rs/toml (Alex Crichton) |
 | `toml_datetime` | `1.1.3+spec-1.1.0` | `MIT OR Apache-2.0` | https://github.com/toml-rs/toml |
+| `toml_edit` | `0.19.15` | `MIT OR Apache-2.0` | https://github.com/toml-rs/toml (Andronik Ordian, Ed Page) |
 | `toml_edit` | `0.20.2` | `MIT OR Apache-2.0` | https://github.com/toml-rs/toml (Andronik Ordian, Ed Page) |
 | `toml_edit` | `0.25.19+spec-1.1.0` | `MIT OR Apache-2.0` | https://github.com/toml-rs/toml |
 | `toml_parser` | `1.1.5+spec-1.1.0` | `MIT OR Apache-2.0` | https://github.com/toml-rs/toml |
@@ -385,6 +391,7 @@ The table below lists all **353** resolved third-party crates for target `x86_64
 | `utf_types` | `1.0.0` | `Apache-2.0 OR MIT` | https://github.com/hsivonen/utf_types (Henri Sivonen) |
 | `utf8_iter` | `1.1.0` | `Apache-2.0 OR MIT` | https://github.com/hsivonen/utf8_iter (Henri Sivonen) |
 | `utf8parse` | `0.2.2` | `Apache-2.0 OR MIT` | https://github.com/alacritty/vte (Joe Wilm, Christian Duerr) |
+| `uuid` | `1.29.2` | `Apache-2.0 OR MIT` | https://github.com/uuid-rs/uuid |
 | `version_check` | `0.9.5` | `MIT/Apache-2.0` | https://github.com/SergioBenitez/version_check (Sergio Benitez) |
 | `vtable` | `0.5.0` | `MIT OR Apache-2.0` | https://github.com/slint-ui/slint (Slint Developers) |
 | `vtable-macro` | `0.5.0` | `MIT OR Apache-2.0` | https://github.com/slint-ui/slint (Slint Developers) |
@@ -409,6 +416,7 @@ The table below lists all **353** resolved third-party crates for target `x86_64
 | `windows-result` | `0.4.1` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs |
 | `windows-strings` | `0.5.1` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs |
 | `windows-sys` | `0.52.0` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs (Microsoft) |
+| `windows-sys` | `0.59.0` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs (Microsoft) |
 | `windows-sys` | `0.61.2` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs |
 | `windows-targets` | `0.52.6` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs (Microsoft) |
 | `windows-threading` | `0.2.1` | `MIT OR Apache-2.0` | https://github.com/microsoft/windows-rs |
@@ -434,7 +442,6 @@ The table below lists all **353** resolved third-party crates for target `x86_64
 | `zmij` | `1.0.23` | `MIT` | https://github.com/dtolnay/zmij (David Tolnay) |
 | `zune-core` | `0.5.3` | `MIT OR Apache-2.0 OR Zlib` | https://github.com/etemesi254/zune-image |
 | `zune-jpeg` | `0.5.15` | `MIT OR Apache-2.0 OR Zlib` | https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg (caleb) |
-
 ---
 
 ## 4. License Preservation & Attribution Notices
@@ -476,7 +483,7 @@ This software is provided 'as-is', without any express or implied warranty. In n
 Distributed under the Boost Software License, Version 1.0 (<https://www.boost.org/LICENSE_1_0.txt>). Permission is granted to use, copy, modify, distribute, and perform the software without warranty, provided copyright notices and the license are retained in source copies.
 
 ### Unicode License v3 (`Unicode-3.0`)
-Copyright © 1991–2026 Unicode, Inc. Distributed under the Unicode License v3 (<https://www.unicode.org/license.txt>) for ICU4X and Unicode property data crates without warranty.
+Copyright Â© 1991â€“2026 Unicode, Inc. Distributed under the Unicode License v3 (<https://www.unicode.org/license.txt>) for ICU4X and Unicode property data crates without warranty.
 
 ### SIL Open Font License, Version 1.1 (`OFL-1.1`)
 `Resources/IoMon.ttf` is licensed under the SIL Open Font License, Version 1.1 (<https://scripts.sil.org/OFL>). The font software may be used, studied, modified, and redistributed freely as long as it is not sold by itself, retains its copyright and OFL-1.1 license notice, and derivative versions do not use the Reserved Font Name of the upstream font ("Iosevka"). The font is provided "AS IS", without warranty of any kind.
