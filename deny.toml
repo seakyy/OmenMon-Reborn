@@ -12,12 +12,7 @@ no-default-features = false
 [advisories]
 version = 2
 yanked = "warn"
-ignore = [
-    # zbus 5.19.0 is pulled in strictly for Linux targets by i-slint-backend-winit 1.18.1.
-    # OmenMon is Windows-only (x86_64-pc-windows-msvc) and never compiles or links zbus.
-    # Remove once upstream Slint updates winit/zbus to >= 6.9.0.
-    { id = "RUSTSEC-2026-0724", reason = "Linux-only zbus dependency from i-slint-backend-winit; never compiled or linked on x86_64-pc-windows-msvc." },
-]
+ignore = []
 
 [licenses]
 version = 2
@@ -49,6 +44,7 @@ ignore = false
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+allow-wildcard-paths = true
 highlight = "all"
 workspace-default-features = "allow"
 external-default-features = "allow"
